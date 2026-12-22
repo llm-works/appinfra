@@ -652,8 +652,8 @@ CHAINS = [
 
 @pytest.fixture(params=["spawner", "scheduler", "scheduler process"])
 def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
-    """What a Scope spawns on: a runtime with a spawner, or a Scheduler of one
-    without."""
+    """What a Scope's tasks are spawned on: a runtime with a spawner, or a
+    Scheduler of one without."""
     policy = SchedulerPolicy(max_workers=1, sync_slots=4)
     kind = TaskKind.PROCESS if "process" in request.param else TaskKind.LOOP
 
@@ -668,24 +668,33 @@ def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
             yield make(rt)
 
 
+@pytest.fixture
+def home(on: Spawner) -> Runtime:
+    """The runtime of *on*."""
+    if isinstance(on, Runtime):
+        return on
+    assert isinstance(on, Scheduler)
+    return on._runtime  # Private
+
+
 class TestScope:
     def test_its_task_is_placed_by_the_spawner(self, rt: Runtime) -> None:
         gate: Chan[None] = Chan(None)
         with Scope(rt) as scope:
-            task = scope.spawn(held, gate)
+            task = rt.spawn(held, gate, scope=scope)
             assert task in scope.tasks
             gate.send(None)
             assert task.wait(DUE)[1] == "spawner"
 
     @pytest.mark.parametrize("targets", CHAINS)
     def test_what_its_task_spawns_is_in_it_too(
-        self, on: Spawner, targets: Targets
+        self, on: Spawner, home: Runtime, targets: Targets
     ) -> None:
         """At any depth, in whichever process, with the task that spawned it
         ended: the scope's cancel stops it, and its join waits for it."""
         said: Chan[Said] = Chan(None)
-        scope = Scope(on)
-        scope.spawn(starts, said, targets).wait(DUE)
+        scope = Scope(home)
+        on.spawn(starts, said, targets, scope=scope).wait(DUE)
         ups = {said.recv(timeout=DUE) for _ in targets}
         assert len(scope.tasks) == len(ups) == len(targets)
         assert scope.cancel().join(DUE)
@@ -693,13 +702,13 @@ class TestScope:
         assert stops == {("stopped", task_id) for _, task_id in ups}
 
     def test_one_spawned_once_it_is_cancelled_is_stopped_and_waited_for(
-        self, on: Spawner
+        self, on: Spawner, home: Runtime
     ) -> None:
         """In a worker, where the cancel is not known of."""
         gate: Chan[None] = Chan(None)
         said: Chan[Said] = Chan(None)
-        scope = Scope(on)
-        job = scope.spawn(starts_once_told, gate, said)
+        scope = Scope(home)
+        job = on.spawn(starts_once_told, gate, said, scope=scope)
         assert said.recv(timeout=DUE)[0] == "entered"  # its call has started
         assert not scope.cancel().join(0)
         gate.send(None)
@@ -714,7 +723,7 @@ class TestScope:
     ) -> None:
         gate: Chan[None] = Chan(None)
         said: Chan[Said] = Chan(None)
-        job = Scope(rt).spawn(starts_one_once_it_has_ended, gate, said)
+        job = rt.spawn(starts_one_once_it_has_ended, gate, said, scope=Scope(rt))
         job.wait(DUE)
         gate.send(None)
 
@@ -728,12 +737,15 @@ class TestScope:
         # Both, unless its stop came before its call
         assert words in ([], ["up", "stopped"])
 
-    def test_one_that_ignores_its_stop_is_killed(self, on: Spawner) -> None:
+    def test_one_that_ignores_its_stop_is_killed(
+        self, on: Spawner, home: Runtime
+    ) -> None:
         said: Chan[Said] = Chan(None)
         gate: Chan[None] = Chan(None)
         try:
-            with Scope(on) as scope:
-                scope.spawn(starts_one_that_ignores_its_stop, said, gate).wait(DUE)
+            with Scope(home) as scope:
+                call = (starts_one_that_ignores_its_stop, said, gate)
+                on.spawn(*call, scope=scope).wait(DUE)
                 said.recv(timeout=DUE)
                 (left,) = scope.tasks
                 scope.cancel(0)  # kills it: leaving waits for it
@@ -743,19 +755,19 @@ class TestScope:
             gate.close()  # ends it if no kill did
 
     def test_a_local_spawn_refused_in_a_worker_is_never_told_to_it(
-        self, on: Spawner
+        self, on: Spawner, home: Runtime
     ) -> None:
-        with Scope(on) as scope:
-            assert scope.spawn(joins_refused_spawns).wait(DUE) == 0
+        with Scope(home) as scope:
+            assert on.spawn(joins_refused_spawns, scope=scope).wait(DUE) == 0
 
     def test_its_name_is_given_to_what_its_tasks_spawn_in_a_worker(
-        self, on: Spawner
+        self, on: Spawner, home: Runtime
     ) -> None:
         """There and in its tasks; a name given is kept."""
         names: Chan[str | None] = Chan(None)
         gate: Chan[None] = Chan(None)
-        with Scope(on, name="request") as scope:
-            job = scope.spawn(spawns_one_unnamed_one_named, names, gate)
+        with Scope(home, name="request") as scope:
+            job = on.spawn(spawns_one_unnamed_one_named, names, gate, scope=scope)
             job.wait(DUE)
             said = [names.recv(timeout=DUE) for _ in range(2)]
             held = [t.name for t in scope.tasks if t is not job]
@@ -764,10 +776,10 @@ class TestScope:
         assert sorted(said, key=str) == sorted(held, key=str) == ["own", "request"]
 
     def test_its_name_is_given_to_a_workers_handle_of_one_spawned_elsewhere(
-        self, on: Spawner
+        self, on: Spawner, home: Runtime
     ) -> None:
-        with Scope(on, name="request") as scope:
-            names = scope.spawn(names_its_spawns, Target.SCHED).wait(DUE)
+        with Scope(home, name="request") as scope:
+            names = on.spawn(names_its_spawns, Target.SCHED, scope=scope).wait(DUE)
         assert names == ["request", "own"]
 
     @pytest.mark.parametrize("make", [None, make_spawner], ids=["none", "spawner"])
@@ -780,32 +792,35 @@ class TestScope:
             Runtime(quiet_lg(), routed(make), spawner=make) as rt,
             Scope(rt, name="request") as scope,
         ):
-            task = scope.spawn(names_its_spawns, target, target=Target.ISOLATED)
+            call = (names_its_spawns, target)
+            task = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
             names = task.wait(DUE)
         assert names == ["request", "own"]
 
     def test_one_whose_outcome_stays_in_its_worker_refuses_a_wait(
-        self, on: Spawner
+        self, on: Spawner, home: Runtime
     ) -> None:
         """Waited for, it would seem to have succeeded."""
         gate: Chan[None] = Chan(None)
-        with Scope(on) as scope:
-            scope.spawn(starts_one_that_fails, gate).wait(DUE)
+        with Scope(home) as scope:
+            on.spawn(starts_one_that_fails, gate, scope=scope).wait(DUE)
             (local,) = scope.tasks
             gate.send(None)
             assert local.join(DUE)
             with pytest.raises(RuntimeError, match="outcome is not told"):
                 local.wait(DUE)
 
-    def test_one_in_a_worker_that_dies_has_ended(self, on: Spawner) -> None:
+    def test_one_in_a_worker_that_dies_has_ended(
+        self, on: Spawner, home: Runtime
+    ) -> None:
         said: Chan[Said] = Chan(None)
-        with Scope(on) as scope:
-            scope.spawn(starts, said, (Target.LOCAL,)).wait(DUE)
+        with Scope(home) as scope:
+            on.spawn(starts, said, (Target.LOCAL,), scope=scope).wait(DUE)
             said.recv(timeout=DUE)
             (left,) = scope.tasks
             on.spawn(dies).join(DUE)
             assert left.join(DUE)
 
     def test_one_on_another_scheduler_places_there(self, rt: Runtime) -> None:
-        with Scope(other(rt)) as scope:
-            assert scope.spawn(where).wait(DUE)[1] == "other"
+        with Scope(rt) as scope:
+            assert other(rt).spawn(where, scope=scope).wait(DUE)[1] == "other"

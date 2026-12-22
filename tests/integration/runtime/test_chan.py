@@ -430,7 +430,7 @@ class TestStop:
                 raise
 
         async def parent() -> int:
-            child = Scope(this_task()).spawn(consume)
+            child = rt.spawn(consume, scope=Scope(this_task()))
             while not _waiting(ch, receivers=1):  # until the child waits
                 await asyncio.sleep(0)
             return child

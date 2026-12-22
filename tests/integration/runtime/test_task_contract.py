@@ -705,14 +705,14 @@ class TestPool:
 
 def returns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
     """Ends once its child, in a scope it owns, runs: its end stops the child."""
-    child = Scope(this_task()).spawn(fn, report)
+    child = this_task().spawn(fn, report, scope=Scope(this_task()))
     assert report.recv(timeout=DUE) == "running"
     return child
 
 
 async def areturns_its_child(fn: Callable[..., Any], report: Chan[Any]) -> Task:
     """returns_its_child(), on the loop."""
-    child = Scope(this_task()).spawn(fn, report)
+    child = this_task().spawn(fn, report, scope=Scope(this_task()))
     assert await report.arecv(timeout=DUE) == "running"
     return child
 
@@ -721,7 +721,7 @@ def keeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
     """Hands out its child, in a scope it owns, then runs until stopped."""
-    children.send(Scope(this_task()).spawn(fn, report))
+    children.send(this_task().spawn(fn, report, scope=Scope(this_task())))
     this_task().stop.wait(DUE)
 
 
@@ -729,7 +729,7 @@ async def akeeps_its_child(
     fn: Callable[..., Any], report: Chan[Any], children: Chan[Task]
 ) -> None:
     """keeps_its_child(), on the loop: parks until cancelled."""
-    await children.asend(Scope(this_task()).spawn(fn, report))
+    await children.asend(this_task().spawn(fn, report, scope=Scope(this_task())))
     await asyncio.Event().wait()
 
 
@@ -804,7 +804,7 @@ def returns_what_it_gets(report: Chan[Any], gate: Chan[str]) -> str:
 
 
 def returns_its_job(
-    sched: Scheduler | Scope, fn: Callable[..., Any], report: Chan[Any], *args: Any
+    sched: Scheduler, fn: Callable[..., Any], report: Chan[Any], *args: Any
 ) -> Task:
     """Ends once its job runs."""
     job = sched.spawn(fn, report, *args)
@@ -816,7 +816,9 @@ def returns_its_own_job(
     sched: Scheduler, fn: Callable[..., Any], report: Chan[Any]
 ) -> Task:
     """returns_its_job(), the job in a scope this task owns."""
-    return returns_its_job(Scope(sched, owner=this_task()), fn, report)
+    job = sched.spawn(fn, report, scope=Scope(this_task()))
+    assert report.recv(timeout=DUE) == "running"
+    return job
 
 
 def told_to_stop(report: Chan[Any]) -> bool:

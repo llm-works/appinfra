@@ -2487,7 +2487,7 @@ class TestTheRuntimesShutdown:
 
         task = rt.spawn(_waits_for_stop)
         scope = Scope(rt)
-        held = scope.spawn(_waits_for_stop)
+        held = rt.spawn(_waits_for_stop, scope=scope)
         with pytest.raises(TypeError, match="does not pickle"):
             task.cancel(Local(1.0))
         with pytest.raises(TypeError, match="does not pickle"):
@@ -2496,7 +2496,7 @@ class TestTheRuntimesShutdown:
             rt.cancel(Local(1.0))
         for t in (task, held):
             assert t.alive() and t._t.cancelled is None  # Private
-        scope.spawn(_waits_for_stop)  # the scope still takes tasks
+        rt.spawn(_waits_for_stop, scope=scope)  # the scope still takes tasks
         rt.spawn(_waits_for_stop)
         assert scope.cancel().join(5.0)
         assert rt.cancel().join(5.0)

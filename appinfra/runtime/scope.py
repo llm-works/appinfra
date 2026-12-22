@@ -10,7 +10,7 @@ import asyncio
 import functools
 import inspect
 import threading
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine
 from types import TracebackType
 from typing import Any, Generic, Self, cast
 
@@ -21,12 +21,10 @@ from .chan.deadline import check_valid, deadline_in, time_left
 from .chan.waiter import check_off_io
 from .core.base import _Runtime, run_each
 from .core.child import _ChildRuntime, _InChildRuntime
-from .core.gate import ungated
 from .core.loop import was_killed
 from .core.node import Branch, Node
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
-    Spawner,
     SpawnsFor,
     Target,
     Task,
@@ -37,46 +35,41 @@ from .core.task import (
     _Task,
 )
 from .errors import StoppedError
-from .gated import Gated
 from .timeout import TimeoutPolicy, checked
 
 T = TypeVar("T", bound=Task, default=Task)
 
 
-class Scope(Branch, Generic[T]):
+class Scope(Branch[T], Generic[T]):
     """Tasks stopped together: cancel() stops every task still running, and
     join() waits for each to end; leaving its ``with`` block does both, the
     cancel's deadline bounding the wait.
 
-    What one of its tasks spawns through this_task() is in the scope too, and
-    a task's failure stays with it. On this_task(), or with an owner, a cancel
-    or kill of that task reaches every task of the scope, a level down, also
-    once that task has ended; its end alone stops none. See
-    docs/api/runtime.md, Scope.
+    It says whose its tasks are, not where they run: spawn() is its owner's,
+    and any other spawner's puts a task in it with ``scope=``. What one of its
+    tasks spawns through this_task() is in the scope too, and a task's failure
+    stays with it. Owned by a task, a cancel or kill of that one reaches every
+    task of the scope, a level down, also once it has ended; its end alone
+    stops none. See docs/api/runtime.md.
 
     Example:
         with Scope(this_task()) as scope:
+            scope.spawn(watch, listener)
             for conn in listener:
-                scope.spawn(serve, conn)
+                pool.spawn(serve, conn, scope=scope)
     """
 
     def __init__(
         self,
-        spawner: Spawner,
+        owner: _Runtime | TaskContext | Scope[Any],
         *,
         name: str | None = None,
-        owner: TaskContext | None = None,
         task_type: type[T] = Task,  # type: ignore[assignment]  # T's default
     ) -> None:
-        """A scope on *spawner*: a Runtime, this_task(), a Scheduler, a Pool,
-        an After, or a Scope to nest it in. *name* is the default name of its
-        tasks.
+        """A scope that belongs to *owner*: a Runtime, a task, as its
+        this_task(), or another Scope. *name* is the default name of its tasks.
 
         Args:
-            owner: The task whose cancel reaches the tasks, as this_task(),
-                for a *spawner* that gives the scope no parent: not a Scope,
-                nor this_task() of another task, also through a Pool or an
-                After.
             task_type: The class of its tasks, as spawn() and tasks give them:
                 Task, or a subclass that redefines no Task member and whose
                 fields are class attributes with defaults, not __slots__. No
@@ -86,21 +79,21 @@ class Scope(Branch, Generic[T]):
 
         Raises:
             RuntimeError: For an owner made by hand, not a task's this_task().
-            TypeError: For a *task_type* that is not such a class.
-            ValueError: For an *owner* where *spawner* gives the parent.
+            TypeError: For an *owner* that is none of these, or a *task_type*
+                that is not such a class.
         """
-        _check_one_parent(spawner, owner)
+        self._on, self._outer_scope = _place_of(owner)
+        self._owner = owner if isinstance(owner, TaskContext) else None
         self._task_type = _checked(task_type)
-        self._sent: SentClass | None = None  # _in_scope()'s, once made
-        # this_task(): what that task spawns through, its runtime or its scope;
-        # as this_task() does, no Pool under that scope bounds it. Nor under a
-        # scope nested on one made so
-        self._on = spawner
-        self._in_task: bool = isinstance(spawner, Scope) and spawner._in_task
-        if isinstance(spawner, TaskContext) and spawner._spawner is not None:
-            self._on = spawner._spawner
-            self._in_task = True
+        # _in_scope()'s, once made; for one made in a child, what that one sent
+        self._view: InScope | None = None
         self._name = name
+        # Nested in none, in a child: the name of the main process's Scope that
+        # its owner, not the task making it, is in
+        in_child = isinstance(self._on, _ChildRuntime | _InChildRuntime)
+        asks = in_child and self._outer_scope is None
+        there = self._on._main_scope(self._owner_task()) if asks else None
+        self._name_there = None if there is None else there.name
         # Held across a spawn, and taken as a cancel begins: no spawn straddles
         # it, so the cancel sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
@@ -111,13 +104,10 @@ class Scope(Branch, Generic[T]):
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
-        if owner is None and isinstance(spawner, TaskContext):
-            owner = spawner
-        if owner is not None and owner._task is None:
-            raise RuntimeError("the owner is no task's: it was made by hand")
-        self._owner = owner
         # In the runtime's tree, kept by the runtime; _live is the lookup by id
         self._node: Node[_Task] = Node(self)
+        if isinstance(self._on, _Runtime):  # a child's stand-in: its first spawn
+            self._node.rt = self._on
 
     def _owner_task(self) -> _Task | None:
         """Branch._owner_task()."""
@@ -125,61 +115,27 @@ class Scope(Branch, Generic[T]):
         return None if task is None else task()
 
     def _outer(self) -> Scope[Any] | None:
-        """Branch._outer(): through any Pool or After in between."""
-        on, _ = _past_gates(self._on)
-        return on if isinstance(on, Scope) else None
-
-    def _base(self) -> Spawner:
-        """What spawns its tasks, under every scope it is nested in."""
-        return self._on._base() if isinstance(self._on, Scope) else self._on
+        """Branch._outer(): its owner if a Scope, else the one its owner is in."""
+        return self._outer_scope
 
     def _default_name(self) -> str | None:
         """The name of a task spawned in it without one, as _hold() gives it:
-        that of the first named scope the spawn reaches."""
-        for scope, _ in self._reached():
-            name = scope.name if isinstance(scope, InScope) else scope._name
-            if name is not None:
-                return name
-        return None
-
-    def _made_class(self) -> type[Task]:
-        """The class of the object a spawn through it makes, as _hold() does:
-        that of the first typed scope that types the spawn."""
-        for scope, types in self._reached():
-            if isinstance(scope, InScope):
-                return scope.task_type.get() if types else Task
-            if types and scope._task_type is not Task:
-                return scope._task_type
-        return Task
-
-    def _reached(self) -> Iterator[tuple[Scope[Any] | InScope, bool]]:
-        """Each scope a spawn through it reaches, this one first, and whether
-        it types the spawn: this one does, and one a Pool or an After passes
-        it to; one it is nested in does not. In a child, last, the main
-        process's Scope there."""
+        that of the first named scope from it outwards; in a child, last, the
+        main process's Scope there."""
         scope: Scope[Any] = self
-        types = True
-        while True:
-            yield scope, types
-            on, types = _past_gates(scope._on)
-            if on is None:
-                return
-            if isinstance(on, _ChildRuntime | _InChildRuntime):
-                yield on._main_scope(), types
-                return
-            if not isinstance(on, Scope):
-                return
-            scope = on
+        while scope._name is None and scope._outer_scope is not None:
+            scope = scope._outer_scope
+        return scope._name_there if scope._name is None else scope._name
 
     def _in_scope(self) -> InScope:
         """The scope as a task of it that runs in another process has it: the
-        default name, and _made_class(), whose handles that process makes.
+        default name and the task_type, whose handles that process makes.
         TypeError if that class does not pickle."""
-        made = self._made_class()
-        sent = PLAIN if made is Task else self._sent
-        if sent is None or sent.made is not made:
-            sent = self._sent = SentClass(made)
-        return InScope(self._default_name(), sent)
+        if self._view is None:
+            plain = self._task_type is Task
+            sent = PLAIN if plain else SentClass(self._task_type)
+            self._view = InScope(self._default_name(), sent)
+        return self._view
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -204,55 +160,36 @@ class Scope(Branch, Generic[T]):
         target: Target | None = None,
         derive_lg: str | None = None,
     ) -> T:
-        """Spawn *fn*(*args*) in the scope, as the spawner's spawn() does; the
-        task is of the scope's task_type.
+        """Call *fn*(*args*) as a task in the scope: its owner's spawn(), the
+        scope as its scope=. Through no Pool or other spawner: that one's own
+        spawn() takes the scope.
 
         Raises:
-            StoppedError: Once a cancel or kill has reached the scope, or one
-                it is nested in, its own or one through the tree; or the owner
-                of either has ended with no task left in it.
-            TypeError: As the spawner's; and for a task to run in another
-                process, or any in a scope made in a task of another process's
-                scope, if the task_type is not defined at module level. One
-                that process cannot import fails the spawn there that needs it.
+            StoppedError: If the scope takes no more tasks; else as
+                Runtime.spawn().
         """
-        task = self._spawn_for(self, fn, args, name, done, target, derive_lg)
-        return cast(T, task)
+        spawned = self._on.spawn(  # its runtime: the same as through the owner
+            fn,
+            *args,
+            name=name,
+            done=done,
+            target=target,
+            derive_lg=derive_lg,
+            scope=self,
+        )
+        return cast(T, spawned)
 
-    def _spawn_for(
-        self,
-        spawner: Spawner,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        name: str | None,
-        done: Chan[TaskDone] | None,
-        target: Target | None,
-        derive_lg: str | None,
-        task_id: int | None = None,
-    ) -> Task:
-        """spawn(), for a task whose this_task() spawns through *spawner*: the
-        scope, or one nested in it. The rest: as SpawnsFor._spawn_for()."""
-        call = (fn, args, name, done, target, derive_lg, task_id)
-        if not self._in_task:
-            return self._spawn_on(self._base(), spawner, call)
-        with ungated():
-            return self._spawn_on(self._base(), spawner, call)
-
-    def _spawn_on(self, on: Spawner, spawner: Spawner, call: tuple[Any, ...]) -> Task:
-        """Have *on* spawn *call*, _spawn_for()'s, for a task that spawns
-        through *spawner*, and hold it."""
-        fn, args, name, done, target, derive_lg, task_id = call
+    def _spawn_on(self, on: SpawnsFor, call: tuple[Any, ...]) -> T:
+        """Branch._spawn_on(): StoppedError once a cancel or kill has reached
+        the scope or one it is in, or its owner has ended with no task left in
+        it; TypeError for a task_type another process that needs it cannot be
+        sent."""
+        fn, args, name, *rest = call
 
         def spawn(name: str | None) -> Task:
-            if isinstance(on, SpawnsFor):
-                call = (fn, args, name, done, target, derive_lg, task_id)
-                return on._spawn_for(spawner, *call)
-            # A caller's own: it takes no task id, and binds its own tasks
-            return on.spawn(
-                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-            )
+            return on._spawn_for(self, fn, args, name, *rest)
 
-        return self._hold(spawn, name)
+        return cast(T, self._hold(spawn, name))
 
     def _hold(
         self,
@@ -293,10 +230,10 @@ class Scope(Branch, Generic[T]):
             if not running:
                 self._check_open()
             name = name or self._name
-            if isinstance(self._on, Scope):
-                task = self._on._hold_as_is(spawn, name, running=running)
+            if self._outer_scope is not None:
+                task = self._outer_scope._hold_as_is(spawn, name, running=running)
             else:
-                task = spawn(name)
+                task = spawn(name or self._name_there)
             with self._lock:
                 self._live[task.id] = task
         # Dropped once marked ended, not as it ends: a join in between still
@@ -402,8 +339,8 @@ class Scope(Branch, Generic[T]):
         return self
 
     def _runtime(self) -> _Runtime | None:
-        """The runtime whose tree holds the scope's tasks, once one has
-        spawned one; None for a spawner's own, which holds none there."""
+        """The runtime whose tree holds the scope's tasks; None for one made in
+        a child until it holds its first."""
         rt = self._node.rt
         return rt if isinstance(rt, _Runtime) else None
 
@@ -531,32 +468,21 @@ class Scope(Branch, Generic[T]):
             self._live.pop(task.id, None)
 
 
-def _past_gates(on: Spawner) -> tuple[Spawner | None, bool]:
-    """What *on* spawns through past any Pool, After or task context, and
-    whether a Pool or an After was passed; None past a TaskContext made by
-    hand."""
-    gated = False
-    while isinstance(on, Gated | TaskContext):
-        gated = gated or isinstance(on, Gated)
-        if on._spawner is None:  # a TaskContext made by hand
-            return None, gated
-        on = on._spawner
-    return on, gated
-
-
-def _check_one_parent(spawner: Spawner, owner: TaskContext | None) -> None:
-    """Refuse an *owner* given where *spawner* gives the scope its parent: a
-    Scope it is nested in, or another task's this_task()."""
-    if owner is None:
-        return
-    on = spawner
-    while isinstance(on, Gated):
-        on = on._spawner
-    if isinstance(on, Scope) or (isinstance(on, TaskContext) and on is not owner):
-        raise ValueError(
-            "a scope on a Scope or on this_task() takes no other owner: "
-            "that is its parent already"
-        )
+def _place_of(owner: object) -> tuple[Any, Scope[Any] | None]:
+    """The runtime of a scope that belongs to *owner*, and the Scope it is
+    nested in, if any."""
+    if isinstance(owner, TaskContext):
+        if owner._task is None or owner._binding is None:
+            raise RuntimeError("the owner is no task's: it was made by hand")
+        owner = owner._binding  # the scope the task is in, or its runtime
+    if isinstance(owner, Scope):
+        return owner._on, owner
+    if isinstance(owner, _Runtime | _ChildRuntime):
+        return owner, None
+    raise TypeError(
+        "a Scope belongs to a Runtime, a task (its this_task()) or another "
+        f"Scope, not to {owner!r}"
+    )
 
 
 def _checked(task_type: type[T]) -> type[T]:

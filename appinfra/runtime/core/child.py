@@ -10,7 +10,7 @@ import contextvars
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ...log import Logger
 from ..chan import Chan, fork
@@ -28,7 +28,10 @@ from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .node import owned, without
 from .sent import InScope
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+from .task import Binding, H, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+
+if TYPE_CHECKING:  # A cycle: a Scope is made on a child's runtime too
+    from ..scope import Scope
 
 # A Stop's policy, with when it came (monotonic seconds)
 Told = tuple[float, TimeoutPolicy]
@@ -58,10 +61,15 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
-def _view_of(spawner: Spawner) -> InScope | None:
-    """*spawner*, a Scope made here, as the main process holds its tasks;
+def _asker_of(task: _Task | None) -> Asker | None:
+    """What *task*, or if None the running one, asks the main runtime as."""
+    return _asker.get() if task is None else task._context.get(_asker)
+
+
+def _view_of(binding: Binding) -> InScope | None:
+    """*binding*, a Scope made here, as the main process holds its tasks;
     None for any other. TypeError for a task_type that does not pickle."""
-    in_scope = getattr(spawner, "_in_scope", None)  # a Scope's
+    in_scope = getattr(binding, "_in_scope", None)  # a Scope's
     return None if in_scope is None else in_scope()
 
 
@@ -118,7 +126,7 @@ class _InChildRuntime(_Runtime):
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -128,10 +136,9 @@ class _InChildRuntime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
-        the main runtime spawns. TypeError if its call does not pickle, its
-        Scope's task_type cannot be imported here, or, through a Scope made
-        here, that one's task_type does not pickle; ValueError for SCHED
-        with no Scheduler to place it."""
+        the main runtime spawns. TypeError if its call does not pickle, or its
+        Scope's task_type cannot be imported here or, for a Scope made here,
+        does not pickle; ValueError for SCHED with no Scheduler to place it."""
         target = _task_target(target, self._config.default_target)
         if target is Target.SCHED and not self._sched:
             raise sched_refused()
@@ -140,30 +147,30 @@ class _InChildRuntime(_Runtime):
         asker = _asker.get()
         if target is Target.LOCAL and asker is None:  # in no Scope of it
             name = name or self._scope.name
-            call = (spawner, fn, args, name, done, target, derive_lg, task_id)
+            call = (binding, fn, args, name, done, target, derive_lg, task_id)
             return super()._spawn_for(*call)
-        # The Scope the main process holds it in: one made here that spawns
-        # it, or the main process's own
-        view = _view_of(spawner)
-        held = self._main_scope() if view is None else view
-        here = (spawner, fn, args, name or held.name, done, target, derive_lg)
+        # The Scope the main process holds it in: the one made here that it is
+        # in, or the main process's own
+        view = _view_of(binding)
+        held = self._main_scope(None) if view is None else view
+        here = (binding, fn, args, name or held.name, done, target, derive_lg)
         # Got before the spawn: a class that cannot be had here spawns nothing
         made = held.task_type.get()
         if asker is not None and target is Target.LOCAL:
             return _spawned_as(made, lambda: self._spawn_joined(asker, view, *here))
         return _spawned_as(made, lambda: self._spawn_asked(asker, view, *here, task_id))
 
-    def _main_scope(self) -> InScope:
-        """The main process's Scope that a task spawned here is in, as this
-        process has it: that of the task that spawns it."""
-        asker = _asker.get()
+    def _main_scope(self, task: _Task | None) -> InScope:
+        """The main process's Scope that *task*, or if None the running one,
+        is in, as this process has it; what it spawns here is in it too."""
+        asker = _asker_of(task)
         return self._scope if asker is None else asker.scope
 
     def _spawn_asked(
         self,
         asker: Asker | None,
         view: InScope | None,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -181,19 +188,19 @@ class _InChildRuntime(_Runtime):
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
-        # Spawned through a Scope of this process, the task is owned
+        # Spawned in a Scope of this process, the task is owned
         asker_id = None if asker is None else asker.task_id
-        owned = spawner is not self
+        owned = binding is not self
         call = packed(
             fn, args, owned=owned, asker=asker_id, view=view, done=sent_by_main
         )
-        return self._spawn_packed(spawner, call, *options)
+        return self._spawn_packed(binding, call, *options)
 
-    def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
+    def _spawn_packed(self, binding: Binding, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
         fn: Any = call  # stands in for the function until _task_for()
         try:
-            task = super()._spawn_for(spawner, fn, (), *options)
+            task = super()._spawn_for(binding, fn, (), *options)
         except BaseException:
             call.unsent()
             raise
@@ -212,14 +219,21 @@ class _InChildRuntime(_Runtime):
     ) -> Task:
         """_Runtime._spawn_as(), for a task that runs here and asks the main
         runtime as *asker*."""
-        with _asking_as(asker):
-            return super()._spawn_as(*call, context_id=context_id)
+        spawn_as = super()._spawn_as
+
+        def spawn() -> Task:
+            _asker.set(asker)
+            return spawn_as(*call, context_id=context_id)
+
+        # In a copy: the caller's own context, read by _main_scope() from any
+        # thread, says throughout which Scope the caller is in
+        return contextvars.copy_context().run(spawn)
 
     def _spawn_joined(
         self,
         asker: Asker,
         view: InScope | None,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -242,7 +256,7 @@ class _InChildRuntime(_Runtime):
         options = (name, sent_here, target, derive_lg, task_id)
         try:
             own = Asker(task_id, asker.scope if view is None else view)
-            task = self._spawn_known(own, spawner, fn, args, *options)
+            task = self._spawn_known(own, binding, fn, args, *options)
         except BaseException:
             joined.unspawned()
             raise
@@ -263,12 +277,12 @@ class _InChildRuntime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        binding: Binding,
     ) -> _Task:
         """_Runtime._task_for(); for a call packed by _spawn_for(), its handle."""
         if not isinstance(fn, Packed):
             call = (task_id, name, fn, args, stop, target, derive_lg)
-            return super()._task_for(*call, spawner)
+            return super()._task_for(*call, binding)
         return RemoteTask.of(self._handles, task_id, stop, name, fn, target, derive_lg)
 
     def _kill(self, t: _Task) -> None:
@@ -365,7 +379,8 @@ class _ChildRuntime:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Scope[H] | None = None,
+    ) -> H:
         """Runtime.spawn() on the child's runtime, made on the first."""
         return self._running().spawn(
             fn,
@@ -374,15 +389,18 @@ class _ChildRuntime:
             done=done,
             target=target,
             derive_lg=derive_lg,
+            scope=scope,
         )
 
-    def _spawn_for(self, spawner: Spawner, *call: Any) -> Task:
+    def _spawn_for(self, binding: Binding, *call: Any) -> Task:
         """_Runtime._spawn_for() on the child's runtime."""
-        return self._running()._spawn_for(spawner, *call)
+        return self._running()._spawn_for(binding, *call)
 
-    def _main_scope(self) -> InScope:
-        """_InChildRuntime._main_scope() of the child's runtime."""
-        return self._running()._main_scope()
+    def _main_scope(self, task: _Task | None) -> InScope:
+        """As _InChildRuntime._main_scope(), without making the runtime."""
+        assert self._parts is not None  # open() comes before the call
+        asker = _asker_of(task)
+        return self._parts[3] if asker is None else asker.scope
 
     def spawn_own(
         self,

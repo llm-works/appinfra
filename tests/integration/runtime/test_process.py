@@ -783,7 +783,7 @@ class TestAsk:
         """What the child does next, on any link, comes after the main runtime
         holds the task: its asker may end in the main process at once."""
         with Scope(rt) as scope:
-            t = scope.spawn(asks_left_by_spawns, target=Target.ISOLATED)
+            t = rt.spawn(asks_left_by_spawns, target=Target.ISOLATED, scope=scope)
             assert t.wait(timeout=30.0) == (0, 0)
 
     def test_a_handler_that_raises_answers_with_its_error(

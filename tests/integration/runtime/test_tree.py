@@ -64,10 +64,10 @@ def test_a_task_spawned_on_the_runtime_is_among_its_own(rt: Runtime) -> None:
     assert rt._node.empty() and _walked(rt) == []
 
 
-def test_a_scope_on_the_runtime_holds_its_tasks_and_is_let_go(rt: Runtime) -> None:
+def test_a_scope_of_the_runtime_holds_its_tasks_and_is_let_go(rt: Runtime) -> None:
     release = threading.Event()
     scope = Scope(rt)
-    tasks = [scope.spawn(_hold_until, release) for _ in range(3)]
+    tasks = [rt.spawn(_hold_until, release, scope=scope) for _ in range(3)]
     assert not rt._node.tasks
     assert list(rt._node.scopes) == [scope]
     assert list(scope._node.tasks) == [t.id for t in tasks]
@@ -83,7 +83,7 @@ def test_a_scope_of_a_task_is_held_by_that_task(rt: Runtime) -> None:
 
     def owner() -> None:
         with Scope(this_task()) as scope:
-            inner.append(scope.spawn(_hold_until, release))
+            inner.append(rt.spawn(_hold_until, release, scope=scope))
             spawned.set()
 
     task = rt.spawn(owner)
@@ -106,7 +106,7 @@ def test_a_task_spawned_through_this_task_is_a_peer_in_its_scope(rt: Runtime) ->
         release.wait(DUE)
 
     scope = Scope(rt)
-    task = scope.spawn(first)
+    task = rt.spawn(first, scope=scope)
     assert spawned.wait(DUE)
     assert list(scope._node.tasks) == [task.id, peers[0].id]
     assert task._t.scopes is None
@@ -120,7 +120,7 @@ def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
     left: list[Task] = []
 
     def owner() -> None:
-        left.append(Scope(this_task()).spawn(_hold_until, release))
+        left.append(rt.spawn(_hold_until, release, scope=Scope(this_task())))
 
     task = rt.spawn(owner)
     task.wait(DUE)
@@ -136,8 +136,8 @@ def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
 def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
     release = threading.Event()
     outer = Scope(rt)
-    inner = Scope(Pool(outer, 2))
-    task = inner.spawn(_hold_until, release)
+    inner = Scope(outer)
+    task = Pool(rt, 2).spawn(_hold_until, release, scope=inner)
     assert list(rt._node.scopes) == [outer]
     assert list(outer._node.scopes) == [inner] and not outer._node.tasks
     assert list(inner._node.tasks) == [task.id]
@@ -151,10 +151,10 @@ def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
 def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
     release = threading.Event()
     scope = Scope(rt)
-    task = scope.spawn(_hold_until, release)
+    task = rt.spawn(_hold_until, release, scope=scope)
     with Runtime(rt.lg, local_config()) as other:
         with pytest.raises(RuntimeError, match="another runtime"):
-            other._spawn_for(scope, _hold_until, (release,), None, None, None, None)
+            other.spawn(_hold_until, release, scope=scope)
         assert not other._tasks and other._node.empty()  # Private
     assert list(scope._node.tasks) == [task.id]
     release.set()
@@ -244,12 +244,12 @@ def test_shutdown_stops_every_task_the_tree_holds() -> None:
 
     def owner() -> None:
         scope = Scope(this_task())
-        tasks.append(scope.spawn(wait_for_stop))
+        tasks.append(this_task().spawn(wait_for_stop, scope=scope))
         wait_for_stop()
 
     with Runtime(quiet_lg(), local_config()) as runtime:
         tasks.append(runtime.spawn(owner))
-        tasks.append(Scope(runtime).spawn(wait_for_stop))
+        tasks.append(runtime.spawn(wait_for_stop, scope=Scope(runtime)))
         started.wait(DUE)
         assert len(_walked(runtime)) == 3
     assert all(not task.alive() and not task.lost for task in tasks)

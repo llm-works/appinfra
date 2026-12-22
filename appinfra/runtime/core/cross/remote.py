@@ -56,7 +56,7 @@ class Spawn:
     the id of the handle, which the task gets too. *owned*, the task is
     cancelled once the child is gone. *asker* is the id of the task
     that asks, in a Scheduler's worker, if in a Scope of the main process.
-    *view* is the Scope made in the child that spawns it, if any: the main
+    *view* is the Scope made in the child that it is in, if any: the main
     runtime holds it as that Scope makes its tasks. *done* is spawn()'s, if
     it is a Chan of another process than the child: the main runtime sends
     the TaskDone, a refusal's too, which the child's end then cannot keep

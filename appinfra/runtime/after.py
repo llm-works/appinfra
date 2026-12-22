@@ -31,7 +31,7 @@ class After(Gated):
 
     def __init__(self, spawner: Spawner, promise: Promise[Any]) -> None:
         """A gate on *promise* in front of *spawner*: a Runtime, this_task(),
-        a Scheduler, a Scope, a Pool or another After.
+        a Scheduler, a Pool or another After.
 
         Raises:
             TypeError: If *promise* was made in another process.

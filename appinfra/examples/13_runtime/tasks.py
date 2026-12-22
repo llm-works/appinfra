@@ -15,6 +15,9 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+
+from typing_extensions import TypeVar
 
 # Allow running from a source checkout without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -23,8 +26,11 @@ from appinfra.log import LogConfig, Logger, LoggerFactory
 from appinfra.runtime import (
     Chan,
     ChanRecv,
+    Pool,
     Runtime,
     Scope,
+    Spawner,
+    Target,
     Task,
     TaskDone,
     select,
@@ -203,6 +209,61 @@ def heartbeat(lg: Logger, rt: Runtime) -> None:
         return
 
 
+# What a spawn returns: a Task, or one of its scope's task_type
+T = TypeVar("T", bound=Task, default=Task)
+
+
+class Counted:
+    """A Spawner of one's own: counts what it spawns through another."""
+
+    def __init__(self, on: Spawner) -> None:
+        self._on = on
+        self.count = 0
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+        target: Target | None = None,
+        derive_lg: str | None = None,
+        scope: Scope[T] | None = None,
+    ) -> T:
+        """Call *fn*(*args*) as a task of the spawner behind it, and count it."""
+        self.count += 1
+        return self._on.spawn(
+            fn,
+            *args,
+            name=name,
+            done=done,
+            target=target,
+            derive_lg=derive_lg,
+            scope=scope,
+        )
+
+
+class Download(Task):
+    """The tasks of a scope with a field of their own."""
+
+    url: str = ""
+
+
+def own_spawner(lg: Logger, rt: Runtime) -> None:
+    """Own spawner: a class with spawn() goes wherever a Spawner does, here
+    behind a Pool, and hands scope= on, so a task is of its scope's class."""
+    counted = Counted(rt)
+    pool = Pool(counted, 2)
+    with Scope(rt, task_type=Download) as downloads:
+        tasks = []
+        for url in ("https://a.example", "https://b.example", "https://c.example"):
+            task = pool.spawn(fetch, url, scope=downloads)
+            task.url = url
+            tasks.append(task)
+        sizes = {task.url: len(task.wait(timeout=5.0)) for task in tasks}
+    lg.info("downloaded", extra={"spawned": counted.count, "sizes": sizes})
+
+
 EXAMPLES: list[Callable[[Logger, Runtime], None]] = [
     spawn_and_join,
     wait_for_all,
@@ -212,6 +273,7 @@ EXAMPLES: list[Callable[[Logger, Runtime], None]] = [
     deadline,
     for_select_loop,
     heartbeat,
+    own_spawner,
 ]
 
 

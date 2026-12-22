@@ -63,7 +63,8 @@ def parked() -> bool:
 def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
     """Run a task in a scope this one owns, report on *up*, and once this
     task's stop came and that task ended, return the cancel that task got."""
-    inner = Scope(this_task()).spawn(parked, target=Target.LOCAL)
+    me = this_task()
+    inner = me.spawn(parked, target=Target.LOCAL, scope=Scope(me))
     # The parent's recv() can return, and its cancel come, before this send does
     with contextlib.suppress(StoppedError):
         up.send(None)
@@ -75,7 +76,8 @@ def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
 async def an_owned_tasks_cancel_on_the_loop(up: Chan[None]) -> TimeoutPolicy | None:
     """an_owned_tasks_cancel(), as a coroutine: its cancel raises at an
     await, the send's or the wait's, each task marked by then."""
-    inner = Scope(this_task()).spawn(parked, target=Target.LOCAL)
+    me = this_task()
+    inner = me.spawn(parked, target=Target.LOCAL, scope=Scope(me))
     with contextlib.suppress(asyncio.CancelledError):
         await up.asend(None)
         await this_task().stop.stopped(DUE)
@@ -94,12 +96,12 @@ def spawns_once_stopped(up: Chan[None]) -> str:
     """Spawn into a scope this task owns, report on *up*, and once its stop
     came, spawn into the scope again: whether that was refused."""
     scope = Scope(this_task())
-    scope.spawn(parked, target=Target.LOCAL)
+    this_task().spawn(parked, target=Target.LOCAL, scope=scope)
     with contextlib.suppress(StoppedError):  # as in an_owned_tasks_cancel()
         up.send(None)
     assert this_task().stop.wait(DUE)
     try:
-        scope.spawn(parked, target=Target.LOCAL)
+        this_task().spawn(parked, target=Target.LOCAL, scope=scope)
     except StoppedError:
         return "refused"
     return "accepted"

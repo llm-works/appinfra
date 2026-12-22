@@ -340,7 +340,7 @@ class TestAThreadTaskLost:
 
     def test_a_scope_lets_go_of_it(self, rt: Runtime, deaf: Deaf) -> None:
         scope = Scope(rt)
-        task = scope.spawn(deaf)
+        task = rt.spawn(deaf, scope=scope)
         assert deaf.entered.wait(DUE)
         task.kill()
         assert scope.tasks == ()
@@ -359,11 +359,13 @@ class TestAnInterruptAsOneIsLost:
         second.cancel()
         return first, second
 
-    def _spawn(self, spawner: Runtime | Scope, deaf: Deaf) -> tuple[Task, Task]:
+    def _spawn(
+        self, rt: Runtime, deaf: Deaf, scope: Scope | None = None
+    ) -> tuple[Task, Task]:
         """Two deaf tasks, the first interrupting as it ends."""
         other = Deaf()
         other.release = deaf.release
-        first, second = spawner.spawn(deaf), spawner.spawn(other)
+        first, second = (rt.spawn(fn, scope=scope) for fn in (deaf, other))
         assert deaf.entered.wait(DUE) and other.entered.wait(DUE)
 
         def interrupt(_: TaskDone) -> None:
@@ -374,7 +376,7 @@ class TestAnInterruptAsOneIsLost:
 
     def test_in_a_scope(self, rt: Runtime, deaf: Deaf) -> None:
         scope = Scope(rt)
-        tasks = self._spawn(scope, deaf)
+        tasks = self._spawn(rt, deaf, scope)
         with pytest.raises(KeyboardInterrupt):
             scope.kill()
         assert all(task.lost and not task.alive() for task in tasks)
@@ -580,7 +582,7 @@ class TestAnAsyncTaskLost:
 
     def test_a_scope_lets_go_of_it(self, rt: Runtime, swallows: Swallows) -> None:
         with Scope(rt) as scope:
-            task = scope.spawn(swallows.run)
+            task = rt.spawn(swallows.run, scope=scope)
             assert swallows.entered.wait(DUE)
             scope.cancel(0)  # killed at once: leaving waits until it is lost
         assert task.join(DUE)

@@ -10,7 +10,7 @@ import contextlib
 import threading
 import time
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from ..runtime import (
     After,
@@ -20,6 +20,7 @@ from ..runtime import (
     ChanReply,
     Promise,
     Reduced,
+    Runtime,
     Scope,
     Spawner,
     StoppedError,
@@ -58,6 +59,7 @@ class Services(Task):
     _inbox: Chan[Message]
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]  # made by the manager as it runs
+    _on: Spawner  # what spawns the services: start()'s
     _target: Target
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
@@ -67,16 +69,21 @@ class Services(Task):
         spawner: Spawner,
         config: Config,
         *,
+        scope: Scope[Any] | None = None,
         timeout: float | None = None,
         stop: StopSignal | None = None,
     ) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule; returns
-        once it runs, which a full Pool or an unsettled After holds back.
-        Not for an event loop's thread. Given up on, the task is cancelled.
+        """Start the manager task on *spawner*, a Runtime as a rule, which
+        spawns the services too; returns once it runs, which a full Pool or an
+        unsettled After holds back. It is in *scope*, or if None belongs to
+        *spawner*, a Runtime or this_task(). Not for an event loop's thread.
+        Given up on, the task is cancelled.
 
         Raises:
             RuntimeError: On an event loop's thread, or if the task ended
                 before it ran.
+            TypeError: For a Scope as *spawner*, for a *scope* that is none,
+                or, with no *scope*, for a *spawner* that can own none.
             TimeoutError: If it has not run within *timeout* seconds.
             StoppedError: If *stop* is set meanwhile.
         """
@@ -90,7 +97,7 @@ class Services(Task):
         up: Promise[Scope[ServiceTask] | None] = Promise()
         done: Chan[TaskDone] = Chan(None)
         thread: list[int] = []
-        manager = Scope(spawner, task_type=cls).spawn(
+        manager = spawner.spawn(
             _manage,
             spawner,
             inbox,
@@ -100,12 +107,14 @@ class Services(Task):
             name="services",
             target=Target.LOCAL,
             done=done,
+            scope=Scope(_owner(spawner, scope), task_type=cls),
         )
         services = _scope_of(manager, up, done, timeout, stop)
         if services is None:
             raise RuntimeError("the Services ended before it started")
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
         manager._services, manager._target = services, config.target
+        manager._on = spawner
         return manager
 
     def spawn(
@@ -124,7 +133,8 @@ class Services(Task):
         """
         launch = _launch_of(service, target, restart, self._target)
         try:
-            task, msg = _launch(self._services, self._inbox, self._ends, launch)
+            chans = (self._inbox, self._ends)
+            task, msg = _launch(self._on, self._services, *chans, launch)
         except StoppedError:  # the manager has cancelled the services' scope
             raise RuntimeError("the Services has stopped") from None
         try:
@@ -209,19 +219,41 @@ class Services(Task):
         return task
 
 
+def _owner(
+    spawner: Spawner, scope: Scope[Any] | None
+) -> Runtime | TaskContext | Scope[Any]:
+    """Whose a manager started on *spawner* in *scope* is."""
+    if isinstance(spawner, Scope):
+        raise TypeError(
+            "Services.start() takes the spawner to go through, and a Scope as scope="
+        )
+    if scope is not None:
+        if not isinstance(scope, Scope):  # as a spawn refuses it
+            raise TypeError(f"scope must be a Scope, not {scope!r}")
+        return scope
+    if isinstance(spawner, Runtime | TaskContext):
+        return spawner
+    raise TypeError(
+        f"Services.start() on {spawner!r} needs scope=, the Scope it belongs to: "
+        "only a Runtime or this_task() can own it"
+    )
+
+
 def _launch(
+    spawner: Spawner,
     scope: Scope[ServiceTask],
     inbox: Chan[Message],
     ends: Chan[TaskDone],
     launch: Launch,
 ) -> tuple[ServiceTask, Spawned]:
-    """Spawn a run of *launch*'s service, held by a gate; its task and Spawned."""
+    """Have *spawner* spawn a run of *launch*'s service in *scope*, held by a
+    gate; its task and Spawned."""
     service = launch.service
     depends_on = _depends_on(service)  # before the spawn: may raise
     go: Promise[None] = Promise()
     ready: Readiness = Promise()
-    gate = After(scope, go)
-    task = spawn(gate, service, ready, launch.target, inbox, ends)
+    gate = After(spawner, go)
+    task = spawn(gate, scope, service, ready, launch.target, inbox, ends)
     return task, Spawned(task.id, service.name, depends_on, go, ready, launch)
 
 
@@ -288,15 +320,6 @@ def _scope_of(
     return up.wait(0)
 
 
-def _own_scope(spawner: Spawner, me: TaskContext) -> Scope[ServiceTask]:
-    """The services' scope, owned by the manager *me*, on *spawner* as the
-    manager is: a Pool bounds them with it."""
-    try:
-        return Scope(spawner, owner=me, task_type=ServiceTask)
-    except ValueError:  # a Scope is their parent already: through the manager
-        return Scope(me, task_type=ServiceTask)
-
-
 def _manage(
     spawner: Spawner,
     inbox: Chan[Message],
@@ -304,16 +327,17 @@ def _manage(
     up: Promise[Scope[ServiceTask] | None],
     thread: list[int],
 ) -> None:
-    """The manager task's function: the services run in a scope of its own,
-    so a cancel that reaches it reaches them."""
+    """The manager task's function: *spawner* spawns the services, as it did
+    the manager, in a scope of its own, so a cancel that reaches it reaches
+    them."""
     me = this_task()
     thread.append(threading.get_ident())
-    with _own_scope(spawner, me) as services:
+    with Scope(me, task_type=ServiceTask) as services:
         up.settle(services)
 
         def respawn(launch: Launch) -> Spawned:
             """Spawn the next run of *launch*'s service."""
-            return _launch(services, inbox, ends, launch)[1]
+            return _launch(spawner, services, inbox, ends, launch)[1]
 
         try:
             manage(me.lg, inbox, ends, services, me.stop, respawn)

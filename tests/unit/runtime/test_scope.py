@@ -5,13 +5,22 @@
 
 from __future__ import annotations
 
+import contextvars
 from abc import ABCMeta, abstractmethod
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import After, Pool, Promise, Scheduler, Scope, Task
-from appinfra.runtime.core.child import _ChildRuntime
+from appinfra.runtime import Config, Runtime, Scheduler, Scope, Task
+from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.child import Asker, _asker, _ChildRuntime, _InChildRuntime
+from appinfra.runtime.core.sent import PLAIN, InScope
+
+
+def a_runtime() -> MagicMock:
+    """What owns a scope here."""
+    return MagicMock(spec=Runtime)
 
 
 class Job(Task):
@@ -134,54 +143,75 @@ def test_a_task_type_its_tasks_cannot_be_made_of_is_refused(
     task_type: object, message: str
 ) -> None:
     with pytest.raises(TypeError, match=message):
-        Scope(MagicMock(), task_type=task_type)  # type: ignore[arg-type]
+        Scope(a_runtime(), task_type=task_type)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("task_type", [Task, Job, Extends])
 def test_task_and_a_subclass_are_taken(task_type: type[Task]) -> None:
-    Scope(MagicMock(), task_type=task_type)
+    Scope(a_runtime(), task_type=task_type)
 
 
-class TestMadeClass:
-    """The class of the objects a spawn through a scope makes, as a child gets it."""
+class TestInAnotherProcess:
+    """What a process that runs a scope's task gets of the scope."""
 
     def test_its_own_task_type(self) -> None:
-        assert Scope(MagicMock(), task_type=Job)._made_class() is Job
+        assert Scope(a_runtime(), task_type=Job)._in_scope().task_type.get() is Job
 
-    def test_an_untyped_scope_nested_in_a_typed_one_makes_tasks(self) -> None:
-        outer = Scope(MagicMock(), task_type=Job)
-        assert Scope(outer)._made_class() is Task
+    def test_a_nested_scopes_task_type_is_its_own_too(self) -> None:
+        outer = Scope(a_runtime(), task_type=Job)
+        assert Scope(outer)._in_scope().task_type.get() is Task
+        assert Scope(outer, task_type=Extends)._in_scope().task_type.get() is Extends
 
-    def test_through_a_pool_an_untyped_scope_makes_the_outer_ones(self) -> None:
-        outer = Scope(MagicMock(), task_type=Job)
-        assert Scope(Pool(Pool(outer, 2), 2))._made_class() is Job
+    def test_an_unnamed_scope_names_as_the_one_it_is_nested_in(self) -> None:
+        outer = Scope(a_runtime(), name="outer")
+        assert Scope(Scope(outer))._in_scope().name == "outer"
+        assert Scope(outer, name="own")._in_scope().name == "own"
 
-    def test_through_a_pool_a_typed_scope_makes_its_own(self) -> None:
-        outer = Scope(MagicMock(), task_type=Job)
-        assert Scope(Pool(outer, 2), task_type=Extends)._made_class() is Extends
-
-    def test_through_a_pool_an_unnamed_scope_names_as_the_outer_one(self) -> None:
-        outer = Scope(MagicMock(), name="outer")
-        assert Scope(Pool(outer, 2))._default_name() == "outer"
-        assert Scope(Pool(outer, 2), name="own")._default_name() == "own"
-
-    def test_through_an_after_an_untyped_scope_is_as_the_outer_one(self) -> None:
-        outer = Scope(MagicMock(), name="outer", task_type=Job)
-        inner = Scope(After(Pool(outer, 2), Promise()))
-        assert inner._made_class() is Job
-        assert inner._default_name() == "outer"
-
-    def test_a_class_sent_to_another_process_is_at_module_level(self) -> None:
+    def test_a_task_type_not_at_module_level_is_refused(self) -> None:
         class Local(Task):
             pass
 
-        assert Scope(MagicMock(), task_type=Job)._in_scope().task_type.get() is Job
         with pytest.raises(TypeError, match="define it at module level"):
-            Scope(MagicMock(), task_type=Local)._in_scope()
+            Scope(a_runtime(), task_type=Local)._in_scope()
 
 
 def test_the_outer_scope_of_one_on_a_child_runtime_asks_that_runtime_nothing() -> None:
-    child = MagicMock(spec=_ChildRuntime)  # a stop of the runtime raises here
+    child = MagicMock(spec=_ChildRuntime)
+    scope = Scope(child)
     child._main_scope.side_effect = AssertionError("the main scope was asked for")
-    assert Scope(child)._outer() is None
-    assert Scope(Pool(Scope(MagicMock()), 2))._outer() is not None
+    assert scope._outer() is None
+    assert Scope(scope)._outer() is scope
+
+
+def test_a_scope_made_in_a_child_has_its_name_without_making_a_runtime() -> None:
+    child = _ChildRuntime(Config(), 1, False)
+    child._parts = (MagicMock(), MagicMock(), MagicMock(), InScope("outer", PLAIN), 1)
+    assert Scope(Scope(child))._default_name() == "outer"
+    assert child._runtime is None
+
+
+def test_a_scope_made_in_a_child_names_its_tasks_itself() -> None:
+    """Whatever spawns them: no spawner there has to know the name."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope("outer", PLAIN)
+    spawn = MagicMock()
+    Scope(Scope(child))._hold(spawn, None)
+    Scope(Scope(child))._hold(spawn, "own")
+    assert [call.args for call in spawn.call_args_list] == [("outer",), ("own",)]
+
+
+def test_a_spawn_in_a_child_leaves_the_spawning_tasks_context_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another task may read there, meanwhile, which scope that task is in."""
+    asker = Asker(1, InScope("its own", PLAIN))
+    caller = contextvars.copy_context()
+    seen: list[Asker | None] = []
+
+    def spawn_as(*_: Any, **__: Any) -> None:
+        seen.extend((_asker.get(), caller.get(_asker)))
+
+    monkeypatch.setattr(_Runtime, "_spawn_as", spawn_as)
+    runtime = object.__new__(_InChildRuntime)
+    caller.run(runtime._spawn_known, asker)
+    assert seen == [asker, None]

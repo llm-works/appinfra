@@ -22,8 +22,19 @@ from ..chan import Chan, ClosedError, Latest
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..core.runtime import Runtime
-from ..core.task import Spawner, SpawnsFor, Target, Task, TaskDone, this_task
+from ..core.task import (
+    Binding,
+    H,
+    Spawner,
+    SpawnsFor,
+    Target,
+    Task,
+    TaskDone,
+    _spawn_in,
+    this_task,
+)
 from ..errors import StoppedError, TaskLostError
+from ..scope import Scope
 from .dispatcher import Dispatcher
 from .job import STOPPED, SUBMIT, Settles, _Job
 from .policy import Lane, Load, Policy
@@ -86,7 +97,7 @@ def serve(
     # The child's runtime stand-in, not its runtime: a worker spawned through
     # it is owned, so it is cancelled as this process's runtime stops. The
     # main runtime spawns it, bound to the Scheduler (Workers)
-    rt = task._spawner
+    rt = task._binding
     assert isinstance(rt, SpawnsFor)
     # Unbounded, as Scheduler._events: posted to, so it must stay so
     events: Chan[Any] = Chan(None)
@@ -129,15 +140,16 @@ class Workers:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Scope[H] | None = None,
+    ) -> H:
         """As _spawn_for(). Called by nothing: with it Workers is a SpawnsFor,
         which Runtime._places() checks before it spawns through one."""
-        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        return _spawn_in(scope, self, (fn, args, name, done, target, derive_lg))
 
     @on_io
     def _spawn_for(
         self,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -147,7 +159,7 @@ class Workers:
         task_id: int | None = None,
     ) -> Task:
         """rt-io: spawn what the scheduler's process asked for, its worker."""
-        # *spawner* is not used: a worker spawns through the scheduler
+        # *binding* is not used: a worker spawns through the scheduler
         call = (fn, args, name, done, target, derive_lg, task_id)
         task = self._rt._spawn_for(self._sched, *call)
         with self._lock:
@@ -173,7 +185,7 @@ class Stub:
         self,
         rt: Runtime,
         sched: Spawner,
-        on: SpawnsFor,
+        scope: Scope | None,
         *,
         dispatches: type[Dispatcher],
         policy: Policy,
@@ -181,8 +193,8 @@ class Stub:
         events: Chan[Any],
         worker: Callable[..., None],
     ) -> None:
-        """Start a *dispatches* per *policy* as a process task spawned on
-        *on*. *events* is what the jobs' Tasks of *sched* send on."""
+        """Start a *dispatches* per *policy* as a process task of *rt*'s in
+        *scope*. *events* is what the jobs' Tasks of *sched* send on."""
         self._events = events
         # The scheduler's own events Chan, homed in its process, sent once
         self._up: Chan[Chan[Any]] = Chan(1)
@@ -193,9 +205,14 @@ class Stub:
         self._error: BaseException | None = None  # what the jobs left end with
         # True once its process has said it shut down, or has ended
         self.down = False
-        call = (dispatches, policy, name, worker, self._up, loads, events)
-        options = (name, None, Target.ISOLATED, name)
-        self.task = on._spawn_for(self._workers, serve, call, *options)
+        args = (dispatches, policy, name, worker, self._up, loads, events)
+
+        def spawn(name: str | None) -> Task:
+            # Held by the scope; what it spawns goes through the workers
+            call = (self._workers, serve, args, name, None, Target.ISOLATED, name)
+            return rt._spawn_as(*call, held_by=scope)
+
+        self.task = spawn(name) if scope is None else scope._hold(spawn, name)
         try:
             pump = rt.spawn(self._pump, name=f"{name}-stub", target=Target.LOCAL)
             pump.detach()

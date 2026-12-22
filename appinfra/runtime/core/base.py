@@ -15,7 +15,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterable
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from ...log import Logger, LoggerFactory
 from ...time import delta_str, since, start
@@ -39,8 +39,21 @@ from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .node import Branch, Member, Node, add, levels, owned, remove
 from .shutdown import STAGE_TIMEOUT, _joined, _left
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
+from .task import (
+    Binding,
+    H,
+    Target,
+    Task,
+    TaskDone,
+    TaskKind,
+    _in_task,
+    _spawn_in,
+    _Task,
+)
 from .thread import _ThreadTask
+
+if TYPE_CHECKING:  # A cycle: a Scope is made on a runtime
+    from ..scope import Scope
 
 # The thread that stops the tasks of a runtime that failed (_fail())
 FAIL_THREAD = "appinfra-rt-fail"
@@ -130,7 +143,8 @@ class _Runtime:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Scope[H] | None = None,
+    ) -> H:
         """Call *fn*(*args*) as a task, where *target* says.
 
         Args:
@@ -141,19 +155,22 @@ class _Runtime:
                 process: arguments and outcome are pickled. None is the
                 runtime config's default_target.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
+            scope: The Scope the task belongs to: stopped and waited for with
+                it, and of its task_type. None is none.
 
         Raises:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
+            StoppedError: If *scope* takes no more tasks.
             TypeError: If *fn* is the spawner's to place and does not pickle.
             ValueError: For SCHED with no Scheduler to place it: the runtime
                 has no spawner, and this is not a Scheduler's worker.
         """
-        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        return _spawn_in(scope, self, (fn, args, name, done, target, derive_lg))
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -162,14 +179,14 @@ class _Runtime:
         derive_lg: str | None,
         task_id: int | None = None,
     ) -> Task:
-        """spawn(), for a task whose this_task() spawns through *spawner*.
+        """spawn(), for a task whose this_task() spawns through *binding*.
         *task_id* is its id if not None: one no other task has."""
-        call = (spawner, fn, args, name, done, target, derive_lg, task_id)
+        call = (binding, fn, args, name, done, target, derive_lg, task_id)
         return self._spawn_as(*call)
 
     def _spawn_as(
         self,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -179,9 +196,11 @@ class _Runtime:
         task_id: int | None = None,
         *,
         context_id: int | None = None,
+        held_by: Branch[Any] | None = None,
     ) -> Task:
         """_spawn_for(); this_task() in the task gives *context_id* for its id
-        if not None, in place of the one the runtime holds it by."""
+        if not None, in place of the one the runtime holds it by. *held_by* is
+        as for _admit()."""
         name = _task_name(name)
         derive_lg = _lg_suffix(derive_lg)
         target = _task_target(target, Target.LOCAL)
@@ -190,42 +209,44 @@ class _Runtime:
         def make(_: Callable[[_Task], None], task_id: int, stop: StopSignal) -> _Task:
             # e.g. derive_lg's name held by a library's logger: raises
             call = (task_id, name, fn, args, stop, target, derive_lg)
-            t = self._task_for(*call, spawner)
+            t = self._task_for(*call, binding)
             if context_id is not None:
                 t.known_as(context_id)
             return t
 
-        return self._admit(make, task_id, done, spawner)
+        return self._admit(make, task_id, done, binding, held_by)
 
     def _admit(
         self,
         make: Callable[[Callable[[_Task], None], int, StopSignal], _Task],
         task_id: int | None,
         done: Chan[TaskDone] | None,
-        spawner: Spawner,
+        binding: Binding,
+        held_by: Branch[Any] | None = None,
     ) -> Task:
         """Take the task *make*(on_end, id, stop) makes among the runtime's,
-        bound to *spawner*, and launch it, once it has passed the gates of the
+        bound to *binding*, and launch it, once it has passed the gates of the
         spawn under way; its id is *task_id* if not None. *on_end* is what the
-        task reports its end to."""
+        task reports its end to. The Scope that holds it is *held_by*, or if
+        None, *binding* if that is one."""
         fork.check()
         gates = take_gates()  # before the task is made: it does not inherit them
         stop = StopSignal()
         with self._lock:
             if not self._started_runtime or self._closing:
                 raise self._not_running()
-            self._claim(spawner)
+            held_by = self._claim(binding, held_by)
             assert self._io is not None  # set as the runtime starts
             task_id = self._ids.take() if task_id is None else task_id
             t = make(self._end_hook, task_id, stop)
-            t.bind(spawner, self._io.call_soon)
+            t.bind(binding, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
             if late := self._root.is_set():
                 stop.set()
-            t.done_chan = done
+            t.done_chan, t.held_by = done, held_by
             self._tasks[task_id] = t
-            add(self._node, t, spawner, self._runs)
+            add(self._node, t, held_by, self._runs)
             # Under the lock, so the runtime's cancel() never finds a task here neither
             # launched nor pending
             if gates:
@@ -252,10 +273,10 @@ class _Runtime:
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        binding: Binding,
     ) -> _Task:
         """The task for *fn*: on the loop if it makes a coroutine, else on a
-        thread. *spawner* is what its this_task() spawns through."""
+        thread. *binding* is what its this_task() spawns through."""
         assert target is not Target.ISOLATED, "made by a subclass"
         lg = (
             self._lg if derive_lg is None else LoggerFactory.derive(self._lg, derive_lg)
@@ -275,16 +296,21 @@ class _Runtime:
             t.stop.set()
             raise
 
-    def _claim(self, spawner: Spawner) -> None:
-        """Bind a Scope *spawner* to this runtime, under the lock, before a
-        task is made: RuntimeError if it is another runtime's."""
-        if not isinstance(spawner, Branch):
-            return
-        node = spawner._node
+    def _claim(
+        self, binding: Binding, held_by: Branch[Any] | None
+    ) -> Branch[Any] | None:
+        """The Scope that holds a task bound to *binding*, as _admit() has it,
+        or None; bound to this runtime, under the lock, before the task is
+        made: RuntimeError if it is another runtime's."""
+        scope = binding if held_by is None else held_by
+        if not isinstance(scope, Branch):
+            return None
+        node = scope._node
         if node.rt is None:
             node.rt = self
         elif node.rt is not self:
             raise RuntimeError("the scope belongs to another runtime")
+        return scope
 
     def _walk(self) -> list[_Task]:
         """Every task in the tree, each once, under the lock, then any of the
@@ -414,7 +440,7 @@ class _Runtime:
         if self._tasks.pop(t.id, None) is not t:
             return False
         # Out of _tasks first: _runs() then says an owner it leaves has ended
-        remove(self._node, t, t.spawner())
+        remove(self._node, t, t.held_by)
         return True
 
     def _ends_within(self, t: _Task, timeout: float | None) -> bool:

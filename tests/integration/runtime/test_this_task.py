@@ -288,7 +288,7 @@ class TestSpawner:
         started = threading.Event()
         caller = threading.Thread(
             target=lambda: spawned.append(
-                Scope(context).spawn(stops_with_its_spawner, started)
+                rt.spawn(stops_with_its_spawner, started, scope=Scope(context))
             )
         )
         caller.start()

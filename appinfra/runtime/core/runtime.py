@@ -42,7 +42,7 @@ from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
 from .process import _ProcessTask
 from .sent import InScope
-from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
+from .task import Binding, SpawnsFor, Target, Task, TaskDone, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scheduler is made on a Runtime, which may have one
     from ..scheduler import Scheduler
@@ -162,7 +162,7 @@ class Runtime(_Runtime):
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
         this runtime."""
-        # A Scheduler alone places a task: a Pool or a Scope only passes it on
+        # A Scheduler alone places a task: a Pool only passes it on
         if not _is_scheduler(made):
             raise TypeError(f"spawner must return a Scheduler, not {made!r}")
         if made._rt is not self:
@@ -189,7 +189,7 @@ class Runtime(_Runtime):
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        binding: Binding,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -202,10 +202,10 @@ class Runtime(_Runtime):
         the task; *target* None is the config's default_target."""
         target = _task_target(target, self._config.default_target)
         placer = self._placer(target)
-        call = (spawner, fn, args, name, done, target, derive_lg, task_id)
+        call = (binding, fn, args, name, done, target, derive_lg, task_id)
         if placer is None:
-            if target is Target.ISOLATED and isinstance(spawner, Scope):
-                spawner._in_scope()  # refused here, not as its child starts
+            if target is Target.ISOLATED and isinstance(binding, Scope):
+                binding._in_scope()  # refused here, not as its child starts
             return super()._spawn_for(*call)
         return placer._spawn_for(*call)
 
@@ -242,14 +242,14 @@ class Runtime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        binding: Binding,
     ) -> _Task:
         """The task that calls *fn*: in a process if ISOLATED, else as _Runtime's."""
         if target is not Target.ISOLATED:
             call = (task_id, name, fn, args, stop, target, derive_lg)
-            return super()._task_for(*call, spawner)
+            return super()._task_for(*call, binding)
         assert self._io is not None  # started: spawn() checked it
-        child = _ChildRuntime(self._config, next(self._blocks), self._sched(spawner))
+        child = _ChildRuntime(self._config, next(self._blocks), self._sched(binding))
         assert self._peers is not None  # made with rt-io
         return _ProcessTask(
             self._lg,
@@ -303,13 +303,14 @@ class Runtime(_Runtime):
         """rt-io: spawn what *process*'s child asks for, in the Scope its task
         *asker* is in, or *process*; through the one made there, *view*, if
         not None."""
-        on = self._places(process.spawner(), target)
-        scope = self._scope_of(asker, process.spawner())
+        on = self._places(process.binding(), target)
+        scope = self._scope_of(asker, process.binding())
         if view is not None:
-            scope = _mirror(on if scope is None else scope, view)
+            scope = _mirror(self if scope is None else scope, view)
         nested = self._is_nested(process)
 
-        def spawn(name: str | None) -> Task:
+        def spawn(_: str | None) -> Task:
+            # Not a default of *scope*'s: the child gave it its scopes' name
             by = on if scope is None else scope
             call = (by, fn, args, name, done, target, derive_lg, task_id)
             if _is_scheduler(on):
@@ -325,34 +326,34 @@ class Runtime(_Runtime):
         """True if *process*'s child asks for one of a Scheduler's jobs, for
         another of its own: itself, or through a process task the job spawned."""
         if self._spawner is None:
-            return _is_scheduler(process.spawner())
+            return _is_scheduler(process.binding())
         # With a spawner of the runtime's, that one's jobs alone
-        return process.nested or process.spawner() is self._spawner
+        return process.nested or process.binding() is self._spawner
 
-    def _places(self, starter: Spawner | None, target: Target | None) -> SpawnsFor:
+    def _places(self, starter: Binding | None, target: Target | None) -> SpawnsFor:
         """What spawns a task with *target* that a child asks for whose process
         task spawns through *starter*: a Scheduler, or this runtime."""
         on = starter if isinstance(starter, SpawnsFor) else self
         # With a spawner of the runtime's, a Scheduler places its own alone
         routed = self._spawner is not None and _is_scheduler(on)
-        if on is not self and not routed and not isinstance(on, Scope):
+        if on is not self and not routed:
             return on
         placer = self._placer(_task_target(target, self._config.default_target))
         return self if placer is None else placer
 
-    def _sched(self, starter: Spawner) -> bool:
+    def _sched(self, starter: Binding) -> bool:
         """True if a SCHED task that a child asks for, whose process task spawns
         through *starter*, has a Scheduler to place it, as _places() finds one:
         the runtime's spawner, or the Scheduler whose worker the child is."""
         return self._make_spawner is not None or _is_scheduler(starter)
 
-    def _scope_of(self, asker: int | None, starter: Spawner | None) -> Scope | None:
+    def _scope_of(self, asker: int | None, starter: Binding | None) -> Scope | None:
         """The Scope of task *asker*; if None, the one *starter* is, if any."""
         if asker is None:
             return starter if isinstance(starter, Scope) else None
         with self._lock:
             t = self._tasks.get(asker)
-        scope = None if t is None else t.spawner()
+        scope = None if t is None else t.binding()
         if not isinstance(scope, Scope):
             raise RuntimeError(f"task {asker} has ended: its scope takes no more of it")
         return scope
@@ -486,11 +487,15 @@ def _check_may_roll_back() -> None:
     check_off_io("Runtime.start() with a spawner")
 
 
-def _mirror(on: Spawner, view: InScope) -> Scope:
-    """A Scope made in a child, *view* of it, here: on *on*, the Scope its
-    task is in, as the child's is on that task. What a task spawned through
-    it is held in. TypeError if its class cannot be imported here."""
-    return Scope(on, name=view.name, task_type=view.task_type.get())
+def _mirror(owner: Runtime | Scope, view: InScope) -> Scope:
+    """A Scope made in a child, *view* of it, here: *owner*'s, the Scope its
+    task is in or this runtime. What a task spawned in it there is held in.
+    TypeError if its class cannot be imported here."""
+    scope = Scope(owner, name=view.name, task_type=view.task_type.get())
+    # As the child has it: with no name, none of the scopes around it here has
+    # one for it either, as *owner* may be a scope it is not in there
+    scope._view = view
+    return scope
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
-import functools
+from typing import Any
 
 from ..runtime import (
     After,
     Chan,
     ChanRecv,
+    Scope,
     StopSignal,
     Target,
     Task,
@@ -91,19 +92,21 @@ class ServiceTask(Task):
 
 def spawn(
     gate: After,
+    scope: Scope[ServiceTask],
     service: Service,
     ready: Readiness,
     target: Target,
     inbox: Chan[Message],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task through *gate*, with *ready* its readiness."""
+    """Spawn *service*'s task in *scope* through *gate*, with *ready* its
+    readiness."""
+    call: tuple[Any, ...]
     # The same lifecycle either way; a sync service is placed as sync work
-    spawn = functools.partial(gate.spawn, name=service.name, target=target, done=done)
     if isinstance(service, AsyncService):
-        task = spawn(run, service, [ready], inbox, as_is)
+        call = (run, service, [ready], inbox, as_is)
     else:
-        task = spawn(run_on_sync_lane, service, [ready], inbox)
-    assert isinstance(task, ServiceTask), "spawned in a Scope of ServiceTask"
+        call = (run_on_sync_lane, service, [ready], inbox)
+    task = gate.spawn(*call, name=service.name, target=target, done=done, scope=scope)
     task._ready = ready
     return task

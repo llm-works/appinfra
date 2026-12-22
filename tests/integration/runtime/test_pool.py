@@ -479,7 +479,7 @@ class TestTheTask:
         assert spawned.endswith("/spawned")
         assert rt.spawn(parent).wait(DUE).endswith("/nested")
 
-    def test_in_front_of_a_scope_of_this_task_its_tasks_stop_with_the_caller(
+    def test_in_a_scope_of_this_task_its_tasks_stop_with_the_caller(
         self, rt: Runtime
     ) -> None:
         """The calling task owns the scope they are in: the caller's cancel
@@ -487,7 +487,7 @@ class TestTheTask:
         held = Held()
 
         def parent() -> Task:
-            child = Pool(Scope(this_task()), 2).spawn(held)
+            child = Pool(rt, 2).spawn(held, scope=Scope(this_task()))
             assert held.entered.wait(DUE)
             return child
 
