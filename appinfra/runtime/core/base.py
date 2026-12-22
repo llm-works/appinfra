@@ -726,14 +726,21 @@ class _Runtime:
             raise RuntimeError("a task cannot await the end of its own loop")
         return await asyncio.to_thread(self.join, timeout)
 
-    def _end(self, timeout: float | TimeoutPolicy | None = None) -> None:
+    def _end(
+        self, timeout: float | TimeoutPolicy | None = None, *, announce: bool = False
+    ) -> None:
         """cancel(*timeout*), then join(): the runtime is closed also once the
         cancel raised an interrupt, which goes on in place of a failure. An
-        interrupt in the join kills the tasks still running."""
+        interrupt in the cancel or the join kills the tasks still running.
+        *announce*, after a first interrupt, first logs that a second kills."""
         try:
+            if announce:  # in the try: a second Ctrl-C at the prompt kills
+                self._lg.info("interrupted: stopping in order; interrupt again to kill")
             self.cancel(timeout)
-        except BaseException:
+        except BaseException as e:
             self.cancel(timeout)  # if cut short before it asked for the end
+            if isinstance(e, KeyboardInterrupt):
+                self._kill_interrupted()
             with contextlib.suppress(RuntimeFailedError):
                 self._join_runtime(None, kill=True)
             raise
@@ -743,8 +750,10 @@ class _Runtime:
         """_end(), in a coroutine: the event loop runs meanwhile."""
         try:
             self.cancel()
-        except BaseException:
+        except BaseException as e:
             self.cancel()  # if cut short before it asked for the end
+            if isinstance(e, KeyboardInterrupt):
+                self._kill_interrupted()
             with contextlib.suppress(RuntimeFailedError):
                 await self._ajoin_or_kill()
             raise

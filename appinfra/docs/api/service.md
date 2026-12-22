@@ -223,8 +223,11 @@ gives them more. A service killed counts as ended, and those it depended on go o
 
 Ctrl-C in a terminal is such a stop: it leaves the `with Runtime(lg) as rt:` block, whose cancel
 ends the services in this order, `ISOLATED` and Scheduler ones included, since a child process
-does not see the terminal's Ctrl-C itself. A second Ctrl-C kills what still runs (see the
-runtime's [Ctrl-C](runtime.md#ctrl-c)); `examples/13_runtime/ctrl_c.py` shows both.
+does not see the terminal's Ctrl-C itself. A second Ctrl-C kills what still runs;
+`examples/13_runtime/ctrl_c.py` shows both. A SIGTERM to the main process stops in the same
+order where the program maps it to `KeyboardInterrupt`, as the App framework does; under
+systemd that takes `KillMode=mixed` (see the runtime's
+[Ctrl-C and SIGTERM](runtime.md#ctrl-c-and-sigterm)).
 
 A kill is `Task.kill()`. A `Service` on a thread that ignores its stop cannot be ended: its task
 is lost at the kill, with a warning, and its thread is left running. An `AsyncService` is
