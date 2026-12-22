@@ -17,8 +17,12 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol, TypeVar, cast
 
-from .deadline import unbounded
+from .deadline import deadline_in, time_left, unbounded
 from .waits import Watcher, current_watcher, wait_of
+
+# Seconds the main thread blocks at a time: the longest a signal that arrives
+# just before it blocks goes unhandled
+_SLICE = 0.1
 
 
 class Outcome(enum.Enum):
@@ -138,7 +142,25 @@ class ThreadWaiter(Waiter):
     def wait(self, timeout: float | None) -> bool:
         """Block until woken or *timeout* seconds pass; False on the timeout."""
         timeout = unbounded(timeout)
+        lasts = timeout is None or timeout > _SLICE
+        if lasts and threading.get_ident() == threading.main_thread().ident:
+            return self._wait_in_slices(timeout)
         return self._lock.acquire(timeout=-1 if timeout is None else timeout)
+
+    def _wait_in_slices(self, timeout: float | None) -> bool:
+        """wait() on the main thread, which has signals to handle."""
+        # Python runs signal handlers on this thread alone, between bytecodes. A
+        # signal that arrives just before the lock blocks does not interrupt it:
+        # its handler runs once the acquire returns, so none may block for long
+        deadline = deadline_in(timeout)
+        while True:
+            left = time_left(deadline)
+            if self._lock.acquire(
+                timeout=_SLICE if left is None else min(left, _SLICE)
+            ):
+                return True
+            if left is not None and left <= _SLICE:
+                return False
 
 
 class LoopWaiter(Waiter):

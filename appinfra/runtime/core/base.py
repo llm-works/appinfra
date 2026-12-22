@@ -102,7 +102,7 @@ class _Runtime:
         self._started_runtime = self._closing = self._close_claimed = False
         # Set, with when, by the first cancel(), kill() or failure: join() waits
         # for it; _closed, once a join() has closed the runtime
-        self._end_asked, self._end_asked_at = threading.Event(), 0.0
+        self._end_asked, self._end_asked_at = StopSignal(), 0.0
         self._closed = threading.Event()
         # What the runtime's first cancel gave its tasks, Flat(0) once killed:
         # join() cancels with it a task no cancel reached (_cancel_strays())
