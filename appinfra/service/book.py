@@ -234,7 +234,9 @@ class Book:
             self._lookups.pop(msg.name, None)
 
     def stop_restarts(self) -> None:
-        """Restart nothing from now on; those waiting on a restart fail."""
+        """Restart nothing from now on; those waiting on a restart fail. Once only."""
+        if self._stopping:
+            return
         self._stopping = True
         for name, (_, error) in self._restarts.cancel():
             self._give_up(name, error)
