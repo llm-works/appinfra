@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any, Protocol, TypeVar, cast
 
+from .deadline import unbounded
 from .waits import Watcher, current_watcher, wait_of
 
 
@@ -136,6 +137,7 @@ class ThreadWaiter(Waiter):
 
     def wait(self, timeout: float | None) -> bool:
         """Block until woken or *timeout* seconds pass; False on the timeout."""
+        timeout = unbounded(timeout)
         return self._lock.acquire(timeout=-1 if timeout is None else timeout)
 
 

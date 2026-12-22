@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 
@@ -14,8 +15,14 @@ def check_valid(timeout: float | None) -> None:
         raise ValueError(f"timeout must be 0 or more, or None, not {timeout}")
 
 
+def unbounded(timeout: float | None) -> float | None:
+    """*timeout*, None for math.inf: a wait without a bound either way."""
+    return None if timeout is None or math.isinf(timeout) else timeout
+
+
 def deadline_in(timeout: float | None) -> float | None:
     """The monotonic time *timeout* seconds from now; None without one."""
+    timeout = unbounded(timeout)
     return None if timeout is None else time.monotonic() + timeout
 
 
