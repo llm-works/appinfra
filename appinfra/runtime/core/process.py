@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import multiprocessing as mp
+import os
 import pickle
 import sys
 import threading
@@ -334,9 +335,10 @@ class _ProcessTask(_Task):
         # Checked as the task was spawned, and made once
         in_scope = scope._in_scope() if isinstance(scope, Scope) else None
         call = (self.id, self.name, in_scope, fn, args)
+        own_group = self._config.own_process_group
         return ctx.Process(
             target=_child,
-            args=(call, carried, crossing.linked, self._spawner),
+            args=(call, carried, crossing.linked, self._spawner, own_group),
             name=_label(self.id, self.name),
         )
 
@@ -487,9 +489,15 @@ def _child(
     lg_carry: tuple[Carried, str | None],
     linked: Linked,
     spawner: _ChildSpawner,
+    own_group: bool,
 ) -> None:
     """The child's main: run the call as a thread task, inline, and report its
-    outcome on the run's link (*linked*)."""
+    outcome on the run's link (*linked*); in a process group of its own if
+    *own_group*."""
+    # Out of the terminal's process group: its Ctrl-C reaches the main process
+    # alone, whose stop then reaches this child, after those depending on it
+    if own_group:
+        os.setpgrp()
     _, stop = open_child(linked)
     read_sent()
     lg = child_lg(lg_carry[0])

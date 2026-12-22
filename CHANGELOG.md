@@ -126,6 +126,10 @@ For API stability guarantees and deprecation policy, see
   another, and reports where each run's wall-clock time went: phases to the process exit, busy
   workers over time, the tests holding up the finish, the longest tests and modules.
   `APPINFRA_DEV_TEST_PROFILE_ARGS` picks the runs and caps their workers (`-c 1 unit`).
+- Ctrl-C reaches only the main process, whose `with Runtime` stops every task in order,
+  services by their dependencies wherever they run; a second Ctrl-C kills what still runs.
+  Each child process leads a process group of its own unless `process.own_process_group` is
+  `false`. See `examples/13_runtime/ctrl_c.py`.
 
 ### Changed
 - `make check`'s test runs freeze the collected tests out of the garbage collector's reach,

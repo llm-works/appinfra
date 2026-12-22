@@ -34,10 +34,16 @@ class ProcessConfig:
         log_buffer: Bytes of records a child may have on their way to the
             handlers before its log calls wait: the buffer of its log socket,
             below 2 GiB, which the OS may round or cap.
+        own_process_group: Each child leads a process group of its own, out
+            of the terminal's: its Ctrl-C reaches the main process alone,
+            whose stop reaches the children in order. False keeps them in the
+            caller's group, for a program that handles the terminal's signals
+            in its children.
     """
 
     method: str = "forkserver"
     log_buffer: int = 256 << 10
+    own_process_group: bool = True
 
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if any is invalid."""
@@ -54,6 +60,10 @@ class ProcessConfig:
         if not 0 < log_buffer < 1 << 31:  # a C int, as a socket option takes
             raise ValueError(
                 f"log_buffer must be between 1 and {(1 << 31) - 1}, not {log_buffer}"
+            )
+        if not isinstance(self.own_process_group, bool):
+            raise ValueError(
+                f"own_process_group must be a bool, not {self.own_process_group!r}"
             )
 
 

@@ -451,6 +451,8 @@ class Runtime(_Runtime):
         """_end(), with *exc* in flight. A failed runtime's RuntimeFailedError
         replaces an Exception, most likely its consequence, but not an
         interrupt: that goes on, the failure logged as it came."""
+        if isinstance(exc, KeyboardInterrupt):
+            self._lg.info("interrupted: stopping in order; interrupt again to kill")
         try:
             self._end()
         except RuntimeFailedError:

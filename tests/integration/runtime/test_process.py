@@ -100,6 +100,10 @@ def child_pid() -> int:
     return os.getpid()
 
 
+def pid_and_group() -> tuple[int, int]:
+    return os.getpid(), os.getpgrp()
+
+
 def pids_of_one_spawned_with_no_target() -> tuple[int, int]:
     """This process's pid, and that of a task it spawns with no target."""
     return os.getpid(), this_task().spawn(child_pid).wait(DUE)
@@ -190,6 +194,19 @@ class TestOutcome:
             rt.spawn(child_pid, target=Target.ISOLATED).wait(timeout=30.0)
             != os.getpid()
         )
+
+    def test_it_leads_a_process_group_of_its_own(self, rt: Runtime) -> None:
+        """Out of the terminal's group: its Ctrl-C reaches the main process
+        alone, whose stop reaches the child in order."""
+        pid, group = rt.spawn(pid_and_group, target=Target.ISOLATED).wait(30.0)
+        assert group == pid != os.getpgrp()
+
+    def test_it_stays_in_the_callers_group_if_configured_so(self) -> None:
+        """For a program that handles the terminal's signals in its children."""
+        config = local_config(process=ProcessConfig(own_process_group=False))
+        with Runtime(quiet_lg(), config) as rt:
+            _, group = rt.spawn(pid_and_group, target=Target.ISOLATED).wait(30.0)
+        assert group == os.getpgrp()
 
     def test_no_target_is_isolated_where_the_config_says(self) -> None:
         """In the main process and in a child alike."""
@@ -441,6 +458,30 @@ class TestKill:
         assert task.process.detail().exitcode == -signal.SIGKILL
         del started  # freed here: the error caught keeps this frame in a cycle
 
+    def test_an_interrupt_in_a_with_blocks_stop_kills_the_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a second Ctrl-C while leaving the with block: the child deaf to
+        its stop gets SIGKILL, and has ended once the interrupt goes on."""
+        with (
+            pytest.raises(KeyboardInterrupt),
+            Runtime(quiet_lg(), local_config()) as rt,
+        ):
+            started = rt.process_context.Event()
+            task = rt.spawn(ignores_everything, started, target=Target.ISOLATED)
+            assert started.wait(30.0)
+            ends_within = rt._ends_within  # Private
+
+            def interrupted_once(*args: Any) -> bool:
+                monkeypatch.setattr(rt, "_ends_within", ends_within)
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(rt, "_ends_within", interrupted_once)
+            raise KeyboardInterrupt  # the first
+        assert task.process is not None
+        assert task.process.detail().exitcode == -signal.SIGKILL
+        del started
+
 
 class TestKindAndDetail:
     """What a task tells about how it runs: its kind, and for a process task
@@ -626,6 +667,7 @@ class TestStop:
                 (MagicMock(), None),
                 controls_module.Linked(far, MagicMock(), child_log, 0, 1),
                 MagicMock(),  # the call is skipped: nothing spawns
+                False,  # this process: pytest keeps its group
             )
             if before == "stop":
                 control = frames.get(timeout=DUE)

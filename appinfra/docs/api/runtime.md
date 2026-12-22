@@ -101,7 +101,9 @@ that is not a string raises `TypeError`, an empty one `ValueError`.
 
 `target=Target.ISOLATED` calls the function in a child process, started with the runtime's
 start method (`forkserver` unless [configured](#configuration) otherwise); the returned `Task`
-is waited for and cancelled like any other.
+is waited for and cancelled like any other. The child leads a process group of its own, as do
+the processes it runs, unless `process.own_process_group` is `false`: a terminal's Ctrl-C does
+not reach them, the parent's stop does (see [Ctrl-C](#ctrl-c)).
 
 ```python
 from appinfra.runtime import Runtime, Target, this_task
@@ -769,6 +771,27 @@ runtime's end stops.
 rt.cancel(10.0).join()  # each task ended: by itself, by its hard stop, or lost
 ```
 
+### Ctrl-C
+
+A terminal's Ctrl-C reaches the main process alone: each child process leads a process group of
+its own (see [Processes](#processes)). It raises `KeyboardInterrupt` there, and leaving the
+`with Runtime(lg) as rt:` block stops every task in order, as `cancel()` does, each child told
+over its link. A service of `appinfra.service` finalizes after the services depending on it,
+wherever each runs.
+
+A second Ctrl-C while that stop runs kills what still runs, as `kill()` does, logs the tasks it
+kills, and the `KeyboardInterrupt` goes on: the block is left within the largest `kill_timeout`
+among them, plus about a second to close the runtime. Under `asyncio.run()`, whose first Ctrl-C
+cancels the main task, `async with Runtime(lg) as rt:` does the same on the second: a cancel or
+an interrupt while it awaits the stop. A plain `rt.join()` an interrupt cuts short only closes
+the runtime, as [Stopping](#stopping) says.
+
+The runtime installs no signal handler: it acts on a `KeyboardInterrupt`, which Python raises
+for SIGINT unless a handler of the program's own does otherwise, as the App framework's ignores
+a second signal. `process.own_process_group: false` (see [Configuration](#configuration)) keeps
+the children in the caller's process group, for a program that handles the terminal's signals
+in them.
+
 ### Configuration
 
 Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides them in code, and
@@ -822,6 +845,7 @@ runtime:
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
+| `process.own_process_group` | `true` | each process task's child leads a process group of its own, out of the terminal's: its Ctrl-C reaches the main process alone (see [Ctrl-C](#ctrl-c)). `false` keeps the children in the caller's group, for a program that handles the terminal's signals in them |
 | `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's |
 | `stop_share` | `0.7` | what each level down gets of its owner's timeout, for its own timeout and `kill_timeout` together, when a cancel is given seconds or nothing: the share of its `Reduced`, in (0, 1] |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |

@@ -221,6 +221,11 @@ can interrupt it; an `AsyncService` or an `ISOLATED` service gets 0.6 s more to 
 `services.cancel(30.0)`, `rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config
 gives them more. A service killed counts as ended, and those it depended on go on.
 
+Ctrl-C in a terminal is such a stop: it leaves the `with Runtime(lg) as rt:` block, whose cancel
+ends the services in this order, `ISOLATED` and Scheduler ones included, since a child process
+does not see the terminal's Ctrl-C itself. A second Ctrl-C kills what still runs (see the
+runtime's [Ctrl-C](runtime.md#ctrl-c)); `examples/13_runtime/ctrl_c.py` shows both.
+
 A kill is `Task.kill()`. A `Service` on a thread that ignores its stop cannot be ended: its task
 is lost at the kill, with a warning, and its thread is left running. An `AsyncService` is
 interrupted where it awaits, and an `ISOLATED` one is sent SIGKILL: each has the cancel's
