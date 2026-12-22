@@ -21,15 +21,16 @@ from ..chan.chan import Pickled
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..core.ends import _noop
+from ..core.kind import TaskKind
 from ..core.sent import InScope
-from ..core.task import TaskKind, _Task
+from ..core.task import _Task
 from ..errors import StoppedError
 from .policy import Lane
 from .worker import _NO_CALL
 
 # Events of a job's handle to the scheduler's serving task
 SUBMIT = "submit"  # (SUBMIT, job): queue it
-# (STOP, job id, TOLD_CANCEL or TOLD_KILL, a cancel's policy: _Task.cancel_to_send())
+# (STOP, job id, TOLD_CANCEL or TOLD_KILL, the cancel: _Task.cancel_to_send())
 STOP = "stop"
 
 # How far a job was told to stop (_Job.told)
@@ -184,9 +185,9 @@ class _JobTask(_Task):
         the handle; dropped once the scheduler is gone."""
         if self._sent < level:
             self._sent = level
-            policy = self.cancel_to_send() if level == TOLD_CANCEL else None
+            ctx = self.cancel_to_send() if level == TOLD_CANCEL else None
             with contextlib.suppress(ClosedError):
-                self._events.send((STOP, self._job.id, level, policy), timeout=0)
+                self._events.send((STOP, self._job.id, level, ctx), timeout=0)
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the handle to end; False if it has not."""

@@ -23,6 +23,7 @@ from .core.base import _Runtime, run_each
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.loop import was_killed
 from .core.node import Branch, Node
+from .core.reach import Cancels, Reach
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     SpawnsFor,
@@ -100,7 +101,7 @@ class Scope(Branch[T], Generic[T]):
         # Under the spawn lock: cancel() or kill() came, and the timeout of
         # the first cancel, which a task held later is cancelled with
         self._cancelled = self._killed = False
-        self._timeout: float | TimeoutPolicy | None = None
+        self._timeout: Cancels = None
         # An end hook and rt-io take it: never held across a spawn
         self._lock = threading.Lock()
         self._live: dict[int, Task] = {}  # by id, in spawn order, until each ends
@@ -246,9 +247,9 @@ class Scope(Branch[T], Generic[T]):
         if self._killed:
             task.kill()
         elif self._cancelled:
-            task.cancel(self._timeout)
+            task._cancel_as(self._timeout)
         elif late is not None:
-            task.cancel(late)
+            task._cancel_as(late)
         elif not running and self._owner_left():  # let go since the check
             task.cancel()
         return task
@@ -265,19 +266,19 @@ class Scope(Branch[T], Generic[T]):
         if self._owner_left():
             raise StoppedError("the scope's owner has ended: it takes no more tasks")
 
-    def _cancelled_with(self) -> TimeoutPolicy | None:
-        """What a cancel that reached the scope gave its tasks: through the
-        tree, or through its owner while it holds no task; None if none."""
+    def _cancelled_with(self) -> Reach | None:
+        """The first cancel to reach the scope, as its tasks get it: through
+        the tree, or through its owner while it holds no task; None if none."""
         if self._node.cancelled is not None:
             return self._node.cancelled
         return self._owners_cancel()
 
-    def _owners_cancel(self) -> TimeoutPolicy | None:
-        """What the owner's cancel gives the scope's tasks; None if none came."""
+    def _owners_cancel(self) -> Reach | None:
+        """The owner's cancel, as the scope's tasks get it; None if none came."""
         owner = self._owner_task()
         if owner is None or owner.cancelled is None:
             return None
-        return owner.cancelled.next()
+        return Reach.beneath(owner.cancelled)
 
     def _owner_left(self) -> bool:
         """True once the owner has ended and holds the scope no more: it held
@@ -297,7 +298,12 @@ class Scope(Branch[T], Generic[T]):
             BaseException: An interrupt a task's end function raised, once
                 every task is cancelled.
         """
-        checked(timeout)  # before any state: a refused one leaves none
+        self._cancel_as(checked(timeout))  # a refused one leaves no state
+        return self
+
+    def _cancel_as(self, timeout: Cancels) -> None:
+        """cancel(), for one that may be under way already: it reaches the
+        tasks as it reached the scope."""
         with self._spawn_lock:  # a spawn under way has added its task by now
             if not self._cancelled:
                 self._cancelled, self._timeout = True, timeout
@@ -310,12 +316,11 @@ class Scope(Branch[T], Generic[T]):
             steps = [functools.partial(rt._cancel, t) for t in marked]
             reached = {t.id for t in marked}
         steps += [  # those the tree does not hold
-            functools.partial(task.cancel, timeout)
+            functools.partial(task._cancel_as, timeout)
             for task in reversed(self.tasks)
             if task.id not in reached
         ]
         run_each(steps)
-        return self
 
     def kill(self) -> Self:
         """Take no more tasks, and kill every task still running as
@@ -394,9 +399,10 @@ class Scope(Branch[T], Generic[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self.cancel(self._exit_timeout()).join()
+        self._cancel_as(self._exit_timeout())
+        self.join()
 
-    def _exit_timeout(self) -> float | TimeoutPolicy | None:
+    def _exit_timeout(self) -> Cancels:
         """What leaving the block cancels with: the cancel that reached the
         scope already, its own or through its owner; else the default."""
         if self._cancelled:
@@ -415,7 +421,8 @@ class Scope(Branch[T], Generic[T]):
         """cancel(), then ajoin() through every cancel of the caller, which is
         raised once the tasks have ended; a runtime task's kill kills them and
         is raised at once."""
-        tasks = self.cancel(self._exit_timeout())._joinable()
+        self._cancel_as(self._exit_timeout())
+        tasks = self._joinable()
         if was_killed():  # before the exit began: no wait at all
             self.kill()
             raise asyncio.CancelledError

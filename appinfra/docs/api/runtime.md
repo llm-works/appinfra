@@ -308,11 +308,12 @@ owner, and each level gets what a `TimeoutPolicy` gives it:
 A policy carries the kill grace too: `Reduced(10.0, kill_timeout=2.0)`; one given none, plain
 seconds and `None` take the config's `kill_timeout`. Plain seconds and `None` take the config's
 `stop_share` as their share too. A task killed at its deadline has its
-policy's `kill_timeout` to end before it is lost. `Reduced` splits a level's share as the level
-above splits its own, so a task's timeout and `kill_timeout` together fit within `share` of its
-owner's timeout, whatever the two numbers are. The owner keeps the rest, `(1 - share)` of it, to
-end after the task is due to be lost; at `share` 1 it keeps none. The loss is a timer, which can
-fire late: the allocation is what the policy guarantees, not the moment of the loss.
+policy's `kill_timeout` to end before it is lost. A level down has its time split between the two
+as the cancel's own is, so under `Reduced` a task's timeout and `kill_timeout` together fit within
+`share` of its owner's timeout, whatever the two numbers are. The owner keeps the rest,
+`(1 - share)` of it, to end after the task is due to be lost; at `share` 1 it keeps none. The loss
+is a timer, which can fire late: the allocation is what the policy guarantees, not the moment of
+the loss.
 
 ```python
 from appinfra.runtime import Flat
@@ -325,25 +326,43 @@ server.cancel(Flat(10.0))  # 10 s and 1 s each
 
 A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so
 that it pickles to the processes a cancel reaches; a cancel given one that does not pickle raises
-`TypeError`, before it reaches any task. Its `next()` gives the policy one level down;
-it is told only that, not what the tasks there run as, and must be quick and not raise, as the
-runtime calls it while it cancels. Fields beyond `timeout` are kept as a cancel crosses processes.
+`TypeError`, before it reaches any task. Its `give(ctx)` returns the seconds one task has in all,
+its timeout and its `kill_timeout` together, which the runtime splits in the proportion of the
+policy's own. It is asked once per task the cancel reaches, an owner before what it owns, on the
+thread that cancels: it must be quick. One that raises, or answers no number of seconds, stops no
+cancel: the task gets the cancel's own time, within its owner's timeout, and a warning is logged.
+Fields beyond `timeout` are kept as a cancel crosses processes.
+
+`ctx` is a `TimeoutContext`, the task as the cancel finds it:
+
+| Field | Meaning |
+|-------|---------|
+| `policy` | the cancel's policy |
+| `name`, `kind` | the task's name, and the `TaskKind` it runs as |
+| `level` | how far beneath the task or scope cancelled: 0 for that itself |
+| `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted |
+| `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope; empty at level 0 |
+| `began`, `elapsed` | when the cancel came, in `time.monotonic()` seconds, and the seconds since |
+| `given` | the cancel's own time: its timeout and `kill_timeout` together |
+| `limit` | the seconds until its owner is killed; `math.inf` with none |
+| `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: `None` before, set on each of `owners` |
 
 ```python
 from dataclasses import dataclass
 
-from appinfra.runtime import TimeoutPolicy
+from appinfra.runtime import TimeoutContext, TimeoutPolicy
 
 
 @dataclass(frozen=True)
 class Halved(TimeoutPolicy):
-    """Each level down gets half the timeout of the one above."""
+    """Each level down has half the timeout of its owner."""
 
-    def next(self) -> "Halved":
-        return Halved(self.timeout / 2)
+    def give(self, ctx: TimeoutContext) -> float:
+        return ctx.limit / 2 if ctx.owners else ctx.given
 
 
-server.cancel(Halved(8.0))  # the server 8 s, its connections 4 s, theirs 2 s
+# The server 8 s, its connections 4 s in all, theirs 2 s
+server.cancel(Halved(8.0, kill_timeout=0.0))
 ```
 
 A scope is no level: the tasks of a scope a task owns are one level down from it. A task given
@@ -2026,7 +2045,8 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
-| `TimeoutPolicy` | what a cancel gives each level down, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
+| `TimeoutPolicy` | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
+| `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `given`, `limit` |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |

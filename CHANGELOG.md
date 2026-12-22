@@ -56,6 +56,8 @@ For API stability guarantees and deprecation policy, see
 - A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `Reduced` gives a
   level down its share for timeout and `kill_timeout` together: they fit within that share,
   which leaves its owner the rest of its timeout.
+- `TimeoutPolicy.give(ctx)`, for a policy of one's own: the seconds one task has in all, from its
+  `TimeoutContext`: its name, kind, level, what is beneath it, and its owner's time.
 - Runtime config `stop_share` (0.7): the share a cancel given seconds, or nothing, hands each
   level down.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it

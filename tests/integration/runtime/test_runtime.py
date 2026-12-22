@@ -40,6 +40,7 @@ from appinfra.runtime.core.task import _STARTING, _Task
 from appinfra.runtime.timeout import Flat, Reduced, TimeoutPolicy
 from appinfra.testing import FakeClock
 from tests.helpers.loop_clock import hold_clock, record_settles, settled
+from tests.helpers.reach import seconds
 from tests.helpers.runtime import local_config
 
 # Where stop() reads the clock: its budget, its waits, and rt-io's share
@@ -2305,7 +2306,7 @@ class TestTheRuntimesShutdown:
         t = rt.spawn(_waits_for_stop)
         assert rt.cancel(Reduced(30.0)).join(5.0)
         kill = rt._config.kill_timeout  # Private
-        assert t._t.cancelled == Reduced(30.0, kill_timeout=kill)  # Private
+        assert seconds(t._t.cancelled) == (30.0, kill)  # Private
 
     def test_a_join_given_no_cancel_waits_for_one(self, rt: Runtime) -> None:
         rt.spawn(_waits_for_stop)

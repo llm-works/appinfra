@@ -39,6 +39,7 @@ from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.testing import FakeClock
 from tests.helpers.lg import quiet_lg
+from tests.helpers.reach import seconds
 from tests.helpers.runtime import Finalized, local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -163,14 +164,15 @@ class TestAThreadTaskLost:
     def test_a_tighter_cancel_is_the_one_sent_and_logged(
         self, rt: Runtime, deaf: Deaf
     ) -> None:
-        """The policy whose deadline came first, with it: never the first
-        policy with a later cancel's deadline."""
+        """The cancel whose deadline came first, with it: never the first
+        cancel with a later one's deadline."""
         task = rt.spawn(deaf, name="deaf")
         assert deaf.entered.wait(DUE)
         task.cancel(Flat(60.0))
         task.cancel(Reduced(DUE))
         sent = task._t.cancel_to_send()  # Private: what a crossing sends
-        assert isinstance(sent, Reduced) and 0 < sent.timeout <= DUE
+        assert sent is not None and isinstance(sent.policy, Reduced)
+        assert 0 < seconds(sent)[0] <= DUE
         assert task.cancel(0).join(DUE)
         assert (
             call(

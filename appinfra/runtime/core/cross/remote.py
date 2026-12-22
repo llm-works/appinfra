@@ -28,8 +28,9 @@ from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
 from ..callables import _makes_coroutine
 from ..delivery import Delivery
+from ..kind import TaskKind
 from ..sent import InScope
-from ..task import ProcessDetail, Target, Task, TaskDone, TaskKind
+from ..task import ProcessDetail, Target, Task, TaskDone
 from .controls import (
     Answer,
     Crossing,

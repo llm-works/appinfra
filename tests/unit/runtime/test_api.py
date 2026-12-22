@@ -71,6 +71,7 @@ def test_the_runtime_exports_its_api() -> None:
         "TaskLostError",
         "TaskProcess",
         "TaskState",
+        "TimeoutContext",
         "TimeoutPolicy",
         "WorkerLoad",
         "WorkerNotReadyError",

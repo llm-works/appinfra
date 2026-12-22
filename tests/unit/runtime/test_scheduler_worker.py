@@ -34,6 +34,7 @@ from appinfra.runtime.scheduler.worker import (
     _wait_for,
 )
 from appinfra.runtime.timeout import Flat
+from tests.helpers.reach import context
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -261,8 +262,9 @@ class TestControl:
         """The control loop cancels each job it is told to, and the worker's
         stop ends it: the jobs running then stop with the worker,
         not through the control loop."""
-        running, _ = controlled((CANCEL, (7, Flat(2.0))))
-        assert running.mock_calls == [call.cancel(7, Flat(2.0))]  # with its policy
+        ctx = context(Flat(2.0))
+        running, _ = controlled((CANCEL, (7, ctx)))
+        assert running.mock_calls == [call.cancel(7, ctx)]
 
     def test_it_hard_stops_a_job_asked_for(self) -> None:
         running, _ = controlled((KILL, 7))

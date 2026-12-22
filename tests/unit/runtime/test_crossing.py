@@ -16,8 +16,9 @@ from appinfra.runtime.core.cross.frames import (
     TaskStop,
     TaskUnspawned,
 )
-from appinfra.runtime.timeout import Flat, Reduced, TimeoutPolicy
+from appinfra.runtime.timeout import Flat, Reduced, TimeoutContext
 from appinfra.testing import FakeClock
+from tests.helpers.reach import context, seconds
 
 
 class Kept:
@@ -52,17 +53,17 @@ class TestChildControls:
         stop, got = StopSignal(), []
         controls = _ChildControls(stop)
         with FakeClock(modules=["appinfra.runtime.core.cross.controls"]) as clock:
-            controls.control(Stop(Reduced(10.0)))
+            controls.control(Stop(context(Reduced(10.0, kill_timeout=1.0))))
             clock.sleep(2.0)
             controls.at_stop(got.append)
-        assert stop.is_set() and got == [Reduced(8.0)]
+        assert stop.is_set() and [seconds(ctx) for ctx in got] == [(8.0, 1.0)]
 
     def test_a_stop_after_the_handler_reaches_it_once(self) -> None:
-        got: list[TimeoutPolicy | None] = []
-        controls = _ChildControls(StopSignal())
+        got: list[TimeoutContext | None] = []
+        controls, ctx = _ChildControls(StopSignal()), context(Flat(3.0))
         controls.at_stop(got.append)
-        controls.control(Stop(Flat(3.0)))
-        assert got == [Flat(3.0)]
+        controls.control(Stop(ctx))
+        assert got == [ctx]
 
     def test_a_task_stop_reaches_the_receiver_of_its_task(self) -> None:
         controls, kept = _ChildControls(StopSignal()), Kept()

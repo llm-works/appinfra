@@ -62,6 +62,7 @@ from .chan import Send as ChanSend
 from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
 from .core.calls import loop_closing
+from .core.kind import TaskKind
 from .core.runtime import Runtime, process_context
 from .core.task import (
     ProcessDetail,
@@ -71,7 +72,6 @@ from .core.task import (
     Task,
     TaskContext,
     TaskDone,
-    TaskKind,
     TaskProcess,
     TaskState,
     this_task,
@@ -95,7 +95,7 @@ from .scheduler import Load as SchedulerLoad
 from .scheduler import Policy as SchedulerPolicy
 from .scheduler import Scheduler, WorkerLoad, sync_lane
 from .scope import Scope
-from .timeout import Flat, Reduced, TimeoutPolicy
+from .timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
 
 __all__ = [
     "After",
@@ -140,6 +140,7 @@ __all__ = [
     "TaskLostError",
     "TaskProcess",
     "TaskState",
+    "TimeoutContext",
     "TimeoutPolicy",
     "WorkerNotReadyError",
     "aselect",

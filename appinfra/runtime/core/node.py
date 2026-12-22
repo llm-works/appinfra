@@ -9,18 +9,22 @@ down each, also once the task has ended."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Any, Generic, Protocol
+from typing import Any, Generic, NamedTuple, Protocol
 
 from typing_extensions import TypeVar
 
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext
+from .kind import TaskKind
+from .reach import Reach
 
 
 class Member(Protocol):
-    """A task, as the tree holds it: its id, the scopes it owns, and the node
-    that keeps it once it has ended while they hold something."""
+    """A task, as the tree holds it: its id, name and kind, the scopes it owns,
+    and the node that keeps it once it has ended while they hold something."""
 
     id: int
+    name: str | None
+    kind: TaskKind
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
 
@@ -77,9 +81,9 @@ class Node(Generic[M]):
         # What holds the scope this is of, while it is held: the node it is
         # in, or the task that owns it
         self.held_by: Node[Any] | Member | None = None
-        # Once a cancel has reached the scope: what its tasks were cancelled
-        # with, and what one that joins later is
-        self.cancelled: TimeoutPolicy | None = None
+        # The first cancel to reach the scope, as it did: what one of its
+        # tasks that joins later is cancelled with
+        self.cancelled: Reach | None = None
 
     def empty(self) -> bool:
         """True with no task, ended or not, and no scope."""
@@ -88,7 +92,18 @@ class Node(Generic[M]):
     def walk(self) -> list[M]:
         """Every task beneath still running: each before the tasks of the
         scopes it owns."""
-        return [t for t, _ in levels([self], 0, latest_first=False)[0]]
+        found: list[M] = []
+        pending: list[Node[M]] = [self]
+        while pending:
+            node = pending.pop()
+            for t in node.tasks.values():
+                found.append(t)
+                if t.scopes:
+                    pending.extend(owned(t))
+            for t in node.ended.values():
+                pending.extend(owned(t))
+            pending.extend(s._node for s in node.scopes)
+        return found
 
 
 def add(root: Node[M], t: M, scope: Branch | None, running: Running) -> None:
@@ -168,31 +183,40 @@ def _let_go_ended(t: Member) -> Branch | None:
     return node.branch
 
 
-def levels(
-    nodes: Iterable[Node[M]], level: int, *, latest_first: bool = True
-) -> tuple[list[tuple[M, int]], list[tuple[Node[M], int]]]:
-    """Every task still running beneath *nodes*, at *level*, with its level:
-    one more under each task that owns the scope it is in, as a scope is no
-    level of its own; and every scope's node beneath, *nodes* included, with
-    the level of its tasks. A node's tasks latest first, for a cancel, unless
-    not *latest_first*."""
-    found: list[tuple[M, int]] = []
-    scopes: list[tuple[Node[M], int]] = []
-    pending = [(node, level) for node in nodes]
+class Reached(NamedTuple, Generic[M]):
+    """What a cancel reaches: each task still running, with its context; every
+    context, those of owners that have ended included, each owner's before
+    those of what it owns; and every scope's node, with the cancel there."""
+
+    tasks: list[tuple[M, TimeoutContext]]
+    contexts: list[TimeoutContext]
+    scopes: list[tuple[Node[M], Reach]]
+
+
+def reached(nodes: Iterable[Node[M]], cancel: Reach) -> Reached[M]:
+    """What *cancel* reaches beneath *nodes*, whose own tasks it is at: a level
+    down under each task that owns the scope they are in, as a scope is no
+    level of its own. A node's tasks latest first."""
+    found: Reached[M] = Reached([], [], [])
+    pending = [(node, cancel) for node in nodes]
     while pending:
         node, at = pending.pop()
         if node.branch is not None:
-            scopes.append((node, at))
+            found.scopes.append((node, at))
         # Latest first: a Pool launches its pending tasks in spawn order, and
         # each is cancelled before a running one frees its slot
-        tasks = node.tasks.values()
-        for t in reversed(tasks) if latest_first else tasks:
-            found.append((t, at))
-            pending.extend((s._node, at + 1) for s in t.scopes or ())
+        for t in reversed(node.tasks.values()):
+            ctx = at.context(t)
+            found.tasks.append((t, ctx))
+            found.contexts.append(ctx)
+            if t.scopes:
+                pending.extend((n, Reach.beneath(ctx)) for n in owned(t))
         for t in node.ended.values():
-            pending.extend((s._node, at + 1) for s in t.scopes or ())
+            ctx = at.context(t)
+            found.contexts.append(ctx)
+            pending.extend((n, Reach.beneath(ctx)) for n in owned(t))
         pending.extend((s._node, at) for s in node.scopes)
-    return found, scopes
+    return found
 
 
 def without(node: Node[M], t: M | None) -> Node[M]:

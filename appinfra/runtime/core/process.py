@@ -31,7 +31,7 @@ from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..relay import Relay
 from ..scope import Scope
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext
 from .callables import _makes_coroutine
 from .calls import Home, _home
 from .child import Asker, _asking_as
@@ -50,12 +50,12 @@ from .cross import (
     unknown,
 )
 from .ends import bounded, in_process_of, not_sent, note_trace, trace_of
+from .kind import TaskKind
 from .sent import PLAIN, InScope
 from .task import (
     ProcessDetail,
     Spawner,
     Task,
-    TaskKind,
     _label,
     _Task,
     this_task,
@@ -89,9 +89,9 @@ class _ChildSpawner(Spawner, Protocol):
         """spawn() the child's own call as a task that keeps *task_id*."""
         ...
 
-    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
-        """Cancel every task spawned in the child with *policy*; the process
-        task was stopped."""
+    def cancel_tasks(self, ctx: TimeoutContext | None) -> None:
+        """Cancel every task spawned in the child, as beneath *ctx*; the
+        process task was stopped."""
         ...
 
     def stop(self) -> None:

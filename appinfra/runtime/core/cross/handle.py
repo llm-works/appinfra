@@ -18,7 +18,8 @@ from ...chan.link import describe
 from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
 from ..ends import _noop, in_process_of, not_sent, note_trace
-from ..task import TaskKind, _Task
+from ..kind import TaskKind
+from ..task import _Task
 from .frames import TaskEnd, TaskStop
 
 # How a task's call ended, to its handle: result, error and whether its stop

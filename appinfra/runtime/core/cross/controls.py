@@ -47,7 +47,8 @@ from ...chan.link import Handing, LinkEnd, link
 from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
-from ...timeout import TimeoutPolicy
+from ...timeout import TimeoutContext
+from ..reach import left
 from .frames import (
     Receivers,
     TaskAccepted,
@@ -61,11 +62,11 @@ from .frames import (
 
 @dataclass(frozen=True, slots=True)
 class Stop:
-    """Parent -> child: the task was stopped; the child cancels its own, with
-    *policy*, the cancel that reached the task, its seconds those left; None:
-    stopped without one."""
+    """Parent -> child: the task was stopped; the child cancels its own, as
+    beneath *ctx*, the cancel that reached the task, its seconds those left;
+    None: stopped without one."""
 
-    policy: TimeoutPolicy | None
+    ctx: TimeoutContext | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,9 +210,9 @@ class Crossing:
         if log is not None:
             self._relay.watch(log, self._log_buffer, on_end)
 
-    def stop_child(self, policy: TimeoutPolicy | None) -> None:
-        """Tell the child that the task was stopped, with *policy*; never waits."""
-        self.send(Stop(policy))
+    def stop_child(self, ctx: TimeoutContext | None) -> None:
+        """Tell the child that the task was stopped, by *ctx*; never waits."""
+        self.send(Stop(ctx))
 
     def close(self) -> None:
         """Close this side of the link now; never waits."""
@@ -346,10 +347,10 @@ class _ChildControls:
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
         # What cancels the child's tasks once the stop is set, with the
-        # Stop's policy: the child's main sets it (at_stop()); _kept, the
+        # Stop's cancel: the child's main sets it (at_stop()); _kept, the
         # first Stop to come before then, and when, for it
-        self._on_stop: Callable[[TimeoutPolicy | None], None] | None = None
-        self._kept: tuple[float, TimeoutPolicy | None] | None = None
+        self._on_stop: Callable[[TimeoutContext | None], None] | None = None
+        self._kept: tuple[float, TimeoutContext | None] | None = None
         self._lock = threading.Lock()  # guards the above, _asks and _ended
         self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
@@ -363,7 +364,7 @@ class _ChildControls:
         Task frame to its task's receiver; TypeError, which rt-io logs, for
         any other frame."""
         if isinstance(frame, Stop):
-            self._stop_task(frame.policy)
+            self._stop_task(frame.ctx)
         elif isinstance(frame, Answer):
             with self._lock:
                 then = self._asks.pop(frame.seq, None)
@@ -389,28 +390,29 @@ class _ChildControls:
         with self._lock:
             return self._ended
 
-    def _stop_task(self, policy: TimeoutPolicy | None) -> None:
-        """Set the stop, then cancel the child's tasks with *policy*; kept
+    def _stop_task(self, ctx: TimeoutContext | None) -> None:
+        """Set the stop, then cancel the child's tasks, as beneath *ctx*; kept
         for at_stop() if nothing does that yet."""
         self._stop.set()
         with self._lock:
             on_stop = self._on_stop
             if on_stop is None and self._kept is None:
-                self._kept = (time.monotonic(), policy)
+                self._kept = (time.monotonic(), ctx)
         if on_stop is not None:
-            on_stop(policy)
+            on_stop(ctx)
 
-    def at_stop(self, fn: Callable[[TimeoutPolicy | None], None]) -> None:
+    def at_stop(self, fn: Callable[[TimeoutContext | None], None]) -> None:
         """Have *fn* cancel the child's tasks at each stop from now on, and
         at once for one that came before, with what is left of its time:
         on this thread, so that call may overlap or follow one of rt-io's."""
         with self._lock:
             self._on_stop, kept = fn, self._kept
         if kept is not None:
-            at, policy = kept
-            if policy is not None:
-                policy = policy.left(policy.timeout - (time.monotonic() - at))
-            fn(policy)
+            at, ctx = kept
+            if ctx is not None:
+                assert ctx.timeout is not None, "sent with the seconds left"
+                ctx = left(ctx, ctx.timeout - (time.monotonic() - at))
+            fn(ctx)
 
     def ask(
         self, endpoint: Endpoint, op: str, value: Any, then: Then, handing: Handing
@@ -475,9 +477,9 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
     return _Child.endpoint, _Child.stop
 
 
-def at_child_stop(fn: Callable[[TimeoutPolicy | None], None]) -> None:
+def at_child_stop(fn: Callable[[TimeoutContext | None], None]) -> None:
     """In the child, its link open: have rt-io call *fn* each time the task
-    is told to stop, with a Stop's policy, or None on the link's end; for a
+    is told to stop, with a Stop's cancel, or None on the link's end; for a
     stop that came first, called at once on this thread instead
     (_ChildControls.at_stop())."""
     controls = _Child.controls

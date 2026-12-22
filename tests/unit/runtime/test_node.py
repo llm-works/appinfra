@@ -8,16 +8,18 @@ from __future__ import annotations
 
 from typing import Any
 
+from appinfra.runtime import Flat, TaskKind
 from appinfra.runtime.core.node import (
     Branch,
     Node,
     add,
     hold,
-    levels,
     owned,
+    reached,
     release,
     remove,
 )
+from appinfra.runtime.core.reach import Reach
 
 
 class _T:
@@ -25,6 +27,8 @@ class _T:
 
     def __init__(self, task_id: int) -> None:
         self.id = task_id
+        self.name: str | None = str(task_id)
+        self.kind = TaskKind.THREAD
         self.scopes: dict[Branch, None] | None = None
         self.held_in: Node[Any] | None = None
 
@@ -226,16 +230,27 @@ def test_a_level_is_a_task_a_scope_none() -> None:
     deep = _S(owner=b)
     d = _T(4)
     add(root, d, deep, _always)
-    found, scopes = levels(owned(a), 1)
-    assert sorted((t.id, at) for t, at in found) == [(2, 1), (3, 1), (4, 2)]
-    assert {(node.branch, at) for node, at in scopes} == {
-        (scope, 1),
-        (nested, 1),
-        (deep, 2),
+    top = Reach.of(Flat(1.0)).context(a)
+    found = reached(owned(a), Reach.beneath(top))
+    contexts = {t.id: ctx for t, ctx in found.tasks}
+    assert {i: ctx.level for i, ctx in contexts.items()} == {2: 1, 3: 1, 4: 2}
+    assert contexts[2].owners == (top,) and contexts[4].owners == (contexts[2],)
+    assert {node.branch: at.level for node, at in found.scopes} == {
+        scope: 1,
+        nested: 1,
+        deep: 2,
     }
 
 
-def test_levels_reach_through_an_ended_owner() -> None:
+def test_a_cancel_reaches_the_latest_task_first() -> None:
+    root = _root()
+    for i in (1, 2, 3):
+        add(root, _T(i), None, _always)
+    found = reached([root], Reach.of(Flat(1.0)))
+    assert [t.id for t, _ in found.tasks] == [3, 2, 1]
+
+
+def test_an_ended_owner_is_a_level_still_but_not_reached() -> None:
     root, a, b, c = _root(), _T(1), _T(2), _T(3)
     add(root, a, None, _always)
     scope = _S(owner=a)
@@ -243,5 +258,7 @@ def test_levels_reach_through_an_ended_owner() -> None:
     deep = _S(owner=b)
     add(root, c, deep, _always)
     remove(root, b, scope)  # b ends; c, in the scope it owns, runs on
-    found, _ = levels(owned(a), 1)
-    assert [(t.id, at) for t, at in found] == [(3, 2)]
+    found = reached([root], Reach.of(Flat(1.0)))
+    assert {t.id: ctx.level for t, ctx in found.tasks} == {1: 0, 3: 2}
+    assert [ctx.name for ctx in found.contexts] == ["1", "2", "3"]
+    assert found.contexts[2].owners == (found.contexts[1],)

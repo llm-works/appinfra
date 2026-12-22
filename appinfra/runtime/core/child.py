@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -19,22 +20,24 @@ from ..chan.proxy import homed_elsewhere
 from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
-from .base import _Runtime
+from .base import _Runtime, _timeout
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
-from .node import owned, without
+from .kind import TaskKind
+from .node import Reached, without
+from .reach import Reach, left
 from .sent import InScope
-from .task import Binding, H, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+from .task import Binding, H, Target, Task, TaskDone, _spawned_as, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scope is made on a child's runtime too
     from ..scope import Scope
 
-# A Stop's policy, with when it came (monotonic seconds)
-Told = tuple[float, TimeoutPolicy]
+# A Stop's cancel, with when it came (monotonic seconds)
+Told = tuple[float, TimeoutContext]
 
 
 class Asker(NamedTuple):
@@ -115,7 +118,7 @@ class _InChildRuntime(_Runtime):
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it. _told: when
-        # the first Stop with a policy came, and that policy, for the tasks
+        # the first Stop with a cancel came, and that cancel, for the tasks
         # spawned after it (_cancel_late())
         self._root = stop
         self._told: Told | None = None
@@ -296,44 +299,44 @@ class _InChildRuntime(_Runtime):
         else:
             super()._kill(t)
 
-    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
+    def cancel_tasks(self, ctx: TimeoutContext | None) -> None:
         """The process task was stopped: stop every task of this runtime. With
-        *policy*, the cancel that reached it, each is marked and given its
+        *ctx*, the cancel that reached it, each is marked and given its
         deadline first (_beneath_call()), and one spawned later is too."""
-        if policy is not None and self._told is None:  # the first is kept
-            self._told = (time.monotonic(), policy)  # before the walk: none missed
-        if policy is None:
+        if ctx is not None and self._told is None:  # the first is kept
+            self._told = (time.monotonic(), ctx)  # before the walk: none missed
+        if ctx is None:
             with self._lock:
                 running = self._walk()
         else:
-            running = [t for t, _ in self._beneath_call(policy)]
+            running = self._marked(functools.partial(self._beneath_call, ctx))
         self._stop_each(running)
 
     def _cancel_late(self, t: _Task) -> None:
         """*t* was spawned once the process task was told to stop: cancel it
-        as the Stop's policy reaches it, _beneath_call() would have, with what
-        is left of that level's time."""
+        as that cancel would have reached it (_beneath_call()), with what is
+        left of its time by now."""
         if (told := self._told) is None:  # the link's end: it starts stopped
             return
-        at, policy = told
+        at, ctx = told
         if t.id != self._call:
-            policy = policy.next()
-        self._cancel_below(t, policy.left(at + policy.timeout - time.monotonic()))
+            ctx = Reach.beneath(ctx).context(t)
+            self._give((ctx,))
+        self._cancel_below(t, left(ctx, at + _timeout(ctx) - time.monotonic()))
 
-    def _beneath_call(self, policy: TimeoutPolicy) -> list[tuple[_Task, TimeoutPolicy]]:
-        """Mark each task here as the process task's cancel at *policy*
-        reaches it, and give it its deadline: the call, if held here, with
-        *policy*, whatever it runs as; every other task beneath it, a level
-        down: those of its scopes and the rest of the tree alike."""
-        now = time.monotonic()
-        with self._lock:
-            call = self._tasks.get(self._call)
-            reached = [] if call is None else self._reach(call, owned(call), policy)
-            rest = without(self._node, call)
-            reached += self._reach(None, [rest], policy.next())
-            arm = self._set_deadlines(reached, now)
-        self._arm(arm)
-        return reached
+    def _beneath_call(self, ctx: TimeoutContext) -> Reached[_Task]:
+        """Under the lock: mark and return each task here as the process task's
+        cancel reaches it: the call, if held here, as *ctx*, whatever it runs
+        as; every other task beneath it, a level down: those of its scopes and
+        the rest of the tree alike."""
+        call = self._tasks.get(self._call)
+        found: Reached[_Task] = Reached([], [ctx], [])
+        if call is not None:
+            found = self._reach_from(call, ctx)
+        rest = self._reach([without(self._node, call)], Reach.beneath(ctx))
+        found.tasks.extend(rest.tasks)
+        found.contexts.extend(rest.contexts)
+        return found
 
 
 class _ChildRuntime:
@@ -417,15 +420,15 @@ class _ChildRuntime:
         # The process task itself, which the main process holds: not joined
         return runtime._spawn_known(_asker.get(), runtime, fn, args, *options)
 
-    def cancel_tasks(self, policy: TimeoutPolicy | None) -> None:
-        """Cancel every task spawned in the child with *policy*; the process
-        task was stopped."""
+    def cancel_tasks(self, ctx: TimeoutContext | None) -> None:
+        """Cancel every task spawned in the child, as beneath *ctx*; the
+        process task was stopped."""
         with self._lock:
             runtime = self._runtime
-            if runtime is None and policy is not None and self._told is None:
-                self._told = (time.monotonic(), policy)  # for the runtime made later
+            if runtime is None and ctx is not None and self._told is None:
+                self._told = (time.monotonic(), ctx)  # for the runtime made later
         if runtime is not None:
-            runtime.cancel_tasks(policy)
+            runtime.cancel_tasks(ctx)
 
     def _running(self) -> _InChildRuntime:
         """The child's runtime, made on the first call; RuntimeError once stopped."""

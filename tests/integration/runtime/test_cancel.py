@@ -6,11 +6,13 @@ owner, and the kill of one still running at its deadline."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -23,13 +25,16 @@ from appinfra.runtime import (
     Scope,
     StoppedError,
     Task,
+    TaskKind,
+    TimeoutContext,
+    TimeoutPolicy,
     this_task,
 )
 from appinfra.runtime.chan.io import Timer
 from appinfra.runtime.core.base import _Runtime
 from appinfra.runtime.core.task import TaskContext, _Task
-from appinfra.runtime.timeout import TimeoutPolicy
 from tests.helpers.lg import quiet_lg
+from tests.helpers.reach import seconds
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
@@ -84,14 +89,12 @@ def test_each_level_down_gets_its_share(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
     tasks[0].cancel(Reduced(10.0))
     assert all(ended_on_its_stop(task) for task in tasks)
-    given = [task._t.cancelled for task in tasks]  # Private
-    assert [type(p) for p in given] == [Reduced, Reduced, Reduced]
+    given = [seconds(task._t.cancelled) for task in tasks]  # Private
     # A level's timeout and kill_timeout together are 0.7 of its owner's
-    # timeout, split 10:1 as the owner's are: 7/11 of each
+    # timeout, split 10:1 as the cancel's are: 7/11 of each
     step = 0.7 * 10.0 / (10.0 + KILL)
-    timeouts = [p.timeout for p in given if p is not None]
+    timeouts, kills = zip(*given)
     assert timeouts == pytest.approx([10.0, 10.0 * step, 10.0 * step**2])
-    kills = [p.kill_timeout for p in given if p is not None]
     assert kills == pytest.approx([KILL, KILL * step, KILL * step**2])
     deadlines = [task._t.deadline for task in tasks]  # Private
     assert deadlines[0] - deadlines[1] == pytest.approx(10.0 * (1 - step))
@@ -102,17 +105,91 @@ def test_a_flat_policy_gives_every_level_the_same(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
     tasks[0].cancel(Flat(2.0))
     assert all(ended_on_its_stop(task) for task in tasks)
-    flat = Flat(2.0, kill_timeout=KILL)
-    assert {task._t.cancelled for task in tasks} == {flat}  # Private
+    given = [seconds(task._t.cancelled) for task in tasks]  # Private
+    assert given == [(2.0, KILL)] * 3
+
+
+@dataclasses.dataclass(frozen=True)
+class Asked(TimeoutPolicy):
+    """Gives each task the cancel's own time, and keeps what it was asked."""
+
+    asked: ClassVar[list[TimeoutContext]] = []
+    lock: ClassVar[Any] = None
+
+    def give(self, ctx: TimeoutContext) -> float:
+        assert self.lock.acquire(timeout=DUE), "asked under the runtime's lock"
+        self.lock.release()
+        self.asked.append(ctx)
+        return ctx.given
+
+
+@pytest.fixture
+def asked(rt: Runtime, monkeypatch: pytest.MonkeyPatch) -> type[Asked]:
+    """Asked, none asked yet, for the lock of *rt*."""
+    monkeypatch.setattr(Asked, "asked", [])
+    monkeypatch.setattr(Asked, "lock", rt._lock)  # Private
+    return Asked
+
+
+def test_a_policy_is_asked_for_each_task_an_owner_first(
+    rt: Runtime, asked: type[Asked]
+) -> None:
+    """With where each is, and off the runtime's lock: it is anyone's code."""
+    tasks = a_chain(rt, 3)
+    tasks[0].cancel(asked(5.0))
+    assert all(ended_on_its_stop(task) for task in tasks)
+    assert [(ctx.level, ctx.height) for ctx in asked.asked] == [(0, 3), (1, 2), (2, 1)]
+    assert [ctx.name for ctx in asked.asked] == [task.name for task in tasks]
+    assert {ctx.kind for ctx in asked.asked} == {TaskKind.THREAD}
+    assert asked.asked[2].owners[0] is asked.asked[1]
+
+
+def test_a_policy_is_asked_off_the_lock_for_a_task_that_owns_nothing(
+    rt: Runtime, asked: type[Asked]
+) -> None:
+    a_chain(rt, 1)[0].cancel(asked(5.0)).join(DUE)
+    assert [ctx.level for ctx in asked.asked] == [0]
+
+
+@dataclasses.dataclass(frozen=True)
+class Broken(TimeoutPolicy):
+    """Fails for every task."""
+
+    def give(self, ctx: TimeoutContext) -> float:
+        raise RuntimeError("no idea")
+
+
+def test_a_cancel_whose_policy_fails_still_stops_every_task(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the cancel's own time, within each owner's; logged once."""
+    warning = MagicMock()
+    monkeypatch.setattr(rt.lg, "warning", warning)
+    tasks = a_chain(rt, 3)
+    tasks[0].cancel(Broken(5.0))
+    assert all(ended_on_its_stop(task) for task in tasks)
+    totals = [sum(seconds(task._t.cancelled)) for task in tasks]  # Private
+    assert totals == pytest.approx([6.0, 5.0, 25 / 6])
+    warning.assert_called_once()
+    assert warning.call_args.args == ("timeout policy failed",)
+    assert str(warning.call_args.kwargs["extra"]["exception"]) == "no idea"
+
+
+def given_by(task: Task) -> TimeoutPolicy:
+    """The policy of the first cancel to reach *task*, which got its time."""
+    ctx = task._t.cancelled  # Private
+    assert ctx is not None and ctx.level == 0
+    assert seconds(ctx) == (ctx.policy.timeout, ctx.policy.kill_timeout)
+    return ctx.policy
 
 
 def test_seconds_and_none_are_reduced(rt: Runtime) -> None:
     given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
     given.cancel(2.0)
     default.cancel()
-    assert given._t.cancelled == Reduced(2.0, kill_timeout=KILL)  # Private
+    assert given_by(given) == Reduced(2.0, kill_timeout=KILL)
     # The config's stop_timeout; either way with its kill_timeout
-    assert default._t.cancelled == Reduced(3.0, kill_timeout=KILL)
+    assert given_by(default) == Reduced(3.0, kill_timeout=KILL)
 
 
 def test_seconds_and_none_take_the_configs_share() -> None:
@@ -121,8 +198,8 @@ def test_seconds_and_none_take_the_configs_share() -> None:
         given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
         given.cancel(2.0)
         default.cancel()
-        assert given._t.cancelled == Reduced(2.0, 0.5, kill_timeout=KILL)  # Private
-        assert default._t.cancelled == Reduced(3.0, 0.5, kill_timeout=KILL)
+        assert given_by(given) == Reduced(2.0, 0.5, kill_timeout=KILL)
+        assert given_by(default) == Reduced(3.0, 0.5, kill_timeout=KILL)
 
 
 def test_one_still_running_at_its_deadline_is_killed(rt: Runtime) -> None:
@@ -157,7 +234,7 @@ def test_the_earliest_deadline_holds(rt: Runtime) -> None:
         task.cancel(1000.0)
         assert task._t.deadline == first
         # The first kept
-        assert task._t.cancelled == Reduced(100.0, kill_timeout=KILL)
+        assert given_by(task) == Reduced(100.0, kill_timeout=KILL)
         task.cancel(0)
         assert task.join(DUE) and task.lost
     finally:
@@ -205,10 +282,10 @@ def test_a_spawn_racing_its_owners_cancel_is_reached(
     spawned: list[Task] = []
     cancel_one = _Runtime._cancel_one
 
-    def spawn_first(self: _Runtime, t: _Task, policy: TimeoutPolicy) -> bool:
+    def spawn_first(self: _Runtime, t: _Task, cancel: Any) -> bool:
         if not spawned:  # another thread's spawn, as the cancel begins
             spawned.append(rt.spawn(nest, Chan(None), 1, scope=Scope(context)))
-        return cancel_one(self, t, policy)
+        return cancel_one(self, t, cancel)
 
     monkeypatch.setattr(_Runtime, "_cancel_one", spawn_first)  # Private
     owning.cancel()
@@ -293,14 +370,14 @@ def test_an_interrupt_in_a_scopes_cancel_leaves_none_uncancelled(
     is cancelled."""
     scope = Scope(rt)
     first, second = (held_outside_its_tree(rt, scope) for _ in range(2))
-    cancel = Task.cancel
+    cancel_as = Task._cancel_as
 
-    def interrupted(self: Task, timeout: Any = None) -> Task:
+    def interrupted(self: Task, cancel: Any) -> None:
         if self is second:  # the latest: cancelled first
             raise KeyboardInterrupt
-        return cancel(self, timeout)
+        cancel_as(self, cancel)
 
-    monkeypatch.setattr(Task, "cancel", interrupted)
+    monkeypatch.setattr(Task, "_cancel_as", interrupted)  # Private
     try:
         with pytest.raises(KeyboardInterrupt):
             scope.cancel()
@@ -355,17 +432,18 @@ def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:
 
 
 def test_a_scopes_cancel_gives_its_tasks_the_timeout_itself(rt: Runtime) -> None:
-    """A scope is no level: its tasks get the policy as given, and what they
-    own gets its next()."""
+    """A scope is no level: its tasks get the cancel's own time, and what they
+    own a level down of it."""
     scope = Scope(rt)
     spawned: Chan[Task] = Chan(None)
     first = rt.spawn(nest, spawned, 2, scope=scope)
     owned = spawned.recv(DUE)
     assert scope.alive()
     assert scope.cancel(Reduced(10.0)).join(DUE)
-    given = Reduced(10.0, kill_timeout=KILL)
-    assert first._t.cancelled == given  # Private
-    assert owned._t.cancelled == given.next()  # Private
+    assert given_by(first) == Reduced(10.0, kill_timeout=KILL)
+    below = owned._t.cancelled  # Private
+    assert below is not None and below.level == 1
+    assert sum(seconds(below)) == pytest.approx(7.0)
     assert not scope.alive()
 
 
@@ -378,7 +456,7 @@ def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None
 
     late = scope._hold(running, None, running=True)  # Private: held running
     assert ended_on_its_stop(late)
-    assert late._t.cancelled == Flat(2.0, kill_timeout=KILL)  # Private
+    assert given_by(late) == Flat(2.0, kill_timeout=KILL)
 
 
 def test_leaving_the_block_keeps_a_cancel_given_in_it(

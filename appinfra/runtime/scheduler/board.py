@@ -14,7 +14,7 @@ from typing import Any
 
 from ...log import Logger
 from ..errors import StoppedError
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext
 from .fleet import Fleet, _Worker
 from .job import TOLD_KILL, _Job
 from .policy import Lane, Load, Policy
@@ -95,9 +95,9 @@ class Board:
         if job.isolated:
             self._fleet.start(dedicated_job=job)
 
-    def stop(self, jid: int, level: int, policy: TimeoutPolicy | None) -> None:
-        """Its Task was cancelled, with *policy*, or killed: drop job *jid* if
-        no worker has it, else tell its worker."""
+    def stop(self, jid: int, level: int, ctx: TimeoutContext | None) -> None:
+        """Its Task was cancelled, as *ctx*, or killed: drop job *jid* if no
+        worker has it, else tell its worker."""
         job = self.jobs.get(jid)
         if job is None:  # ended already
             return
@@ -105,7 +105,7 @@ class Board:
             self._unsend(job)
             self.finish(job, None, StoppedError("the task was stopped"))
             return
-        self._tell(job, level, policy)
+        self._tell(job, level, ctx)
 
     def place(self) -> None:
         """Place the waiting jobs the policy finds a worker for."""
@@ -247,9 +247,9 @@ class Board:
             if job is not None:
                 self.finish(job, None, error)
 
-    def _tell(self, job: _Job, level: int, policy: TimeoutPolicy | None) -> None:
-        """Tell *job*'s worker to cancel it with *policy*, or at TOLD_KILL to
-        kill it."""
+    def _tell(self, job: _Job, level: int, ctx: TimeoutContext | None) -> None:
+        """Tell *job*'s worker to cancel it as *ctx*, or at TOLD_KILL to kill
+        it."""
         assert job.worker is not None  # stop() drops a job no worker has
         w = self._fleet.workers.get(job.worker)
         if w is None or job.told >= level:
@@ -260,7 +260,7 @@ class Board:
         elif level == TOLD_KILL:
             w.control.send((KILL, job.id), timeout=0)
         else:
-            w.control.send((CANCEL, (job.id, policy)), timeout=0)
+            w.control.send((CANCEL, (job.id, ctx)), timeout=0)
         self._lg.trace(
             "task told to stop",
             extra={"task_id": job.task_id, "worker": w.id, "kill": level == TOLD_KILL},

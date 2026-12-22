@@ -8,8 +8,11 @@ from __future__ import annotations
 import dataclasses
 import math
 import pickle
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+
+from .core.kind import TaskKind
 
 
 def check_kill_timeout(seconds: float) -> None:
@@ -20,11 +23,67 @@ def check_kill_timeout(seconds: float) -> None:
         )
 
 
+# Not frozen: a cancel makes one per task it reaches, and a frozen one takes
+# three times as long to make
+@dataclass(slots=True)
+class TimeoutContext:
+    """A task a cancel reaches, as its TimeoutPolicy sees it: written by the
+    runtime, to be read only.
+
+    Attributes:
+        policy: The cancel's policy.
+        name: The task's name, if it has one.
+        kind: What it runs as.
+        level: How far beneath the task or scope cancelled; 0 for that itself.
+        height: The levels from it down, its own included: 1 with nothing
+            beneath it in its process.
+        owners: What waits for it to end: the task that owns its scope.
+        began: When the cancel came, in time.monotonic() seconds, which every
+            process of a machine shares.
+        total: Seconds it has in all, once its policy has given them; None
+            until then, as the two next.
+        timeout: Those of total before it is killed.
+        kill_timeout: Those of total after, before it is lost.
+    """
+
+    policy: TimeoutPolicy
+    name: str | None
+    kind: TaskKind
+    level: int = 0
+    height: int = 1
+    owners: tuple[TimeoutContext, ...] = ()
+    began: float = 0.0
+    total: float | None = None
+    timeout: float | None = None
+    kill_timeout: float | None = None
+
+    @property
+    def elapsed(self) -> float:
+        """Seconds since the cancel."""
+        return time.monotonic() - self.began
+
+    @property
+    def given(self) -> float:
+        """The cancel's own total: its timeout and kill_timeout."""
+        return self.policy.timeout + (self.policy.kill_timeout or 0.0)
+
+    @property
+    def limit(self) -> float:
+        """Seconds until the first of its owners is killed; math.inf with none."""
+        return min((_known(o.timeout) for o in self.owners), default=math.inf)
+
+
+def _known(seconds: float | None) -> float:
+    """*seconds* of an owner: its policy is asked before what it owns."""
+    assert seconds is not None, "an owner is given its time first"
+    return seconds
+
+
 @dataclass(frozen=True)
 class TimeoutPolicy(ABC):
     """A cancel's timeout: seconds a task has to end before it is killed,
     math.inf for no kill, and *kill_timeout* seconds more before it is lost,
-    None for the runtime config's; next() is what the tasks of its scopes get.
+    None for the runtime config's; give() is what each task reached gets.
 
     Raises:
         ValueError: For a timeout that is not a number of seconds, 0 or more,
@@ -43,30 +102,28 @@ class TimeoutPolicy(ABC):
             check_kill_timeout(self.kill_timeout)
 
     @abstractmethod
-    def next(self) -> TimeoutPolicy:
-        """The policy one level down: for the tasks of the scopes it owns."""
-
-    def left(self, seconds: float) -> TimeoutPolicy:
-        """This policy with *seconds*, none below 0, as its timeout: what is
-        left of it, as a cancel sends it to another process."""
-        return dataclasses.replace(self, timeout=max(0.0, seconds))
+    def give(self, ctx: TimeoutContext) -> float:
+        """Seconds the task of *ctx* has in all, to end and, once killed, to
+        be lost: split between the two as this policy's own are. Asked once
+        per task a cancel reaches, an owner before what it owns, on the
+        cancelling thread: it must be quick."""
 
 
 @dataclass(frozen=True)
 class Flat(TimeoutPolicy):
     """Every level gets the same timeout."""
 
-    def next(self) -> Flat:
-        """This policy itself."""
-        return self
+    def give(self, ctx: TimeoutContext) -> float:
+        """What its owner has, down from the cancel's own."""
+        return _known(ctx.owners[0].total) if ctx.owners else ctx.given
 
 
 @dataclass(frozen=True)
 class Reduced(TimeoutPolicy):
-    """Each level down gets *share* of the timeout for its timeout and its
-    kill_timeout together, in this policy's proportion: it is lost, at the
-    latest, before its owner's timeout is up, and the owner keeps the rest
-    for itself. The default policy.
+    """Each level down gets *share* of its owner's timeout, for its timeout
+    and its kill_timeout together: it is lost, at the latest, before its
+    owner's timeout is up, and the owner keeps the rest for itself. The
+    default policy.
 
     Raises:
         ValueError: Also for a share outside (0, 1].
@@ -79,18 +136,9 @@ class Reduced(TimeoutPolicy):
         if isinstance(self.share, bool) or not 0 < self.share <= 1:
             raise ValueError(f"share must be in (0, 1], not {self.share!r}")
 
-    def next(self) -> Reduced:
-        """*share* of the timeout, split as this policy's timeout and
-        kill_timeout are; with no kill_timeout, or no bound, the timeout's
-        alone."""
-        window = self.timeout * self.share
-        kill = self.kill_timeout
-        if not kill or window == math.inf:
-            return dataclasses.replace(self, timeout=window)
-        scale = window / (self.timeout + kill)
-        return dataclasses.replace(
-            self, timeout=self.timeout * scale, kill_timeout=kill * scale
-        )
+    def give(self, ctx: TimeoutContext) -> float:
+        """*share* of its owner's timeout; the cancel's own total with none."""
+        return self.share * ctx.limit if ctx.owners else ctx.given
 
 
 def checked(
