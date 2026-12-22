@@ -8,12 +8,14 @@ import contextlib
 import contextvars
 import gc
 import math
+import signal
 import sys
 import threading
 import time
 import traceback
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 from unittest.mock import ANY, MagicMock, call
 
 import pytest
@@ -1808,9 +1810,37 @@ async def _aignores_its_stop(entered: threading.Event) -> None:
     await asyncio.Event().wait()
 
 
+@contextlib.contextmanager
+def sigint_handled_by(handler: Any) -> Iterator[None]:
+    """SIGINT handled by *handler* meanwhile: a test's background job starts
+    with it ignored, a terminal's with Python's default."""
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+PROMPT = "interrupted: stopping in order; interrupt again to kill"
+
+
 class TestInterrupted:
     """Ctrl-C as a stop is set, on the main thread: the rest of the stop is
     carried out all the same, and the interrupt raised after it."""
+
+    def test_no_prompt_to_interrupt_again_where_the_program_handles_sigint(
+        self,
+    ) -> None:
+        """As under the App framework, whose handler ignores a second signal:
+        a second Ctrl-C would not reach the runtime."""
+        lg = MagicMock()
+        with (
+            sigint_handled_by(lambda *_: None),
+            pytest.raises(KeyboardInterrupt),
+            Runtime(lg, local_config()),
+        ):
+            raise KeyboardInterrupt
+        assert call(PROMPT) not in lg.info.call_args_list
 
     @pytest.fixture
     def interrupt(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
@@ -1891,6 +1921,101 @@ class TestInterrupted:
         assert rt.join(5.0)
         assert not t.alive()
 
+    def test_an_interrupt_in_a_with_blocks_stop_kills_what_still_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a second Ctrl-C while leaving the with block: the task deaf to
+        its stop is killed, not waited for, the runtime closed, and the
+        interrupt goes on."""
+        lg, fn = MagicMock(), IgnoresItsStop()
+        try:
+            with (
+                sigint_handled_by(signal.default_int_handler),
+                pytest.raises(KeyboardInterrupt),
+                Runtime(lg, local_config()) as rt,
+            ):
+                t = rt.spawn(fn, name="deaf")
+                assert fn.entered.wait(5.0)
+                ends_within = rt._ends_within  # Private
+
+                def interrupted_once(*args: Any) -> bool:
+                    monkeypatch.setattr(rt, "_ends_within", ends_within)
+                    raise KeyboardInterrupt
+
+                monkeypatch.setattr(rt, "_ends_within", interrupted_once)
+                raise KeyboardInterrupt  # the first
+            with pytest.raises(TaskLostError):  # killed, not left running
+                t.wait(0)
+            assert rt._closed.is_set()  # Private
+            lg.info.assert_any_call(PROMPT)
+            lg.warning.assert_any_call(
+                "interrupted while stopping: killing the tasks still running",
+                extra={"tasks": ["deaf"]},
+            )
+        finally:
+            fn.release.set()
+
+    def test_an_interrupt_right_after_the_prompt_to_interrupt_again_kills(
+        self,
+    ) -> None:
+        """As a second Ctrl-C the moment the log asks for it, before the stop
+        began: the task deaf to its stop is killed, the runtime closed."""
+        lg, fn = MagicMock(), IgnoresItsStop()
+        prompts = iter([KeyboardInterrupt])
+
+        def info(msg: str, **kwargs: Any) -> None:
+            if "interrupt again" in msg and (error := next(prompts, None)):
+                raise error
+
+        lg.info.side_effect = info
+        try:
+            with (
+                sigint_handled_by(signal.default_int_handler),
+                pytest.raises(KeyboardInterrupt),
+                Runtime(lg, local_config()) as rt,
+            ):
+                t = rt.spawn(fn, name="deaf")
+                assert fn.entered.wait(5.0)
+                raise KeyboardInterrupt  # the first
+            assert rt._closed.is_set()  # Private
+            with pytest.raises(TaskLostError):  # killed, not left running
+                t.wait(0)
+        finally:
+            fn.release.set()
+            if not rt._closed.is_set():  # Private
+                rt.cancel().join(10.0)
+
+    def test_a_cancel_in_an_async_with_blocks_stop_kills_what_still_runs(
+        self,
+    ) -> None:
+        """As a second Ctrl-C under asyncio.run, which cancels the task that
+        awaits the stop: the task deaf to its stop is killed, not waited for
+        to its deadline."""
+        fn, ran = IgnoresItsStop(), threading.Event()
+        held: dict[str, Any] = {}
+
+        async def body() -> None:
+            async with Runtime(MagicMock(), local_config(stop_timeout=60.0)) as rt:
+                held["rt"], held["t"] = rt, rt.spawn(fn, name="deaf")
+                ran.set()
+                await asyncio.to_thread(fn.entered.wait, 5.0)
+                raise asyncio.CancelledError  # the first, as asyncio.run's
+
+        async def scenario() -> None:
+            task = asyncio.create_task(body())
+            assert await asyncio.to_thread(ran.wait, 5.0)
+            assert await asyncio.to_thread(held["rt"]._end_asked.wait, 5.0)  # Private
+            task.cancel()  # the second
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        try:
+            asyncio.run(scenario())
+            with pytest.raises(TaskLostError):  # killed, not left to its deadline
+                held["t"].wait(0)
+        finally:
+            fn.release.set()
+
     @pytest.mark.parametrize("exit_kind", ["sync", "async"])
     def test_an_end_whose_cancel_was_interrupted_before_it_began_closes(
         self, exit_kind: str, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -1927,6 +2052,53 @@ class TestInterrupted:
             ender.join(5.0)
         assert [type(e) for e in raised] == [KeyboardInterrupt]
         assert rt._closed.is_set()  # Private
+
+    @pytest.mark.parametrize("exit_kind", ["sync", "async"])
+    def test_an_interrupt_in_the_stops_cancel_kills_what_still_runs(
+        self, exit_kind: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a second Ctrl-C while the stop's cancel runs, before its join:
+        the task deaf to its stop is killed, not waited for to its deadline."""
+        lg, fn = MagicMock(), IgnoresItsStop()
+        rt = Runtime(lg, local_config(stop_timeout=60.0))
+        rt.start()
+        cancel = rt.cancel
+
+        def interrupted(timeout: float | TimeoutPolicy | None = None) -> Runtime:
+            monkeypatch.setattr(rt, "cancel", cancel)
+            cancel(timeout)
+            raise KeyboardInterrupt
+
+        raised: list[BaseException] = []
+
+        def end() -> None:
+            try:
+                if exit_kind == "sync":
+                    rt._end()  # Private
+                else:
+                    asyncio.run(rt._aend())  # Private
+            except BaseException as e:
+                raised.append(e)
+
+        ender = threading.Thread(target=end)
+        try:
+            t = rt.spawn(fn, name="deaf")
+            assert fn.entered.wait(5.0)
+            monkeypatch.setattr(rt, "cancel", interrupted)
+            ender.start()
+            ender.join(5.0)
+            assert not ender.is_alive()  # not waiting for the deadline
+            assert [type(e) for e in raised] == [KeyboardInterrupt]
+            with pytest.raises(TaskLostError):
+                t.wait(0)
+            lg.warning.assert_any_call(
+                "interrupted while stopping: killing the tasks still running",
+                extra={"tasks": ["deaf"]},
+            )
+        finally:
+            fn.release.set()
+            if ender.is_alive():
+                ender.join(5.0)
 
     def test_the_runtimes_cancel_still_wakes_a_task_not_cancelled(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch

@@ -189,7 +189,9 @@ server = (
     .with_auto_restart(True)
     .with_restart_delay(2.0)
     .with_max_restarts(10)
-    # Seconds each run has to serve, else it counts as a failure
+    # Seconds each run has to serve from its start, app build included, else
+    # it counts as a failure; a Lazy factory that never returns is bounded on
+    # the first run only, by start_subprocess()
     .with_start_timeout(60.0)
     # Log isolation
     .with_log_file("/var/log/api.log")
@@ -890,7 +892,7 @@ config = ApiConfig(
     auto_restart=True,  # Restart on crash
     restart_delay=1.0,  # Delay before restart
     max_restarts=5,  # Max restarts (0=unlimited)
-    start_timeout=30.0,  # Seconds each run has to serve
+    start_timeout=30.0,  # Seconds each run has to serve, app build included
     # Nested configs
     uvicorn=UvicornConfig(...),
     ipc=IPCConfig(...),  # None = direct mode

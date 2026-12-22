@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 from typing import Any
-from unittest.mock import MagicMock
 
 import appinfra.service
 from appinfra.runtime import Chan, ChanReply, StopSignal, TaskDone
@@ -24,8 +23,6 @@ from appinfra.service.messages import (
     Message,
     Ready,
     Remove,
-    Started,
-    TimedOut,
 )
 from tests.helpers.book import FakeScope, Run, ready, spawn, told
 
@@ -71,40 +68,29 @@ class TestNames:
     ) -> None:
         # Cancelled while pending: its end may come before its spawn is told
         run = Run()
-        book.spawned(told(1, "svc", (), run), 0.0)  # not in the scope
+        book.spawned(told(1, "svc", (), run))  # not in the scope
         assert not run.go.is_settled()
         assert spawn(book, scope, 2).let_go  # the name was never held
 
 
-class TestDeadline:
-    def test_one_not_ready_by_its_deadline_is_stopped(
+class TestStart:
+    def test_one_not_ready_however_long_is_never_stopped(
         self, book: Book, scope: FakeScope
     ) -> None:
-        run = spawn(book, scope, 1, now=100.0)
-        assert book.expire(109.9) == 110.0
-        scope.tasks[1].cancel.assert_not_called()
-        assert book.expire(110.0) is None
-        assert run.ready.wait(0) == TimedOut(10.0)  # the start timeout it missed
-        scope.tasks[1].cancel.assert_called_once()
-
-    def test_one_ready_in_time_runs_on(self, book: Book, scope: FakeScope) -> None:
-        run = spawn(book, scope, 1, now=100.0)
-        run.ready.settle(None)
-        assert book.expire(110.0) is None
-        assert run.ready.wait(0) is None
+        """A start takes as long as it takes: an hour, a day."""
+        run = spawn(book, scope, 1)
+        assert book.expire(86_400.0) is None
+        assert not run.ready.is_settled()
         scope.tasks[1].cancel.assert_not_called()
 
     def test_a_run_ready_is_held_by_the_book_no_more(
         self, book: Book, scope: FakeScope
     ) -> None:
-        # Its readiness is the handle's: the book, its deadline included,
-        # keeps only that it is ready
-        run = spawn(book, scope, 1, now=100.0)
+        # Its readiness is the handle's: the book keeps only that it is ready
+        run = spawn(book, scope, 1)
         ready(book, 1, run)
         holders = gc.get_referrers(run.ready)
         assert not [h for h in holders if isinstance(h, _Run | tuple)]
-        assert book.expire(110.0) is None
-        scope.tasks[1].cancel.assert_not_called()
 
     def test_a_readiness_lost_on_its_way_is_not_ready(
         self, book: Book, scope: FakeScope
@@ -116,82 +102,6 @@ class TestDeadline:
         db.ready.fail(RuntimeError("lost"))
         book.ready(Ready(1))
         assert not api.let_go
-
-    def test_a_readiness_lost_on_its_way_is_stopped_at_its_deadline(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # Never confirmed ready: those depending on it would wait for good
-        run = spawn(book, scope, 1, now=100.0)
-        run.ready.fail(RuntimeError("lost"))
-        book.ready(Ready(1))
-        assert book.expire(109.9) == 110.0
-        scope.tasks[1].cancel.assert_not_called()
-        assert book.expire(110.0) is None
-        scope.tasks[1].cancel.assert_called_once()
-
-    def test_a_readiness_lost_as_the_deadline_passes_is_stopped(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # Failed by the relay between the manager's look and its own settle
-        run = spawn(book, scope, 1, now=100.0)
-        lost = RuntimeError("lost")
-        run.ready.fail(lost)
-        book._expire(1, run.ready)
-        scope.tasks[1].cancel.assert_called_once()
-        book._lg.warning.assert_called_once_with(  # type: ignore[attr-defined]
-            "service readiness lost", extra={"service": "svc", "exception": lost}
-        )
-
-    def test_a_ready_as_the_deadline_passes_wins(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # Settled by its worker between the manager's look and its own settle
-        run = spawn(book, scope, 1, now=100.0)
-        run.ready.settle(None)
-        book._expire(1, run.ready)
-        assert run.ready.wait(0) is None
-        scope.tasks[1].cancel.assert_not_called()
-
-    def test_a_ready_after_the_deadline_is_ignored(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        run = spawn(book, scope, 1, now=100.0)
-        book.expire(110.0)
-        run.ready.settle(None)  # announced as its stop came
-        assert run.ready.wait(0) == TimedOut(10.0)
-
-    def test_an_ended_run_is_not_stopped(self, book: Book, scope: FakeScope) -> None:
-        run = spawn(book, scope, 1, now=100.0)
-        book.ended(scope.end(1))
-        assert book.expire(110.0) is None
-        assert not run.ready.is_settled()
-
-    def test_a_run_ended_before_its_end_is_taken_is_not_timed_out(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        run = spawn(book, scope, 1, now=100.0)
-        scope.end(1)  # ended in time; its TaskDone not taken yet
-        assert book.expire(110.0) is None
-        assert not run.ready.is_settled()  # its end tells why it was not ready
-        book._lg.warning.assert_not_called()  # type: ignore[attr-defined]
-
-    def test_deadlines_come_in_order(self, book: Book, scope: FakeScope) -> None:
-        spawn(book, scope, 1, now=100.0)
-        book.ended(scope.end(1))
-        spawn(book, scope, 2, now=105.0, name="other")
-        assert book.expire(100.0) == 115.0  # the ended run's is dropped
-
-    def test_no_deadline_runs_before_the_run_starts(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        # Let go, its task may wait for a worker: the deadline is not running
-        scope.spawned(1)
-        run = Run()
-        book.spawned(told(1, "svc", (), run), 0.0)
-        assert run.let_go
-        assert book.expire(1000.0) is None
-        book.started(Started(1), 1000.0)
-        assert book.expire(1000.0) == 1010.0
 
 
 class TestLoop:
@@ -207,7 +117,7 @@ class TestLoop:
         scope.spawned(3)
         successor = Run()
         inbox.send(told(3, "db", (), successor))
-        _take(book, done, inbox, 0.0, StopSignal())  # the end, chosen first by select
+        _take(book, done, inbox, StopSignal())  # the end, chosen first by select
         assert api.refusal is None
         ready(book, 3, successor)
         assert api.let_go
@@ -221,7 +131,7 @@ class TestLoop:
         db.ready.settle(None)
         inbox.send(Ready(1))
         scope.spawned(3)
-        _take(book, scope.end(3), inbox, 0.0, StopSignal())  # another task's end
+        _take(book, scope.end(3), inbox, StopSignal())  # another task's end
         assert api.let_go
 
 
@@ -249,21 +159,6 @@ class TestDependsOn:
         assert not api.go.is_settled()
         ready(book, 3, spawn(book, scope, 3, name="cache"))
         assert api.let_go
-
-    def test_one_waiting_has_no_deadline(self, book: Book, scope: FakeScope) -> None:
-        api = spawn(book, scope, 1, now=100.0, name="api", depends_on=("db",))
-        assert book.expire(500.0) is None
-        assert not api.ready.is_settled()
-
-    def test_a_dependency_past_its_deadline_releases_nothing(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        api = spawn(book, scope, 1, name="api", depends_on=("db",))
-        db = spawn(book, scope, 2, now=100.0, name="db")
-        book.expire(110.0)  # db timed out, and is stopped
-        ready(book, 2, db)  # announced as its stop came
-        assert db.ready.wait(0) == TimedOut(10.0)
-        assert not api.go.is_settled()
 
     def test_the_manager_settles_a_readiness_told_before_it_arrived(
         self, book: Book, scope: FakeScope
@@ -364,73 +259,6 @@ class TestDependsOn:
         assert api.refusal is None
         ready(book, 3, db)
         assert api.let_go
-
-    def test_one_waiting_on_a_service_not_spawned_is_logged_once(
-        self, scope: FakeScope
-    ) -> None:
-        lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
-        api = spawn(book, scope, 1, now=100.0, name="api", depends_on=("db", "cache"))
-        ready(book, 2, spawn(book, scope, 2, now=100.0, name="cache"))
-        assert book.expire(105.0) == 110.0
-        lg.warning.assert_not_called()
-        assert book.expire(110.0) is None
-        lg.warning.assert_called_once_with(
-            "service waiting on services not started",
-            extra={"service": "api", "waiting_on": ["db"]},
-        )
-        book.expire(1000.0)
-        lg.warning.assert_called_once()
-        assert not api.go.is_settled()  # it waits on
-
-    def test_one_waiting_on_a_service_still_starting_is_not_logged(
-        self, scope: FakeScope
-    ) -> None:
-        # Its dependency has its own deadline, and its end fails those waiting
-        lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
-        api = spawn(book, scope, 1, name="api", depends_on=("db",))
-        spawn(book, scope, 2, now=5.0, name="db")  # started; not ready yet
-        book.expire(10.0)
-        lg.warning.assert_not_called()
-        assert not api.go.is_settled()
-
-    def test_one_waiting_on_a_service_queued_for_a_worker_is_logged(
-        self, scope: FakeScope
-    ) -> None:
-        # Let go, its task waits for a worker: no deadline runs for it yet
-        lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
-        spawn(book, scope, 1, name="api", depends_on=("db",))
-        scope.spawned(2)
-        db = Run()
-        book.spawned(told(2, "db", (), db), 0.0)
-        assert db.let_go
-        book.expire(10.0)
-        lg.warning.assert_called_once_with(
-            "service waiting on services not started",
-            extra={"service": "api", "waiting_on": ["db"]},
-        )
-
-    def test_one_waiting_on_a_service_held_itself_is_not_logged(
-        self, scope: FakeScope
-    ) -> None:
-        # The one held is logged for what it waits on, if anything
-        lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
-        spawn(book, scope, 1, name="web", depends_on=("api",))
-        spawn(book, scope, 2, name="api", depends_on=("db",))
-        spawn(book, scope, 3, now=5.0, name="db")  # started; not ready yet
-        book.expire(10.0)
-        lg.warning.assert_not_called()
-
-    def test_one_let_go_in_time_is_not_logged(self, scope: FakeScope) -> None:
-        lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
-        spawn(book, scope, 1, name="api", depends_on=("db",))
-        ready(book, 2, spawn(book, scope, 2, name="db"))
-        book.expire(1000.0)
-        lg.warning.assert_not_called()
 
     def test_a_held_run_that_ended_is_dropped(
         self, book: Book, scope: FakeScope
@@ -613,7 +441,7 @@ class TestEnding:
         db: ChanReply[None] = ChanReply()
         inbox = StopsAsDrained(stop, Finalizing(1, db))
         scope.spawned(4)
-        _take(book, scope.end(4), inbox, 0.0, stop)  # type: ignore[arg-type]
+        _take(book, scope.end(4), inbox, stop)  # type: ignore[arg-type]
         assert not answered(db)
 
     def test_a_manager_closing_lets_those_waiting_finalize(
@@ -649,5 +477,4 @@ def test_the_package_exports_its_api() -> None:
         "ServiceTask",
         "Services",
         "SetupError",
-        "StartTimeoutError",
     ]

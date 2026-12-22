@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Service.ready(), ScheduledService's tick loop, and Config."""
+"""Service.ready() and ScheduledService's tick loop."""
 
-import math
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.service import Config, ScheduledService, Service
+from appinfra.service import ScheduledService, Service
 
 
 class FakeStop:
@@ -90,19 +89,3 @@ class TestReady:
     def test_outside_a_run_it_is_refused(self) -> None:
         with pytest.raises(RuntimeError, match="'idle' is not running here"):
             Idle().ready()
-
-
-class TestConfig:
-    def test_a_start_timeout_must_be_positive(self) -> None:
-        for bad in (0, -1.0):
-            with pytest.raises(ValueError, match="start_timeout"):
-                Config(start_timeout=bad)
-
-    @pytest.mark.parametrize("bad", [math.inf, math.nan, 1e10])
-    def test_a_start_timeout_must_be_at_most_the_longest_wait(self, bad: float) -> None:
-        # A longer one would crash the manager's wait on it: OverflowError
-        with pytest.raises(ValueError, match="start_timeout must be > 0 and at most"):
-            Config(start_timeout=bad)
-
-    def test_the_default_start_timeout(self) -> None:
-        assert Config().start_timeout == 30.0

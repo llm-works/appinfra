@@ -12,17 +12,9 @@ from ..runtime import ChanReply, Promise, Target, Task
 from .base import Service
 from .restart import RestartPolicy
 
-
-@dataclass(frozen=True)
-class TimedOut:
-    """A run not ready within its start timeout, *timeout* seconds."""
-
-    timeout: float
-
-
-# A run's readiness: None once the service is ready; else TimedOut, or failed
-# with a refusal error
-Readiness = Promise[TimedOut | None]
+# A run's readiness: None once the service is ready; else failed, with a
+# refusal error or by how the run ended
+Readiness = Promise[None]
 
 # A readiness settled ready, shared: what saw a run ready keeps it in place of
 # the run's own
@@ -51,13 +43,6 @@ class Spawned:
     go: Promise[None]
     ready: Readiness
     launch: Launch
-
-
-@dataclass(frozen=True)
-class Started:
-    """The run of task *task_id* has begun: its start deadline runs from now."""
-
-    task_id: int
 
 
 @dataclass(frozen=True)
@@ -113,4 +98,4 @@ class Forget:
 
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Started | Ready | Stopped | Finalizing | Current | Forget | Remove
+Message = Spawned | Ready | Stopped | Finalizing | Current | Forget | Remove

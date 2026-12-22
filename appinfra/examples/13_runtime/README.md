@@ -111,3 +111,20 @@ another.
 ```bash
 python fanout.py -n 10 -s 5
 ```
+
+## `ctrl_c.py`
+
+Ctrl-C on five services in a dependency graph, one in each place a service runs: a process of its
+own, the runtime's event loop, a `Scheduler` worker and a thread. Press Ctrl-C at any time: the
+terminal's signal reaches the main process alone, and the services stop in reverse dependency
+order, wherever each runs. Press it again while they stop, and what still runs is killed.
+
+| Flag | What it sets |
+|------|--------------|
+| `--auto S` | sends the Ctrl-C itself after `S` seconds, as a terminal does |
+| `--twice` | with `--auto`, a second Ctrl-C a second later |
+| `-l debug` | the services' work too, logged every second |
+
+```bash
+python ctrl_c.py
+```

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from typing import Any
 
 from ....runtime import Chan, ChanClosedError, StoppedError, Target, this_task
@@ -47,11 +48,13 @@ class Uvicorn(Service):
         self._lg = this_task().lg
 
     def run(self) -> None:
-        """Serve until stopped; RuntimeError if uvicorn exits or did not start."""
+        """Serve until stopped; RuntimeError if uvicorn exits or did not start,
+        StartTimeoutError if it is not serving within start_timeout."""
         from .logging import setup_subprocess_logging
         from .watched_server import WatchedServer
 
         config = self._config
+        deadline = time.monotonic() + config.start_timeout  # app build included
         setup_subprocess_logging(config.log_file, log_level=config.uvicorn.log_level)
         ipc = (
             None
@@ -60,7 +63,10 @@ class Uvicorn(Service):
         )
         app = build_app(config, self._steps, Child(ipc, self._lg))
         server = WatchedServer(
-            uvicorn_config(app, config), self.stopping, self._serving
+            uvicorn_config(app, config),
+            self.stopping,
+            self._serving,
+            deadline,
         )
         try:
             server.run()

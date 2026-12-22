@@ -19,7 +19,7 @@ from ..runtime import (
     select,
 )
 from .base import AsyncService, Service
-from .errors import NotReadyError, StartTimeoutError
+from .errors import NotReadyError
 from .lifecycle import as_is, run, run_on_sync_lane
 from .messages import READY, Message, Readiness
 
@@ -39,7 +39,7 @@ class ServiceTask(Task):
 
         Raises:
             NotReadyError: If it will not be: caused by how its task ended, or
-                a subclass saying why (StartTimeoutError, a refusal).
+                a subclass saying why (a refusal).
             TimeoutError: If it is not ready in time.
             StoppedError: If *stop* is set meanwhile.
         """
@@ -73,9 +73,7 @@ class ServiceTask(Task):
         """Return if *ready* says ready, else raise why the service is not."""
         if not ready.is_settled():
             self._raise_not_ready()
-        timed_out = ready.wait(0)
-        if timed_out is not None:
-            raise StartTimeoutError(self._service_name(), timed_out.timeout)
+        ready.wait(0)  # a refusal raises
 
     def _raise_not_ready(self) -> None:
         """Raise a NotReadyError caused by how the ended task ended."""

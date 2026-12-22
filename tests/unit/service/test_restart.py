@@ -21,7 +21,6 @@ from appinfra.runtime import (
     TaskLostError,
 )
 from appinfra.service import (
-    Config,
     DependencyError,
     DuplicateServiceError,
     RestartPolicy,
@@ -123,17 +122,6 @@ class TestRestart:
         book.expire(0.0)
         assert bool(scope.respawned) is restarted
 
-    def test_a_run_not_ready_in_time_is_restarted(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        spawn(book, scope, 1, restart=ONCE)
-        book.expire(10.0)  # past its start deadline: stopped
-        scope.tasks[1].cancel.assert_called_once()
-        book.ended(fail(scope, 1, StoppedError()))
-        assert book.expire(11.0) == 12.0
-        book.expire(12.0)
-        assert len(scope.respawned) == 1
-
     def test_restarts_in_a_row_stop_at_the_limit(
         self, book: Book, scope: FakeScope
     ) -> None:
@@ -217,7 +205,7 @@ class TestDependents:
         self, scope: FakeScope
     ) -> None:
         lg = MagicMock()
-        book = Book(lg, scope, start_timeout=10.0, respawn=respawn(scope))  # type: ignore[arg-type]
+        book = Book(lg, scope, respawn=respawn(scope))  # type: ignore[arg-type]
         later = RestartPolicy(delay=60.0, max_delay=60.0)
         spawn(book, scope, 1, name="svc", restart=later)
         spawn(book, scope, 2, name="api", depends_on=("svc",))
@@ -333,7 +321,7 @@ class TestStopping:
         inbox.post(Current("svc", None, reply))
         stop = StopSignal()
         stop.set()
-        manage(MagicMock(), inbox, Chan(None), MagicMock(), Config(), stop, MagicMock())
+        manage(MagicMock(), inbox, Chan(None), MagicMock(), stop, MagicMock())
         assert reply.wait(0) is None
 
 

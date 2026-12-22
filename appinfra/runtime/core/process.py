@@ -8,7 +8,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import multiprocessing as mp
+import os
 import pickle
+import signal
 import sys
 import threading
 from collections.abc import Callable
@@ -228,7 +230,7 @@ class _ProcessTask(_Task):
         finally:  # whatever the stop raises: Ctrl-C
             with self._lock:
                 self._killed = True
-                _kill(self._process)
+                _kill(self._process, self._config.own_process_group)
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the task to end; False if it has not."""
@@ -334,9 +336,10 @@ class _ProcessTask(_Task):
         # Checked as the task was spawned, and made once
         in_scope = scope._in_scope() if isinstance(scope, Scope) else None
         call = (self.id, self.name, in_scope, fn, args)
+        own_group = self._config.own_process_group
         return ctx.Process(
             target=_child,
-            args=(call, carried, crossing.linked, self._spawner),
+            args=(call, carried, crossing.linked, self._spawner, own_group),
             name=_label(self.id, self.name),
         )
 
@@ -437,7 +440,7 @@ class _ProcessTask(_Task):
         with self._lock:
             self._process = process
             if self._killed:
-                _kill(process)
+                _kill(process, self._config.own_process_group)
 
     def _release(self, process: BaseProcess) -> None:
         """Forget the reaped *process* and close it, keeping its detail as it ended."""
@@ -462,13 +465,34 @@ class _ProcessTask(_Task):
             return ProcessDetail(process.pid, exitcode, alive=exitcode is None)
 
 
-def _kill(process: BaseProcess | None) -> None:
-    """Send *process* SIGKILL, if it is running; nothing for no process."""
+def _kill(process: BaseProcess | None, own_group: bool) -> None:
+    """Send *process* SIGKILL, if it is running, with *own_group* its whole
+    process group: what it started too; nothing for no process."""
     if process is None:
         return
     with contextlib.suppress(ValueError):
-        if process.is_alive():
-            process.kill()
+        if not process.is_alive():
+            return
+        if own_group and _leads_its_group(process):
+            # Its group's id is its pid, not reused while it is unreaped
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)  # type: ignore[arg-type]
+                return
+        process.kill()
+
+
+def _leads_its_group(process: BaseProcess) -> bool:
+    """True if *process*, a child started here, leads a process group of its
+    own: not yet before its setpgrp(), when it has started nothing."""
+    # A signal to group 1 or 0 would reach every process the user may signal,
+    # or this one's group: only a real child's pid, checked, is a group to kill
+    pid = process.pid
+    if not isinstance(process, BaseProcess) or type(pid) is not int or pid <= 1:
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except ProcessLookupError:
+        return False
 
 
 @functools.cache
@@ -487,9 +511,15 @@ def _child(
     lg_carry: tuple[Carried, str | None],
     linked: Linked,
     spawner: _ChildSpawner,
+    own_group: bool,
 ) -> None:
     """The child's main: run the call as a thread task, inline, and report its
-    outcome on the run's link (*linked*)."""
+    outcome on the run's link (*linked*); in a process group of its own if
+    *own_group*."""
+    # Out of the terminal's process group: its Ctrl-C reaches the main process
+    # alone, whose stop then reaches this child, after those depending on it
+    if own_group:
+        os.setpgrp()
     _, stop = open_child(linked)
     read_sent()
     lg = child_lg(lg_carry[0])

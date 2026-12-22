@@ -101,7 +101,9 @@ that is not a string raises `TypeError`, an empty one `ValueError`.
 
 `target=Target.ISOLATED` calls the function in a child process, started with the runtime's
 start method (`forkserver` unless [configured](#configuration) otherwise); the returned `Task`
-is waited for and cancelled like any other.
+is waited for and cancelled like any other. The child leads a process group of its own, as do
+the processes it runs, unless `process.own_process_group` is `false`: a terminal's Ctrl-C does
+not reach them, the parent's stop does (see [Ctrl-C and SIGTERM](#ctrl-c-and-sigterm)).
 
 ```python
 from appinfra.runtime import Runtime, Target, this_task
@@ -265,7 +267,7 @@ if __name__ == "__main__":
 | `await t.accepted` | the same in a coroutine, on any event loop |
 | `with t.ended() as end` | `end`, a `Promise` settled with the task's `TaskDone`, the one a `done=` channel gets, for a [select](#select) of the end with other waits; one the task has not ended by the block's end fails with `ChanClosedError` |
 | `t.cancel(timeout=None)` | stop the task: sets its `stop`, cancels a loop task unless its function is `@uninterrupted`, and tells a process task's child; kills it if it still runs once `timeout` has run out (see [A cancel's timeout](#a-cancels-timeout)). The tasks of the scopes it owns are cancelled too, also once it has ended. Returns the task at once |
-| `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task, an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. The tasks of the scopes it owns are killed too. Returns the task |
+| `t.kill()` | the hard stop, for a function that did not comply with its stop: sets its `stop`, then SIGKILL for a process task (to its process group, so what it started in it too, unless `process.own_process_group` is `false`), an interruption for an async function (also one that is `@uninterrupted` or handling a cancel). A function on a thread is told. One still running the config's `kill_timeout` later, a second, is declared lost, a thread at once; one whose function was not called yet ends as stopped. The tasks of the scopes it owns are killed too. Returns the task |
 | `t.lost` | `True` for a task still running after its hard stop, by `kill()` or a cancel past its timeout: it has ended for the runtime, with a `TaskLostError`, and its function is left running |
 | `t.alive()` | `True` until the task has ended |
 | `t.state` | where the task is, as this handle reads it: a `TaskState` (see below) |
@@ -303,9 +305,10 @@ A policy carries the kill grace too: `Reduced(10.0, kill_timeout=2.0)`; one give
 seconds and `None` take the config's `kill_timeout`. Plain seconds and `None` take the config's
 `stop_share` as their share too. A task killed at its deadline has its
 policy's `kill_timeout` to end before it is lost. `Reduced` splits a level's share as the level
-above splits its own, so a task that overruns is lost, at the latest, as `share` of its owner's
-timeout is up, whatever its timeout and `kill_timeout` are. Its owner keeps the rest of its own
-timeout, `(1 - share)` of it, to end after that; at `share` 1 it keeps none.
+above splits its own, so a task's timeout and `kill_timeout` together fit within `share` of its
+owner's timeout, whatever the two numbers are. The owner keeps the rest, `(1 - share)` of it, to
+end after the task is due to be lost; at `share` 1 it keeps none. The loss is a timer, which can
+fire late: the allocation is what the policy guarantees, not the moment of the loss.
 
 ```python
 from appinfra.runtime import Flat
@@ -768,6 +771,45 @@ runtime's end stops.
 rt.cancel(10.0).join()  # each task ended: by itself, by its hard stop, or lost
 ```
 
+### Ctrl-C and SIGTERM
+
+A terminal's Ctrl-C reaches the main process alone: each child process leads a process group of
+its own (see [Processes](#processes)). It raises `KeyboardInterrupt` there, and leaving the
+`with Runtime(lg) as rt:` block stops every task in order, as `cancel()` does, each child told
+over its link. A service of `appinfra.service` finalizes after the services depending on it,
+wherever each runs.
+
+A second Ctrl-C while that stop runs kills what still runs, as `kill()` does, logs the tasks it
+kills, and the `KeyboardInterrupt` goes on: the block is left within the largest `kill_timeout`
+among them, plus about a second to close the runtime. Under `asyncio.run()`, whose first Ctrl-C
+cancels the main task, `async with Runtime(lg) as rt:` does the same on the second: a cancel or
+an interrupt while it awaits the stop. A plain `rt.join()` an interrupt cuts short only closes
+the runtime, as [Stopping](#stopping) says.
+
+The runtime installs no signal handler: it acts on a `KeyboardInterrupt`, which Python raises
+for SIGINT unless a handler of the program's own does otherwise. The App framework's handler
+raises it for SIGINT and SIGTERM alike, and ignores any signal after the first: under it, a
+SIGTERM stops in order as a Ctrl-C does, and a second Ctrl-C does not kill. A plain script's
+SIGTERM ends it on the spot unless the script maps it:
+
+```python
+def _interrupt(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGTERM, _interrupt)
+```
+
+A SIGTERM must reach the main process alone, as `kill <pid>` and a container's stop send it.
+A child that gets it ends at once, without `finalize()`. Under systemd, whose default
+`KillMode=control-group` signals every process of the unit, a service unit sets
+`KillMode=mixed`: SIGTERM to the main process, SIGKILL to what is left after `TimeoutStopSec`.
+
+`process.own_process_group: false` (see [Configuration](#configuration)) keeps the children in
+the caller's process group, for a program that handles the terminal's signals in them. It is
+also the setting for debugging a child: in a group of its own, a child that reads the terminal
+(`pdb`, `breakpoint()`, `input()`) is stopped by SIGTTIN.
+
 ### Configuration
 
 Every setting has a default; `Runtime(lg)` takes them all. `Config` overrides them in code, and
@@ -821,6 +863,7 @@ runtime:
 |-----|---------|---------|
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
+| `process.own_process_group` | `true` | each process task's child leads a process group of its own, out of the terminal's: its Ctrl-C reaches the main process alone (see [Ctrl-C and SIGTERM](#ctrl-c-and-sigterm)). `false` keeps the children in the caller's group, for a program that handles the terminal's signals in them |
 | `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's |
 | `stop_share` | `0.7` | what each level down gets of its owner's timeout, for its own timeout and `kill_timeout` together, when a cancel is given seconds or nothing: the share of its `Reduced`, in (0, 1] |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |

@@ -71,6 +71,11 @@ class TestConfig:
         with pytest.raises(ValueError, match="log_buffer"):
             ProcessConfig(log_buffer=bad)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("bad", [0, 1, "no", None])
+    def test_own_process_group_must_be_a_bool(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="own_process_group"):
+            ProcessConfig(own_process_group=bad)  # type: ignore[arg-type]
+
     @pytest.mark.parametrize("bad", [0, -1.0, float("inf")])
     def test_seconds_must_be_positive_and_finite(self, bad: float) -> None:
         with pytest.raises(ValueError, match="stop_timeout"):
@@ -111,6 +116,11 @@ class TestFromConfig:
     def test_the_log_buffer_is_read_from_the_section(self) -> None:
         config = Config.from_config({"process": {"log_buffer": 65536}})
         assert config.process.log_buffer == 65536
+
+    def test_own_process_group_is_read_from_the_section(self) -> None:
+        assert ProcessConfig().own_process_group  # out of the terminal's Ctrl-C
+        config = Config.from_config({"process": {"own_process_group": False}})
+        assert config.process.own_process_group is False
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

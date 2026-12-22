@@ -12,7 +12,6 @@ from .errors import (
     Error,
     NotReadyError,
     SetupError,
-    StartTimeoutError,
 )
 from .restart import RestartPolicy
 from .services import Services
@@ -32,5 +31,4 @@ __all__ = [
     "ServiceTask",
     "Services",
     "SetupError",
-    "StartTimeoutError",
 ]

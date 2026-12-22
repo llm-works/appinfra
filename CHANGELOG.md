@@ -35,7 +35,8 @@ For API stability guarantees and deprecation policy, see
   in a `Scheduler` worker by default, ready as its `run()` begins or once it calls `ready()`.
   `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
   are ready (pending until then, on no worker; `DependencyError` if one ends first) and stops it
-  before them, and stops one not ready within its start timeout.
+  before them. A start takes as long as it takes; a wait on it has a timeout of its own, and
+  neither a restart policy nor a warning covers one that never finishes.
 - `services.spawn(service, target=..., restart=RestartPolicy(...))`: a `Services` restarts a
   service as its policy says, each run under its name, which `services.wait_ready(name)` follows;
   `spawn()` also takes a factory, for a new service per run, `services.remove(name)` ends one for
@@ -53,8 +54,8 @@ For API stability guarantees and deprecation policy, see
   (`Reduced`, by default 0.7) or the same (`Flat`), in other processes too; `Shutdown` is the
   protocol of either, and of a `Runtime`.
 - A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `Reduced` gives a
-  level down its share for timeout and `kill_timeout` together: a task that overruns is lost
-  within that share, which leaves its owner the rest of its timeout to end.
+  level down its share for timeout and `kill_timeout` together: they fit within that share,
+  which leaves its owner the rest of its timeout.
 - Runtime config `stop_share` (0.7): the share a cancel given seconds, or nothing, hands each
   level down.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
@@ -126,6 +127,10 @@ For API stability guarantees and deprecation policy, see
   another, and reports where each run's wall-clock time went: phases to the process exit, busy
   workers over time, the tests holding up the finish, the longest tests and modules.
   `APPINFRA_DEV_TEST_PROFILE_ARGS` picks the runs and caps their workers (`-c 1 unit`).
+- Ctrl-C reaches only the main process, whose `with Runtime` stops every task in order,
+  services by their dependencies wherever they run (under the App framework, a SIGTERM too); a
+  second Ctrl-C kills what still runs. Children lead process groups of their own unless
+  `process.own_process_group` is `false`. See `examples/13_runtime/ctrl_c.py`.
 
 ### Changed
 - `make check`'s test runs freeze the collected tests out of the garbage collector's reach,
@@ -192,8 +197,9 @@ For API stability guarantees and deprecation policy, see
   once it has no restart left, instead of returning.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has `start_timeout`
-  (`with_start_timeout()`, default 30 s) to serve or is stopped and counted as a failure, and a
-  run lost after its kill is not restarted.
+  (`with_start_timeout()`, default 30 s) from its start, the app's build included, to serve or
+  fails, counted as a failure; a run lost after its kill is not restarted. A `Lazy` factory
+  that never returns is bounded on the first run only, by `start_subprocess()`.
 - **Breaking:** the FastAPI server's app is built from the `ServerBuilder` calls, recorded and
   replayed in the subprocess; `Server` takes `steps=` instead of `adapter=`, and `FastAPIAdapter`
   and its Definition classes are removed. A handler that cannot be pickled fails
@@ -259,8 +265,6 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
-- `service.Config` refuses a `start_timeout` above `threading.TIMEOUT_MAX`
-  with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
 - A runtime whose I/O thread or log thread dies fails: its tasks are cancelled, and `spawn()` and

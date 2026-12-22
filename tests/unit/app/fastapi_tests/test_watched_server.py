@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
+import pickle
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import uvicorn
 
+from appinfra.app.fastapi.errors import StartTimeoutError
 from appinfra.app.fastapi.runtime.child import Uvicorn
 from appinfra.app.fastapi.runtime.watched_server import WatchedServer
 from appinfra.runtime import ChanClosedError, StoppedError
@@ -36,10 +41,57 @@ async def _started_on_two(server: WatchedServer, sockets: Any = None) -> None:
     server.started = True
 
 
+DUE = math.inf  # a start deadline these tests never reach
+
+
+async def _never_started(server: WatchedServer, sockets: Any = None) -> None:
+    """uvicorn's startup stuck: an app's lifespan startup that never returns."""
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_startup_not_done_within_the_start_timeout_fails() -> None:
+    """The run fails, a failure its restart policy counts."""
+    serving = AsyncMock()
+    server = WatchedServer(
+        uvicorn.Config(app=MagicMock()), MagicMock(), serving, time.monotonic()
+    )
+
+    with (
+        patch.object(uvicorn.Server, "startup", new=_never_started),
+        pytest.raises(StartTimeoutError, match=r"uvicorn not serving"),
+    ):
+        await server.startup()
+
+    serving.assert_not_awaited()
+
+
+def test_a_start_timeout_crosses_to_the_parent_as_itself() -> None:
+    """Raised in the child, it reaches the parent as the run's cause."""
+    error = pickle.loads(pickle.dumps(StartTimeoutError("uvicorn not serving")))
+    assert type(error) is StartTimeoutError
+    assert str(error) == "uvicorn not serving"
+
+
 @pytest.mark.asyncio
 async def test_a_started_server_reports_the_address_it_bound() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, DUE)
+
+    with patch.object(uvicorn.Server, "startup", new=_started):
+        await server.startup()
+
+    serving.assert_awaited_once_with((("127.0.0.1", 8123),))
+
+
+@pytest.mark.asyncio
+async def test_a_startup_before_a_finite_deadline_serves() -> None:
+    """A deadline still ahead leaves the startup its time: not taken as passed."""
+    serving = AsyncMock()
+    deadline = time.monotonic() + 60.0
+    server = WatchedServer(
+        uvicorn.Config(app=MagicMock()), MagicMock(), serving, deadline
+    )
 
     with patch.object(uvicorn.Server, "startup", new=_started):
         await server.startup()
@@ -50,7 +102,7 @@ async def test_a_started_server_reports_the_address_it_bound() -> None:
 @pytest.mark.asyncio
 async def test_each_socket_is_reported_with_its_own_port() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, DUE)
 
     with patch.object(uvicorn.Server, "startup", new=_started_on_two):
         await server.startup()
@@ -67,7 +119,7 @@ async def _started_link_local(server: WatchedServer, sockets: Any = None) -> Non
 @pytest.mark.asyncio
 async def test_a_link_local_address_is_reported_with_its_scope() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, DUE)
 
     with patch.object(uvicorn.Server, "startup", new=_started_link_local):
         await server.startup()

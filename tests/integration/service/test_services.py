@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 
@@ -33,12 +32,11 @@ from appinfra.service import (
     DuplicateServiceError,
     NotReadyError,
     Services,
-    StartTimeoutError,
 )
-from appinfra.service import services as services_module
 from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
+from tests.helpers.wait import wait_until
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -235,30 +233,6 @@ def test_a_name_is_free_once_its_service_ended(services: Services, lg: Logger) -
     again.wait_ready(DUE)
 
 
-def test_one_not_ready_within_the_start_timeout_is_stopped(
-    rt: Runtime, lg: Logger
-) -> None:
-    # The deadline is the subject: a short one, the path expected to pass it
-    services = Services.start(rt, Config(start_timeout=0.05))
-    steps: Chan[str] = Chan(None)
-    hold: Chan[None] = Chan(None)
-    probe = Probe(lg, "svc", steps, never_ready=True, park=True, hold=hold)
-    task = services.spawn(probe)
-    seen = [steps.recv(timeout=DUE)]
-    while seen[-1] != "finalize":  # stopped for its timeout; held from ending
-        seen.append(steps.recv(timeout=DUE))
-    with pytest.raises(StartTimeoutError):
-        task.wait_ready(DUE)
-    hold.send(None, timeout=DUE)
-    assert task.join(DUE)
-    # Stopped for its timeout: its run, if it began, returns on the stop, and
-    # the stop ends the task either way
-    assert task.state is TaskState.STOPPED
-    with pytest.raises(NotReadyError):  # its timeout, or its end: as the manager knows
-        task.wait_ready(DUE)
-    assert services.cancel().join(DUE)
-
-
 def test_a_worker_dying_before_the_service_is_ready_fails_its_readiness(
     services: Services, lg: Logger
 ) -> None:
@@ -308,6 +282,46 @@ def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -
         assert services.cancel().join(DUE)
 
 
+def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
+    """start() waits for its manager to run, which would block the loop:
+    refused every time, not only when the manager is slow."""
+
+    async def start() -> None:
+        Services.start(rt, Config(target=Target.LOCAL))
+
+    with pytest.raises(RuntimeError, match="event loop"):
+        asyncio.run(start())
+
+
+def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
+    lg: Logger,
+) -> None:
+    held = threading.Event()
+    steps: Chan[str] = Chan(None)
+    with Runtime(lg) as rt:
+        pool = Pool(rt, 2)  # the manager's slot, and its service's
+        holders = [pool.spawn(held.wait) for _ in range(2)]  # set in the finally below
+        started: Chan[Services] = Chan(1)
+        starter = threading.Thread(
+            target=lambda: started.send(
+                Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
+            )
+        )
+        starter.start()
+        try:
+            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
+            with pytest.raises(TimeoutError):
+                started.recv(timeout=0)  # start() waits for its manager
+        finally:
+            held.set()
+        services = started.recv(timeout=DUE)
+        starter.join(DUE)
+        assert not starter.is_alive()
+        assert all(holder.join(DUE) for holder in holders)
+        services.spawn(Tier(lg, "svc", steps)).wait_ready(DUE)
+        assert services.cancel().join(DUE)
+
+
 @pytest.mark.parametrize("given_up", ["timeout", "stop"])
 def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> None:
     """Its manager is cancelled, not left pending for the slot."""
@@ -331,23 +345,34 @@ def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> N
         assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
 
 
-def test_a_manager_that_ran_and_ended_at_once_still_starts(
-    lg: Logger, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Its scope and its end both there as start() looks: it ran, so the
-    Services is handed back, stopped."""
+def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
+    held = threading.Event()
+    raised: Chan[BaseException | None] = Chan(1)
+
+    def start(pool: Pool) -> None:
+        try:
+            Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
+        except BaseException as e:
+            raised.send(e)
+        else:
+            raised.send(None)
+
     with Runtime(lg) as rt:
-
-        def raced(*cases: Any, **_: Any) -> tuple[int, Any]:
-            up, done = cases[0].chan, cases[1].chan
-            up.send(up.recv(timeout=DUE))  # it ran: its scope stays there
-            rt.cancel()
-            return 1, done.recv(timeout=DUE)  # the end chosen of the two
-
-        monkeypatch.setattr(services_module, "select", raced)
-        services = Services.start(rt, Config(target=Target.LOCAL))
-        with pytest.raises(RuntimeError, match="the Services has stopped"):
-            services.spawn(Tier(lg, "svc", Chan(None)))
+        pool = Pool(rt, 1)
+        holder = pool.spawn(held.wait)
+        starter = threading.Thread(target=start, args=(pool,))
+        starter.start()
+        try:
+            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
+            rt.cancel()  # the manager, pending, ends without its call
+            error = raised.recv(timeout=DUE)
+        finally:
+            held.set()
+            starter.join(DUE)
+        assert not starter.is_alive()
+        assert holder.join(DUE)
+    assert isinstance(error, RuntimeError)
+    assert "the Services ended before it started" in str(error)
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(

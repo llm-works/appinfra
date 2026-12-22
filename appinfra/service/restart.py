@@ -20,8 +20,7 @@ class RestartPolicy:
     docs/api/service.md, Restarts."""
 
     on: Literal["failure", "always"] = "failure"
-    """"failure": after a run failed or was not ready in time; "always": after
-    a clean end too."""
+    """"failure": after a run failed; "always": after a clean end too."""
 
     max_restarts: int | None = 3
     """Restarts counted at most; None for no limit."""

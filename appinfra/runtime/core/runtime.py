@@ -19,6 +19,7 @@ import multiprocessing as mp
 # its children; registered later, it would wait on children nothing stopped
 import multiprocessing.util  # noqa: F401
 import pickle
+import signal
 from collections.abc import Callable
 from multiprocessing.context import BaseContext
 from types import TracebackType
@@ -452,7 +453,7 @@ class Runtime(_Runtime):
         replaces an Exception, most likely its consequence, but not an
         interrupt: that goes on, the failure logged as it came."""
         try:
-            self._end()
+            self._end(announce=_second_interrupt_kills(exc))
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise
@@ -464,6 +465,15 @@ class Runtime(_Runtime):
         except RuntimeFailedError:
             if exc is None or isinstance(exc, Exception):
                 raise
+
+
+def _second_interrupt_kills(exc: BaseException | None) -> bool:
+    """True if *exc* is an interrupt and a second one would reach the stop:
+    SIGINT has Python's own handler, not a program's, which may ignore it."""
+    return (
+        isinstance(exc, KeyboardInterrupt)
+        and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    )
 
 
 def _check_may_roll_back() -> None:

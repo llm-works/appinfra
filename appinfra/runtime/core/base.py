@@ -673,6 +673,12 @@ class _Runtime:
             RuntimeFailedError: If the runtime has failed, from each call once
                 it is closed.
         """
+        return self._join_runtime(timeout, kill=False)
+
+    def _join_runtime(self, timeout: float | None, *, kill: bool) -> bool:
+        """join(); with *kill*, an interrupt in the wait for the tasks kills
+        those still running, and waits for each to end or be lost, before
+        the runtime is closed and the interrupt goes on."""
         _check_may_wait("join")
         check_valid(timeout)
         end_by = math.inf if timeout is None else time.monotonic() + timeout
@@ -683,12 +689,32 @@ class _Runtime:
         try:
             if not self._tasks_ended(end_by):
                 return False
-        except BaseException:  # Ctrl-C in the wait: closed all the same
-            self._close_once()
+        except BaseException as e:  # Ctrl-C in the wait: closed all the same
+            try:
+                if kill and isinstance(e, KeyboardInterrupt):
+                    self._kill_on_interrupt_and_wait()
+            finally:
+                self._close_once()
             raise
         self._close_once()
         self._raise_failure()
         return True
+
+    def _kill_on_interrupt_and_wait(self) -> None:
+        """Kill the tasks still running, and wait for each to end or be lost:
+        its kill_timeout at most, a thread at once."""
+        self._kill_on_interrupt()
+        self._tasks_ended(math.inf)
+
+    def _kill_on_interrupt(self) -> None:
+        """An interrupt cut the end's wait short: kill the tasks still running."""
+        with self._lock:
+            running = [t for t in self._walk() if not t.ended and not _in_task(t)]
+        self._lg.warning(
+            "interrupted while stopping: killing the tasks still running",
+            extra={"tasks": [t.name or t.id for t in running]},
+        )
+        self.kill()
 
     async def ajoin(self, timeout: float | None = None) -> bool:
         """join(), on an event loop other than the runtime's, which runs meanwhile.
@@ -700,28 +726,48 @@ class _Runtime:
             raise RuntimeError("a task cannot await the end of its own loop")
         return await asyncio.to_thread(self.join, timeout)
 
-    def _end(self, timeout: float | TimeoutPolicy | None = None) -> None:
+    def _end(
+        self, timeout: float | TimeoutPolicy | None = None, *, announce: bool = False
+    ) -> None:
         """cancel(*timeout*), then join(): the runtime is closed also once the
-        cancel raised an interrupt, which goes on in place of a failure."""
+        cancel raised an interrupt, which goes on in place of a failure. An
+        interrupt in the cancel or the join kills the tasks still running.
+        *announce*, after a first interrupt, first logs that a second kills."""
         try:
+            if announce:  # in the try: a second Ctrl-C at the prompt kills
+                self._lg.info("interrupted: stopping in order; interrupt again to kill")
             self.cancel(timeout)
-        except BaseException:
+        except BaseException as e:
             self.cancel(timeout)  # if cut short before it asked for the end
+            if isinstance(e, KeyboardInterrupt):
+                self._kill_on_interrupt()
             with contextlib.suppress(RuntimeFailedError):
-                self.join()
+                self._join_runtime(None, kill=True)
             raise
-        self.join()
+        self._join_runtime(None, kill=True)
 
     async def _aend(self) -> None:
         """_end(), in a coroutine: the event loop runs meanwhile."""
         try:
             self.cancel()
-        except BaseException:
+        except BaseException as e:
             self.cancel()  # if cut short before it asked for the end
+            if isinstance(e, KeyboardInterrupt):
+                self._kill_on_interrupt()
             with contextlib.suppress(RuntimeFailedError):
-                await self.ajoin()
+                await self._ajoin_or_kill()
             raise
-        await self.ajoin()
+        await self._ajoin_or_kill()
+
+    async def _ajoin_or_kill(self) -> None:
+        """ajoin(); cancelled or interrupted meanwhile, as by a second Ctrl-C
+        under asyncio.run, it kills the tasks still running: the join, on its
+        thread, then ends within their kill_timeout."""
+        try:
+            await self.ajoin()
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            self._kill_on_interrupt()
+            raise
 
     def _begin_end(self, policy: TimeoutPolicy, replace: bool = False) -> bool:
         """Refuse spawns from now on, and record *policy* for join() unless

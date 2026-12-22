@@ -14,12 +14,10 @@ from appinfra.service import (
     DuplicateServiceError,
     NotReadyError,
     SetupError,
-    StartTimeoutError,
 )
 
 ERRORS = [
     SetupError("svc", "no database"),
-    StartTimeoutError("svc", 1.5),
     NotReadyError("svc"),
     DuplicateServiceError("svc"),
     DependencyCycleError(["a", "b", "a"]),
@@ -88,7 +86,6 @@ def test_a_setup_error_is_not_wrapped_again() -> None:
     "error",
     [
         DuplicateServiceError("svc"),
-        StartTimeoutError("svc", 1.5),
         DependencyCycleError(["a", "a"]),
     ],
     ids=lambda e: type(e).__name__,
@@ -98,7 +95,3 @@ def test_each_way_a_start_fails_is_not_ready(error: Exception) -> None:
     message = str(error)
     with pytest.raises(NotReadyError, match=message):
         raise error
-
-
-def test_a_start_timeout_is_a_timeout() -> None:
-    assert isinstance(StartTimeoutError("svc", 1.5), TimeoutError)
