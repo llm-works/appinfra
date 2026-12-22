@@ -94,12 +94,16 @@ class Config:
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if one is invalid, TypeError for a
         default_target that is not a Target."""
-        _check_positive("stop_timeout", self.stop_timeout)
+        # Kept as floats, set past the frozen dataclass's own __setattr__: the
+        # runtime calculates with them as it stops its tasks
+        stop = _check_positive("stop_timeout", self.stop_timeout)
+        object.__setattr__(self, "stop_timeout", stop)
+        kill = check_kill_timeout(self.kill_timeout)
+        object.__setattr__(self, "kill_timeout", kill)
         share = self.stop_share
         numeric = isinstance(share, int | float) and not isinstance(share, bool)
         if not numeric or not 0 < share <= 1:
             raise ValueError(f"stop_share must be in (0, 1], not {share!r}")
-        check_kill_timeout(self.kill_timeout)
         if not isinstance(self.default_target, Target):
             kind = type(self.default_target).__name__
             raise TypeError(f"default_target must be a Target, not {kind}")
@@ -130,12 +134,16 @@ class Config:
         return cls(process=ProcessConfig(**process), **given)
 
 
-def _check_positive(name: str, value: float) -> None:
-    """Raise ValueError unless *value* is a positive, finite number."""
-    if isinstance(value, bool) or not 0 < value < math.inf:
-        raise ValueError(
-            f"{name} must be a positive, finite number of seconds, not {value!r}"
-        )
+def _check_positive(name: str, value: float) -> float:
+    """*value* as a float; ValueError unless a positive, finite number."""
+    try:
+        if not isinstance(value, bool) and 0 < value < math.inf:
+            return float(value)
+    except OverflowError:  # an int too large for one
+        pass
+    raise ValueError(
+        f"{name} must be a positive, finite number of seconds, not {value!r}"
+    )
 
 
 def _check_keys(where: str, section: Mapping[str, Any], known: set[str]) -> None:

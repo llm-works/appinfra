@@ -68,6 +68,7 @@ class TestAStopBeforeTheTaskIsFollowed:
         runner.follow(task)
         side.run_posted()
         task.kill.assert_called_once_with()
+        task.cancel.assert_not_called()
         task._cancel_as.assert_not_called()
 
     def test_one_that_comes_by_frame_waits_too(self) -> None:
@@ -116,6 +117,7 @@ class TestARunnerOnceTheLinkHasEnded:
             runner.link_ended()
         runner.follow(task)
         side.run_posted()
+        task.cancel.assert_not_called()
         task._cancel_as.assert_not_called()
         task.kill.assert_not_called()
 

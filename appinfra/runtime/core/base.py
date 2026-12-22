@@ -48,7 +48,7 @@ from .node import (
     find_joined,
     remove,
 )
-from .reach import Reach, give_times, set_heights
+from .reach import Reach, due_at, give_times, set_heights
 from .shutdown import STAGE_TIMEOUT, _joined, _left
 from .task import (
     Binding,
@@ -502,7 +502,7 @@ class _Runtime:
         now = time.monotonic()
         ctx = cancel if isinstance(cancel, TimeoutContext) else cancel.context(t)
         interrupt = self._give_times((ctx,))
-        entry = (now + ctx.timeout, t.id)
+        entry = (due_at(ctx, now), t.id)
         ends = arm = False
         with self._lock:
             # Under the lock hold() takes: a scope held after this sees the
@@ -619,14 +619,14 @@ class _Runtime:
     def _set_deadlines(
         self, reached: list[tuple[_Task, TimeoutContext]], now: float
     ) -> float | None:
-        """Under the lock: give each task *reached* the deadline of its context
-        from *now*, unless it has an earlier one; the deadline to arm a timer
-        for, None if the one armed comes first."""
+        """Under the lock: give each task *reached* the deadline of its context,
+        *now* at the earliest, unless it has an earlier one; the deadline to
+        arm a timer for, None if the one armed comes first."""
         arm = None
         for task, ctx in reached:
             if task.ended:
                 continue
-            deadline = now + ctx.timeout
+            deadline = due_at(ctx, now)
             if self._set_deadline(task, (deadline, task.id), ctx):
                 arm = deadline
         return arm

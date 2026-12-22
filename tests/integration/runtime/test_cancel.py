@@ -220,6 +220,41 @@ def test_a_scopes_cancel_began_once_for_a_task_that_joins_later(rt: Runtime) -> 
     assert late._t.cancelled.began == first._t.cancelled.began  # Private
 
 
+@pytest.mark.parametrize("emptied", [False, True], ids=["held", "emptied"])
+def test_a_task_that_joins_late_is_due_with_its_owner(
+    rt: Runtime, emptied: bool
+) -> None:
+    """Also in a scope the owner's cancel did not find, as it held no task."""
+    owner, first = a_chain(rt, 2)
+    if emptied:
+        assert first.cancel().join(DUE)
+    owner.cancel(Flat(100.0))
+    late = joins(rt, first)
+    assert ended_on_its_stop(owner) and ended_on_its_stop(late)
+    assert late._t.deadline == owner._t.deadline  # Private
+
+
+def test_a_task_that_joins_late_is_due_with_its_scope(rt: Runtime) -> None:
+    scope: Scope = Scope(rt)
+    first = scope.spawn(nest, Chan(None), 1)
+    scope.cancel(Flat(100.0))
+    late = joins(rt, first)
+    assert ended_on_its_stop(first) and ended_on_its_stop(late)
+    assert late._t.deadline == first._t.deadline  # Private
+
+
+def test_a_task_that_joins_past_the_deadline_is_due_at_once(rt: Runtime) -> None:
+    """Not before: a join would count its kill_timeout from then."""
+    scope: Scope = Scope(rt)
+    first = scope.spawn(nest, Chan(None), 1)
+    scope.cancel(Flat(0.0))
+    assert first.join(DUE)
+    joined = time.monotonic()
+    late = joins(rt, first)
+    assert late.join(DUE)
+    assert joined <= late._t.deadline <= time.monotonic()  # Private
+
+
 def test_leaving_a_cancelled_scope_goes_on_with_its_cancel(
     rt: Runtime, asked: type[Asked]
 ) -> None:

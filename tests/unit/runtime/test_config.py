@@ -6,6 +6,7 @@ section."""
 
 from __future__ import annotations
 
+from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
@@ -76,10 +77,18 @@ class TestConfig:
         with pytest.raises(ValueError, match="own_process_group"):
             ProcessConfig(own_process_group=bad)  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("bad", [0, -1.0, float("inf")])
+    @pytest.mark.parametrize(
+        "bad", [0, -1.0, float("inf"), pytest.param(10**400, id="too-large")]
+    )
     def test_seconds_must_be_positive_and_finite(self, bad: float) -> None:
         with pytest.raises(ValueError, match="stop_timeout"):
             Config(stop_timeout=bad)
+
+    def test_seconds_are_kept_as_floats(self) -> None:
+        config = Config(stop_timeout=Decimal(2), kill_timeout=Decimal(1))  # type: ignore[arg-type]
+        seconds = (config.stop_timeout, config.kill_timeout)
+        assert seconds == (2.0, 1.0)
+        assert [type(number) for number in seconds] == [float, float]
 
 
 class TestFromConfig:

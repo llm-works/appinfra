@@ -345,6 +345,7 @@ Fields beyond `timeout` are kept as a cancel crosses processes.
 | `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted |
 | `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope; empty at level 0 |
 | `began`, `elapsed` | when the cancel came, in `time.monotonic()` seconds, and the seconds since |
+| `since` | from when the task's seconds count, on the same clock: when the cancel came, or was sent to the task's process, also for a task that joins the scope later |
 | `requested` | the cancel's own time, its timeout and `kill_timeout` together, as asked for: the same in every process, however much of it has passed. Below level 0, `limit` tells what is left |
 | `limit` | the seconds until its owner is killed; `math.inf` with none |
 | `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: set on each of `owners`, `math.nan` on the task asked for |
@@ -1614,9 +1615,10 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   so its spawner is to outlive that launch. The scope lists it, and its outcome stays in its
   process: the `Task` in `tasks` is not told it, so its `join()` waits and its `wait()` raises
   `RuntimeError`. Spawned once the scope is cancelled, it is cancelled with the same timeout
-  rather than refused, or killed once the scope is killed, and `join()` waits for it too. A
-  `Scheduler` made in a scope is in it as one task: what its own process and workers spawn for
-  themselves is not
+  rather than refused, or killed once the scope is killed, and `join()` waits for it too. That
+  timeout counts from the cancel, not from the spawn: once it has passed, the task is killed at
+  once. A `Scheduler` made in a scope is in it as one task: what its own process and workers spawn
+  for themselves is not
 - a scope made in a process task's child, or in a worker, holds the tasks spawned in it there,
   those the main runtime spawns for it included
 - the tasks of one scope may be spawned through a `Pool`, and one pool may bound the tasks of

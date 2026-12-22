@@ -31,12 +31,14 @@ class Reach(NamedTuple):
     owners: tuple[TimeoutContext, ...]  # the task that owns the scope, if reached
     level: int  # the tasks'
     began: float
+    since: float  # from when the tasks' seconds count
 
     @classmethod
     def of(cls, policy: TimeoutPolicy, default: Reduced) -> Reach:
         """A cancel with *policy*, from now, at the tasks it is asked for;
         *default* is what one given nothing has."""
-        return cls(policy, default, (), 0, time.monotonic())
+        now = time.monotonic()
+        return cls(policy, default, (), 0, now, now)
 
     @classmethod
     def asked(cls, timeout: float | TimeoutPolicy | None, default: Reduced) -> Reach:
@@ -46,13 +48,15 @@ class Reach(NamedTuple):
     @classmethod
     def beneath(cls, owner: TimeoutContext) -> Reach:
         """The cancel that reached *owner*, at the tasks of a scope it owns."""
-        level = owner.level + 1
-        return cls(owner.policy, owner.default, (owner,), level, owner.began)
+        o = owner
+        return cls(o.policy, o.default, (o,), o.level + 1, o.began, o.since)
 
     def context(self, t: Reachable) -> TimeoutContext:
         """The context of *t*, one of the tasks, its time not given yet."""
-        policy, default, owners, level, began = self
-        return TimeoutContext(policy, default, t.name, t.kind, level, 1, owners, began)
+        policy, default, owners, level, began, since = self
+        return TimeoutContext(
+            policy, default, t.name, t.kind, level, 1, owners, began, since
+        )
 
 
 def set_heights(contexts: list[TimeoutContext]) -> None:
@@ -120,7 +124,14 @@ def _split(ctx: TimeoutContext, total: float) -> tuple[float, float]:
 
 
 def left(ctx: TimeoutContext, seconds: float) -> TimeoutContext:
-    """*ctx* with *seconds*, none below 0, left of its timeout: as a cancel
-    sends it to another process."""
+    """*ctx* with *seconds*, none below 0, left of its timeout from now: as a
+    cancel sends it to another process."""
     seconds = max(0.0, seconds)
-    return dataclasses.replace(ctx, total=seconds + ctx.kill_timeout, timeout=seconds)
+    total, now = seconds + ctx.kill_timeout, time.monotonic()
+    return dataclasses.replace(ctx, total=total, timeout=seconds, since=now)
+
+
+def due_at(ctx: TimeoutContext, now: float) -> float:
+    """When the task of *ctx* is killed: once its timeout has passed since the
+    cancel, for one that joins late too; *now* if it has already."""
+    return max(now, ctx.since + ctx.timeout)

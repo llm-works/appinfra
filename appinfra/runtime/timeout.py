@@ -58,6 +58,8 @@ class TimeoutContext:
         owners: What waits for it to end: the task that owns its scope.
         began: When the cancel came, in time.monotonic() seconds, which every
             process of a machine shares.
+        since: From when its seconds count, on that clock: when the cancel
+            came, or was sent to its process, also for a task that joins later.
         total: Seconds it has in all, once its policy has given them, as an
             owner's has; math.nan until then, as the two next.
         timeout: Those of total before it is killed.
@@ -72,6 +74,7 @@ class TimeoutContext:
     height: int = 1
     owners: tuple[TimeoutContext, ...] = ()
     began: float = 0.0
+    since: float = 0.0
     total: float = math.nan
     timeout: float = math.nan
     kill_timeout: float = math.nan
