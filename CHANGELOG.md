@@ -35,7 +35,7 @@ For API stability guarantees and deprecation policy, see
   in a `Scheduler` worker by default, ready as its `run()` begins or once it calls `ready()`.
   `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
   are ready (pending until then, on no worker; `DependencyError` if one ends first) and stops it
-  before them, and stops one not ready within its start timeout.
+  before them. A start takes as long as it takes; a wait on it has a timeout of its own.
 - `services.spawn(service, target=..., restart=RestartPolicy(...))`: a `Services` restarts a
   service as its policy says, each run under its name, which `services.wait_ready(name)` follows;
   `spawn()` also takes a factory, for a new service per run, `services.remove(name)` ends one for
@@ -139,7 +139,7 @@ For API stability guarantees and deprecation policy, see
   `services.cancel(timeout)` does: all told at once, each finalizing after the services depending
   on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
   the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
-  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
+  `Services.start()` returns at once; a `spawn()` waits for its task to run.
 - `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
   the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
   running then is logged.
@@ -192,7 +192,7 @@ For API stability guarantees and deprecation policy, see
   once it has no restart left, instead of returning.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has `start_timeout`
-  (`with_start_timeout()`, default 30 s) to serve or is stopped and counted as a failure, and a
+  (`with_start_timeout()`, default 30 s) to serve or fails, counted as a failure, and a
   run lost after its kill is not restarted.
 - **Breaking:** the FastAPI server's app is built from the `ServerBuilder` calls, recorded and
   replayed in the subprocess; `Server` takes `steps=` instead of `adapter=`, and `FastAPIAdapter`
@@ -259,8 +259,6 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
-- `service.Config` refuses a `start_timeout` above `threading.TIMEOUT_MAX`
-  with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
 - A runtime whose I/O thread or log thread dies fails: its tasks are cancelled, and `spawn()` and

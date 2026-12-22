@@ -23,7 +23,7 @@ from ..runtime import (
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Finalizing, Message, Readiness, Ready, Started, Stopped
+from .messages import Finalizing, Message, Readiness, Ready, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -107,10 +107,9 @@ async def _finalize(
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
-    """Begin a run of *service*, telling *inbox* now and as it is ready."""
+    """Begin a run of *service*, telling *inbox* as it is ready."""
     me = this_task()
     service.stopping = me.stop
-    _tell(inbox, Started(me.id))
 
     def announce() -> None:
         try:

@@ -12,8 +12,8 @@ order, watched until ready, and finalized in reverse order within a time bound.
 - **One task per run**: `Services.spawn(service)` returns a `ServiceTask`, the runtime `Task`
   the service runs as, with `wait_ready()` on top; a service restarted runs as a new one under
   its name (see [Restarts](#restarts))
-- **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; one not
-  ready within the start timeout is stopped
+- **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; its
+  start takes as long as it takes, and a wait on it is bounded by the waiter
 - **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
   of them is ready and finalizes before them
 - **An ordered, bounded stop**: `Services.cancel()`, or a stop of the runtime, stops every
@@ -74,12 +74,12 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, config, *, timeout=None, stop=None)` starts the manager task on
-`spawner`, a `Runtime` as a rule, and returns it once it runs: a `Services`, which is a `Task`.
-It waits for the task to start, so it is not for an event loop's thread. A `Pool` with no free
-slot, or an `After` whose promise is not settled yet, holds that start back: `timeout` and
-`stop` bound the wait, with `TimeoutError` or `StoppedError`, and the task is then cancelled.
-It raises `RuntimeError` if the task ended before it ran.
+`Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
+and returns it at once: a `Services`, which is a `Task`. A `Pool` with no free slot, or an
+`After` whose promise is not settled yet, holds the task back. Meanwhile `spawn()` waits for it
+to run, without a bound, and `current()`, `wait_ready()` and `remove()` wait within their own
+`timeout` and `stop`. If the task ends without running, `spawn()` raises `RuntimeError`, and the
+others answer as for a `Services` that has stopped.
 The manager runs in the caller's process; its
 services run where `spawn()` or `config.target` says (see
 [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its
@@ -127,7 +127,7 @@ The stop reaches each kind in its own way:
 ## Readiness
 
 A service is ready as `run()` begins, unless its class sets `announces_ready = True`: then it is
-ready once it calls `self.ready()`, within the start timeout. A later call does nothing; a call
+ready once it calls `self.ready()`. A later call does nothing; a call
 on a service object no run has begun on (the caller's copy of a service run in a worker, say)
 raises `RuntimeError`.
 
@@ -137,18 +137,14 @@ coroutine. Both return once the service is ready, and raise `NotReadyError` if i
 | Raised | When |
 |--------|------|
 | `NotReadyError` | its task ended before it was ready, caused by how it ended (a `SetupError`, the run's error, a stop) |
-| `StartTimeoutError` | it was not ready within the start timeout, and is stopped for it |
 | `DependencyError` | a service it depends on ended while it waited, and no restart of it follows: it is stopped before its `setup()` |
 | `DependencyCycleError` | its `depends_on` closes a cycle: it is refused, and stopped before its `setup()` |
 | `DuplicateServiceError` | another service of the same `Services` holds its name, running or due a restart: it is stopped before its `setup()` |
 
 All but `NotReadyError` itself are its subclasses. `wait_ready()` also raises `TimeoutError`
 after `timeout`, the service still starting, and `StoppedError` if `stop` is set meanwhile.
-
-The start timeout counts from the start of the run, once each service it depends on is ready.
-A wait for a worker's slot is not counted (see [Where services run](#where-services-run)). A
-service still waiting that long after its spawn on services not started (not spawned, refused, or
-waiting for a slot) is logged as a warning, once, and waits on.
+Neither stops the service: a start takes as long as it takes, and a service that must be ready
+within a time enforces it in its own `setup()` or `run()`, failing the run.
 
 ## Dependencies
 
@@ -353,7 +349,7 @@ attribute, used when `spawn()` is given none.
 
 | `RestartPolicy` field | Default | Meaning |
 |-----------------------|---------|---------|
-| `on` | `"failure"` | `"failure"`: after a run raised, its process died, or it was not ready in time; `"always"`: after a clean end too |
+| `on` | `"failure"` | `"failure"`: after a run raised or its process died; `"always"`: after a clean end too |
 | `max_restarts` | `3` | restarts counted at most, `None` for no limit |
 | `window` | `None` | `None`: restarts in a row are counted, from 0 again once a run is ready; seconds: those within the last `window` seconds |
 | `delay` | `1.0` | seconds from an end to the first restart counted |
@@ -372,18 +368,16 @@ Services already running are left as they are.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `start_timeout` | `30.0` | seconds a service has to be ready (see [Readiness](#readiness)) |
 | `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
 
-`start_timeout` must be above 0 and at most `threading.TIMEOUT_MAX`, or `Config()` raises
-`ValueError`. A stop has no timeout of its own: it is the cancel's (see [Stopping](#stopping)).
+A stop has no timeout of its own: it is the cancel's (see [Stopping](#stopping)).
 
 ## Errors
 
 Every error of the package is an `appinfra.service.Error`, an `InfraError`. It crosses to another
 process with its attributes, and with its cause if that can be pickled. `SetupError` and the
-`NotReadyError` family carry `service_name`; `StartTimeoutError` also carries `timeout`,
-`DependencyError` `dependency`, and `DependencyCycleError` `cycle`, the names around it.
+`NotReadyError` family carry `service_name`; `DependencyError` also carries `dependency`, and
+`DependencyCycleError` `cycle`, the names around it.
 
 ## Cost
 

@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """What a Services' manager keeps of its runs: names, dependencies, holds,
-start deadlines, restarts and lookups."""
+restarts and lookups."""
 
 from __future__ import annotations
 
 import dataclasses
-import heapq
-import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,9 +33,7 @@ from .messages import (
     Ready,
     Remove,
     Spawned,
-    Started,
     Stopped,
-    TimedOut,
 )
 from .restart import RestartPolicy, Restarts, counter
 
@@ -57,8 +53,6 @@ class _Run:
     ready: Readiness
     go: Promise[None] | None
     launch: Launch  # what a restart spawns again
-    started: bool = False  # its run has begun, on a worker if it went to one
-    late: bool = False  # stopped for not being ready in time: a failure
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
     stopped: bool = False  # it ended with its stop set: never restarted
@@ -72,12 +66,9 @@ class Book:
     """The state of a Services' runs, read and written by its manager alone;
     it spawns their restarts."""
 
-    def __init__(
-        self, lg: Logger, scope: Scope[Any], start_timeout: float, respawn: Respawn
-    ) -> None:
+    def __init__(self, lg: Logger, scope: Scope[Any], respawn: Respawn) -> None:
         self._lg = lg
         self._scope = scope
-        self._start_timeout = start_timeout
         self._respawn = respawn
         self._restarts: Restarts[_Next] = Restarts()
         self._stopping = False  # no restart from now on
@@ -88,14 +79,8 @@ class Book:
         # The held runs, by task id, under each name they depend on
         self._waiting: dict[str, set[int]] = {}
         self._users: dict[str, int] = {}  # per name, the runs depending on it
-        # A heap of (deadline, task id): when each run started is to be ready;
-        # an entry of one ready or ended is skipped there
-        self._due: list[tuple[float, int]] = []
-        # A heap of (time, task id): when each held run is checked for services
-        # not started; an entry of one let go or ended is skipped there
-        self._missing_due: list[tuple[float, int]] = []
 
-    def spawned(self, msg: Spawned, now: float) -> bool:
+    def spawned(self, msg: Spawned) -> bool:
         """Take *msg*'s task under its name, held for its dependencies; or
         refuse it. True if taken."""
         if self._stopping or self._scope.task(msg.task_id) is None:
@@ -116,30 +101,19 @@ class Book:
             self._waiting.setdefault(name, set()).add(msg.task_id)
             self._users[name] = self._users.get(name, 0) + 1
         self._release(msg.task_id)
-        if run.go is not None:
-            due = now + self._start_timeout
-            heapq.heappush(self._missing_due, (due, msg.task_id))
         self._answer(msg.name)
         return True
 
-    def started(self, msg: Started, now: float) -> None:
-        """The run of *msg* has begun: its start deadline runs from *now*."""
-        run = self._runs.get(msg.task_id)
-        if run is not None:
-            run.started = True
-            heapq.heappush(self._due, (now + self._start_timeout, msg.task_id))
-
     def ready(self, msg: Ready) -> None:
-        """The run of *msg* is ready, unless past its deadline: let go those held for it."""
+        """The run of *msg* is ready: let go those held for it."""
         run = self._runs.get(msg.task_id)
         if run is None:
             return  # ended, and its end taken
         # Settled by the run too, on its way here: the first one counts
         run.ready.settle(None)
         try:
-            if run.ready.wait(0) is not None:
-                return  # past its deadline
-        except Exception:  # a settle lost on its way: its deadline stops it
+            run.ready.wait(0)
+        except Exception:  # a settle lost on its way: never ready here
             return
         run.ready = READY  # its own is the handle's to keep, not the book's
         policy = run.launch.restart
@@ -190,14 +164,8 @@ class Book:
                 self._give_up(run.name, done.error)
 
     def expire(self, now: float) -> float | None:
-        """Act on the restarts, deadlines and holds due by *now*; the next due, if any."""
-        # Restarts first: the deadlines of a run they spawn count here too
-        dues = (
-            self._restart(now),
-            self._stop_late(now),
-            self._log_missing(now),
-        )
-        return min((due for due in dues if due is not None), default=None)
+        """Spawn the restarts due by *now*; the next one due, if any."""
+        return self._restart(now)
 
     def remove(self, msg: Remove) -> None:
         """End service *msg.name* for good: cancel its run as
@@ -290,8 +258,6 @@ class Book:
             return None
         if isinstance(error, TaskLostError):
             return None
-        if run.late:
-            return policy  # a failure to start, though its stop ended it
         if run.stopped or isinstance(error, StoppedError):
             return None
         return policy if error is not None or policy.on == "always" else None
@@ -300,7 +266,7 @@ class Book:
         """Schedule each restart wanted, spawn each due; the next due, if any."""
         self._schedule(now)
         for name, counted, (launch, error) in self._restarts.due(now):
-            self._run_again(name, counted, launch, error, now)
+            self._run_again(name, counted, launch, error)
         self._schedule(now)  # those a factory failed, counted as failed runs
         return self._restarts.next_due()
 
@@ -318,7 +284,6 @@ class Book:
         counted: deque[float],
         launch: Launch,
         error: BaseException | None,
-        now: float,
     ) -> None:
         """Spawn the next run of *name* from *launch*, its restart due."""
         try:
@@ -338,7 +303,7 @@ class Book:
             )
             self._give_up(name, error)
             return
-        self._spawn_again(name, counted, launch, error, now)
+        self._spawn_again(name, counted, launch, error)
 
     def _spawn_again(
         self,
@@ -346,7 +311,6 @@ class Book:
         counted: deque[float],
         launch: Launch,
         error: BaseException | None,
-        now: float,
     ) -> None:
         """Spawn the next run of *name* from *launch*, *counted* passed on to
         it; give up if refused."""
@@ -359,7 +323,7 @@ class Book:
             )
             self._give_up(name, e)
             return
-        if self.spawned(msg, now):
+        if self.spawned(msg):
             self._runs[msg.task_id].counted = counted
             self._lg.info("service restarted", extra={"service": name})
         else:
@@ -386,20 +350,6 @@ class Book:
         if left:
             self._lookups[name] = left
 
-    def _stop_late(self, now: float) -> float | None:
-        """Stop each run not ready by its deadline; the next deadline, if any."""
-        while self._due:
-            due, task_id = self._due[0]
-            run = self._runs.get(task_id)
-            if run is None or (run.ready.is_settled() and not _lost(run.ready)):
-                heapq.heappop(self._due)  # over, or ready in time
-            elif due > now:
-                return due
-            else:
-                heapq.heappop(self._due)
-                self._expire(task_id, run.ready)
-        return None
-
     def _refuse(self, msg: Spawned, error: Exception, message: str) -> None:
         """Stop *msg*'s task before it starts: its readiness tells *error*."""
         self._lg.warning(message, extra={"service": msg.name, "exception": error})
@@ -414,36 +364,6 @@ class Book:
             return
         self._unhold(task_id, run)
         go.settle(None)
-
-    def _log_missing(self, now: float) -> float | None:
-        """Log once each run held too long on services not started; the next time."""
-        while self._missing_due:
-            due, task_id = self._missing_due[0]
-            run = self._runs.get(task_id)
-            if run is None or run.go is None:
-                heapq.heappop(self._missing_due)  # ended, or let go
-            elif due > now:
-                return due
-            else:
-                heapq.heappop(self._missing_due)
-                missing = [n for n in run.depends_on if self._not_started(n)]
-                if missing:
-                    self._lg.warning(
-                        "service waiting on services not started",
-                        extra={"service": run.name, "waiting_on": missing},
-                    )
-        return None
-
-    def _not_started(self, name: str) -> bool:
-        """True if no run holds *name* nor a restart of it is due, or its run
-        was let go and has not started."""
-        # One started has its own deadline, and its end fails those waiting;
-        # one held is logged for what it waits on itself
-        holder = self._names.get(name)
-        if holder is None:
-            return not self._restarts.pending(name)
-        run = self._runs[holder]
-        return run.go is None and not run.started
 
     def _fail_waiting(self, name: str, cause: BaseException | None) -> None:
         """Refuse each run held for *name*, which ended by *cause*."""
@@ -493,9 +413,10 @@ class Book:
         if run.go is not None or not run.ready.is_settled():
             return False
         try:
-            return run.ready.wait(0) is None
+            run.ready.wait(0)
         except Exception:  # a settle lost on its way: not ready
             return False
+        return True
 
     def _cycle(self, name: str, depends_on: tuple[str, ...]) -> list[str] | None:
         """The names on the dependency cycle *name* would close, if any."""
@@ -513,39 +434,9 @@ class Book:
             stack.extend((nxt, [*path, nxt]) for nxt in self._runs[holder].depends_on)
         return None
 
-    def _expire(self, task_id: int, ready: Readiness) -> None:
-        """Stop the run of *task_id* as late, unless ready or ended first."""
-        # A task is marked ended before its TaskDone is sent: one still queued
-        # on the ends, or on its way, finds it gone here
-        task = self._scope.task(task_id)
-        if task is None:
-            return
-        ready.settle(TimedOut(self._start_timeout))
-        name = self._runs[task_id].name
-        try:
-            if not isinstance(ready.wait(0), TimedOut):
-                return  # it came just before
-        except Exception as e:  # a settle lost on its way: never ready here
-            self._lg.warning(
-                "service readiness lost", extra={"service": name, "exception": e}
-            )
-        else:
-            self._lg.warning("service not ready in time", extra={"service": name})
-        self._runs[task_id].late = True
-        task.cancel(math.inf)  # a service ends its start in its own time
-
 
 def _remade(launch: Launch) -> Launch:
     """*launch*, with a service its factory made if it has one."""
     if launch.make is None:
         return launch
     return dataclasses.replace(launch, service=launch.make())
-
-
-def _lost(ready: Readiness) -> bool:
-    """True if *ready*, settled, was failed: a settle lost on its way."""
-    try:
-        ready.wait(0)
-    except Exception:
-        return True
-    return False

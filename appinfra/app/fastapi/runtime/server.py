@@ -317,7 +317,7 @@ class Server:
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
         name, timeout = self.subprocess_name, self._config.start_timeout
-        services = Services.start(rt, ServicesConfig(start_timeout=timeout))
+        services = Services.start(rt, ServicesConfig())
         self._starts += 1
         start = self._starts
         # Set before stop() reads it, read after it is set: a stop() from
@@ -346,7 +346,8 @@ class Server:
 
     def _raise_start_error(self, e: Exception, name: str) -> NoReturn:
         """Raise what *e*, from the first run's start, means for the server."""
-        if isinstance(e, TimeoutError):  # the service's StartTimeoutError too
+        # wait_ready()'s, or the run's own: both past start_timeout
+        if isinstance(e, TimeoutError) or isinstance(e.__cause__, TimeoutError):
             why = f"{name}: not serving after {self._config.start_timeout}s"
             raise StartTimeoutError(why) from None
         if self._stop_asked:

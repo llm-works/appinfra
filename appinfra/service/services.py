@@ -56,30 +56,20 @@ class Services(Task):
     # Set on the handle as it is started
     _inbox: Chan[Message]
     _ends: Chan[TaskDone]
-    _services: Scope[ServiceTask]
+    # The services' scope once the manager runs; None if it ended first
+    _up: Promise[Scope[ServiceTask] | None]
+    _done: Chan[TaskDone]  # the manager's end
     _target: Target
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
-    def start(
-        cls,
-        spawner: Spawner,
-        config: Config,
-        *,
-        timeout: float | None = None,
-        stop: StopSignal | None = None,
-    ) -> Services:
+    def start(cls, spawner: Spawner, config: Config) -> Services:
         """Start the manager task on *spawner*, a Runtime as a rule; returns
-        once it runs, which a full Pool or an unsettled After holds back.
-
-        Raises:
-            RuntimeError: If the task ended before it ran.
-            TimeoutError: If it has not run within *timeout* seconds.
-            StoppedError: If *stop* is set meanwhile.
-        """
+        at once. A full Pool or an unsettled After holds the task back, and
+        a spawn() meanwhile waits for it."""
         inbox: Chan[Message] = Chan(None)
         ends: Chan[TaskDone] = Chan(None)
-        up: Chan[Scope[ServiceTask]] = Chan(None)
+        up: Promise[Scope[ServiceTask] | None] = Promise()
         done: Chan[TaskDone] = Chan(None)
         thread: list[int] = []
         manager = Scope(spawner, task_type=cls).spawn(
@@ -88,15 +78,13 @@ class Services(Task):
             inbox,
             ends,
             up,
-            config,
             thread,
             name="services",
             target=Target.LOCAL,
             done=done,
         )
-        services = _scope_of(manager, up, done, timeout, stop)
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
-        manager._services, manager._target = services, config.target
+        manager._up, manager._done, manager._target = up, done, config.target
         return manager
 
     def spawn(
@@ -108,14 +96,19 @@ class Services(Task):
     ) -> ServiceTask:
         """Spawn a service's first run, returned before it is ready. *service*
         is the service, or a factory called again for each restart; *target*
-        and *restart* default to its attributes, then Config.target.
+        and *restart* default to its attributes, then Config.target. Waits,
+        without a bound, for the Services' task to run.
 
         Raises:
-            RuntimeError: Once the Services has stopped.
+            RuntimeError: Once the Services has stopped, or if its task ended
+                before it ran.
         """
         launch = _launch_of(service, target, restart, self._target)
+        services = _scope_of(self._up, self._done)
+        if services is None:
+            raise RuntimeError("the Services ended before it started")
         try:
-            task, msg = _launch(self._services, self._inbox, self._ends, launch)
+            task, msg = _launch(services, self._inbox, self._ends, launch)
         except StoppedError:  # the manager has cancelled the services' scope
             raise RuntimeError("the Services has stopped") from None
         try:
@@ -178,9 +171,13 @@ class Services(Task):
         stop: StopSignal | None,
     ) -> ServiceTask | None:
         """The manager's answer to what *make* makes about *name*; None once
-        it has stopped. RuntimeError from the manager's own thread."""
+        it has stopped, or if it never ran. RuntimeError from the manager's
+        own thread."""
         if threading.get_ident() in self._thread:  # a factory: no one would answer
             raise RuntimeError("a restart factory cannot wait on its Services")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if _scope_of(self._up, self._done, timeout, stop) is None:
+            return None  # its inbox never served, nor closed
         replies: list[ChanReply[Task | None]] = []
 
         def made(reply: ChanReply[Task | None]) -> Message:
@@ -188,7 +185,7 @@ class Services(Task):
             return make(reply)
 
         try:
-            task: Task | None = self._inbox.call(made, timeout, stop=stop)
+            task: Task | None = self._inbox.call(made, _left(deadline), stop=stop)
         except ChanClosedError:
             return None
         except (TimeoutError, StoppedError):
@@ -260,26 +257,18 @@ def _left(deadline: float | None) -> float | None:
 
 
 def _scope_of(
-    manager: Task,
-    up: Chan[Scope[ServiceTask]],
+    up: Promise[Scope[ServiceTask] | None],
     done: Chan[TaskDone],
-    timeout: float | None,
-    stop: StopSignal | None,
-) -> Scope[ServiceTask]:
-    """The services' scope *manager* makes as it starts and sends on *up*;
-    the manager cancelled if given up on, as Services.start() raises."""
-    scope: Scope[ServiceTask] | TaskDone
-    try:
-        _, scope = select(ChanRecv(up), ChanRecv(done), timeout=timeout, stop=stop)
-    except (TimeoutError, StoppedError):
-        manager.cancel()  # given up on: not left to take a slot later
-        raise
-    if isinstance(scope, TaskDone):  # chosen of two ready: it may have run
-        try:
-            scope = up.recv(timeout=0)
-        except TimeoutError:
-            raise RuntimeError("the Services ended before it started") from None
-    return scope
+    timeout: float | None = None,
+    stop: StopSignal | None = None,
+) -> Scope[ServiceTask] | None:
+    """The services' scope, which the manager settles *up* with as it runs;
+    None if *done* tells it ended first. TimeoutError, StoppedError as select()."""
+    if not up.is_settled():
+        select(ChanRecv(up), ChanRecv(done), timeout=timeout, stop=stop)
+        # A no-op if it ran: then its scope, though it may have ended since
+        up.settle(None)
+    return up.wait(0)
 
 
 def _own_scope(spawner: Spawner, me: TaskContext) -> Scope[ServiceTask]:
@@ -295,8 +284,7 @@ def _manage(
     spawner: Spawner,
     inbox: Chan[Message],
     ends: Chan[TaskDone],
-    up: Chan[Scope[ServiceTask]],
-    config: Config,
+    up: Promise[Scope[ServiceTask] | None],
     thread: list[int],
 ) -> None:
     """The manager task's function: the services run in a scope of its own,
@@ -304,13 +292,13 @@ def _manage(
     me = this_task()
     thread.append(threading.get_ident())
     with _own_scope(spawner, me) as services:
-        up.send(services)
+        up.settle(services)
 
         def respawn(launch: Launch) -> Spawned:
             """Spawn the next run of *launch*'s service."""
             return _launch(services, inbox, ends, launch)[1]
 
         try:
-            manage(me.lg, inbox, ends, services, config, me.stop, respawn)
+            manage(me.lg, inbox, ends, services, me.stop, respawn)
         finally:
             thread.clear()  # the id is another thread's once this one has ended

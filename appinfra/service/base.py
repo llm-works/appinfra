@@ -20,7 +20,7 @@ class Service(ABC):
     is called."""
 
     announces_ready: ClassVar[bool] = False
-    """True for a service that calls ready() itself, within the start timeout."""
+    """True for a service that calls ready() itself."""
 
     depends_on: tuple[str, ...] = ()
     """Names of the services it starts after, once ready, and finalizes before."""

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 from appinfra.runtime import Promise, Target, TaskDone
 from appinfra.service import RestartPolicy, Service
 from appinfra.service.book import Book
-from appinfra.service.messages import Launch, Readiness, Ready, Spawned, Started
+from appinfra.service.messages import Launch, Readiness, Ready, Spawned
 
 
 class FakeScope:
@@ -107,19 +107,15 @@ def spawn(
     book: Book,
     scope: FakeScope,
     task_id: int,
-    now: float = 0.0,
     name: str = "svc",
     depends_on: tuple[str, ...] = (),
     restart: RestartPolicy | None = None,
     make: Callable[[], Service] | None = None,
 ) -> Run:
-    """Spawn the task *task_id* in *scope* under *name*, and tell *book*;
-    once let go, its run starts at *now*."""
+    """Spawn the task *task_id* in *scope* under *name*, and tell *book*."""
     scope.spawned(task_id)
     run = Run()
-    book.spawned(told(task_id, name, depends_on, run, restart, make), now)
-    if run.let_go:
-        book.started(Started(task_id), now)
+    book.spawned(told(task_id, name, depends_on, run, restart, make))
     return run
 
 

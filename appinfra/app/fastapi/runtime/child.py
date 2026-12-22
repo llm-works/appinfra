@@ -47,7 +47,8 @@ class Uvicorn(Service):
         self._lg = this_task().lg
 
     def run(self) -> None:
-        """Serve until stopped; RuntimeError if uvicorn exits or did not start."""
+        """Serve until stopped; RuntimeError if uvicorn exits or did not start,
+        TimeoutError if it is not serving within start_timeout."""
         from .logging import setup_subprocess_logging
         from .watched_server import WatchedServer
 
@@ -60,7 +61,10 @@ class Uvicorn(Service):
         )
         app = build_app(config, self._steps, Child(ipc, self._lg))
         server = WatchedServer(
-            uvicorn_config(app, config), self.stopping, self._serving
+            uvicorn_config(app, config),
+            self.stopping,
+            self._serving,
+            config.start_timeout,
         )
         try:
             server.run()

@@ -17,6 +17,13 @@ from appinfra.runtime import Chan, RuntimeFailedError, StoppedError, Target
 from appinfra.service import NotReadyError
 
 
+def _not_ready_by(cause: BaseException) -> NotReadyError:
+    """The NotReadyError of a run that ended by *cause*."""
+    error = NotReadyError("uvicorn-test")
+    error.__cause__ = cause
+    return error
+
+
 class TestServer:
     """Tests for Server class."""
 
@@ -209,7 +216,7 @@ class TestServerSubprocessMode:
         _subprocess_server(ApiConfig(start_timeout=7.0)).start_subprocess()
 
         services_config = runtime_deps["services_cls"].start.call_args.args[1]
-        assert services_config == ServicesConfig(start_timeout=7.0)
+        assert services_config == ServicesConfig()
         assert runtime_deps["run"].wait_ready.call_args.args == (7.0,)
 
     def test_start_subprocess_runs_on_a_given_runtime(self, runtime_deps):
@@ -277,6 +284,8 @@ class TestServerSubprocessMode:
         [
             (NotReadyError("uvicorn-test"), StartError),
             (TimeoutError("not up"), StartTimeoutError),
+            # The run's own start_timeout, past before the wait's
+            (_not_ready_by(TimeoutError("not serving")), StartTimeoutError),
             (KeyboardInterrupt(), KeyboardInterrupt),
         ],
     )

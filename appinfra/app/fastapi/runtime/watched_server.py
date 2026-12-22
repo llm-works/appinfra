@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -18,7 +19,8 @@ from .ipc import Bound
 
 class WatchedServer(uvicorn.Server):
     """A uvicorn Server that shuts down once *stopping* is set, checked each tick;
-    *serving* is awaited with the addresses it bound once it has started."""
+    *serving* is awaited with the addresses it bound once it has started, which
+    is to be within *start_timeout* seconds, else TimeoutError."""
 
     should_exit: bool  # inherited from uvicorn.Server, declared for mypy
     started: bool  # inherited from uvicorn.Server, declared for mypy
@@ -29,14 +31,24 @@ class WatchedServer(uvicorn.Server):
         config: uvicorn.Config,
         stopping: StopSignal,
         serving: Callable[[Bound], Awaitable[None]],
+        start_timeout: float,
     ) -> None:
         super().__init__(config)
         self._stopping = stopping
         self._serving = serving
+        self._start_timeout = start_timeout
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Start uvicorn, then report the address and port of each socket."""
-        await super().startup(sockets=sockets)
+        # Before the main loop: a stop's tick cannot end a startup stuck here
+        try:
+            await asyncio.wait_for(
+                super().startup(sockets=sockets), self._start_timeout
+            )
+        except TimeoutError:
+            raise TimeoutError(
+                f"uvicorn not serving within {self._start_timeout}s"
+            ) from None
         if self.started:
             names = (s.getsockname() for srv in self.servers for s in srv.sockets)
             await self._serving(tuple((ip_of(n), int(n[1])) for n in names))

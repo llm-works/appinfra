@@ -79,15 +79,6 @@ class NotReadyError(Error):
         super().__init__(f"{name}: ended before it was ready")
 
 
-class StartTimeoutError(NotReadyError, TimeoutError):
-    """A service was not ready within its start timeout; it is stopped."""
-
-    def __init__(self, name: str, timeout: float) -> None:
-        self.service_name = name
-        self.timeout = timeout
-        Error.__init__(self, f"{name}: not ready within {timeout}s")
-
-
 class DependencyCycleError(NotReadyError):
     """Refused: the service's depends_on closes a cycle."""
 

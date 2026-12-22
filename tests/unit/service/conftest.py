@@ -20,4 +20,4 @@ def scope() -> FakeScope:
 
 @pytest.fixture
 def book(scope: FakeScope) -> Book:
-    return Book(MagicMock(), scope, start_timeout=10.0, respawn=respawn(scope))  # type: ignore[arg-type]
+    return Book(MagicMock(), scope, respawn=respawn(scope))  # type: ignore[arg-type]

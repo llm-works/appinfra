@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 from appinfra.runtime import TaskDone
 from appinfra.service.book import Book
-from appinfra.service.messages import Finalizing, Ready, Started
+from appinfra.service.messages import Finalizing, Ready
 from tests.helpers.book import Run, told
 from tests.helpers.perf import times_under
 
@@ -43,13 +43,12 @@ class Scope:
 
 
 def book_of(scope: Scope) -> Book:
-    """A Book holding a run, started, for each task of *scope*: the first
-    one's service, and the others depending on it."""
-    book = Book(MagicMock(), scope, start_timeout=10.0, respawn=MagicMock())  # type: ignore[arg-type]
+    """A Book holding a run for each task of *scope*: the first one's
+    service, and the others depending on it."""
+    book = Book(MagicMock(), scope, respawn=MagicMock())  # type: ignore[arg-type]
     for task_id in scope.alive:
         depends_on = ("svc-1",) if task_id > 1 else ()
-        book.spawned(told(task_id, f"svc-{task_id}", depends_on, Run()), 0.0)
-        book.started(Started(task_id), 0.0)
+        book.spawned(told(task_id, f"svc-{task_id}", depends_on, Run()))
         if task_id == 1:
             book.ready(Ready(1))  # lets each dependent go at its spawn
     return book

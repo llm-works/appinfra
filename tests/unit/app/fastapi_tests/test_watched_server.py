@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,10 +37,30 @@ async def _started_on_two(server: WatchedServer, sockets: Any = None) -> None:
     server.started = True
 
 
+async def _never_started(server: WatchedServer, sockets: Any = None) -> None:
+    """uvicorn's startup stuck: an app's lifespan startup that never returns."""
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_startup_not_done_within_the_start_timeout_fails() -> None:
+    """The run fails, a failure its restart policy counts."""
+    serving = AsyncMock()
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, 0.0)
+
+    with (
+        patch.object(uvicorn.Server, "startup", new=_never_started),
+        pytest.raises(TimeoutError, match=r"uvicorn not serving within 0.0s"),
+    ):
+        await server.startup()
+
+    serving.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_a_started_server_reports_the_address_it_bound() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, 30.0)
 
     with patch.object(uvicorn.Server, "startup", new=_started):
         await server.startup()
@@ -50,7 +71,7 @@ async def test_a_started_server_reports_the_address_it_bound() -> None:
 @pytest.mark.asyncio
 async def test_each_socket_is_reported_with_its_own_port() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, 30.0)
 
     with patch.object(uvicorn.Server, "startup", new=_started_on_two):
         await server.startup()
@@ -67,7 +88,7 @@ async def _started_link_local(server: WatchedServer, sockets: Any = None) -> Non
 @pytest.mark.asyncio
 async def test_a_link_local_address_is_reported_with_its_scope() -> None:
     serving = AsyncMock()
-    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving)
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, 30.0)
 
     with patch.object(uvicorn.Server, "startup", new=_started_link_local):
         await server.startup()

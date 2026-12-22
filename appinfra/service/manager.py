@@ -21,17 +21,7 @@ from ..runtime import (
     select,
 )
 from .book import Book, Respawn
-from .config import Config
-from .messages import (
-    Current,
-    Finalizing,
-    Forget,
-    Message,
-    Remove,
-    Spawned,
-    Started,
-    Stopped,
-)
+from .messages import Current, Finalizing, Forget, Message, Remove, Spawned, Stopped
 
 
 def manage(
@@ -39,13 +29,12 @@ def manage(
     inbox: Chan[Message],
     ends: Chan[TaskDone],
     scope: Scope[Any],
-    config: Config,
     stop: StopSignal,
     respawn: Respawn,
 ) -> None:
     """Serve *inbox* and *ends* until *stop*, then until the services, which
     the cancel reached with it, have ended: each after those depending on it."""
-    book = Book(lg, scope, config.start_timeout, respawn)
+    book = Book(lg, scope, respawn)
     try:
         _serve(book, inbox, ends, stop)
         book.stop_restarts()
@@ -59,7 +48,7 @@ def manage(
 def _serve(
     book: Book, inbox: Chan[Message], ends: Chan[TaskDone], stop: StopSignal
 ) -> None:
-    """Take messages and ends, and stop runs past their deadline, until *stop*."""
+    """Take messages and ends, and spawn the restarts due, until *stop*."""
     cases = (ChanRecv(inbox), ChanRecv(ends))
     # select() takes a value ready before it looks at the stop: checked here,
     # so no restart is spawned once the stop is set
@@ -73,7 +62,7 @@ def _serve(
             continue
         except StoppedError:
             return
-        _take(book, value, inbox, time.monotonic(), stop)
+        _take(book, value, inbox, stop)
 
 
 def _end(
@@ -83,43 +72,37 @@ def _end(
     cases = (ChanRecv(inbox), ChanRecv(ends))
     while book.running():
         _, value = select(*cases)
-        _take(book, value, inbox, time.monotonic(), stop)
+        _take(book, value, inbox, stop)
 
 
 def _take(
-    book: Book,
-    value: Message | TaskDone,
-    inbox: Chan[Message],
-    now: float,
-    stop: StopSignal,
+    book: Book, value: Message | TaskDone, inbox: Chan[Message], stop: StopSignal
 ) -> None:
     """Take *value*, a message or an end, into *book*."""
     if isinstance(value, TaskDone):
         # The messages buffered first: the task's own were sent before it ended
         while True:
             try:
-                _take_one(book, inbox.recv(timeout=0), now, stop)
+                _take_one(book, inbox.recv(timeout=0), stop)
             except TimeoutError:
                 break
         book.ended(value)
     else:
-        _take_one(book, value, now, stop)
+        _take_one(book, value, stop)
 
 
-def _take_one(book: Book, msg: Message, now: float, stop: StopSignal) -> None:
+def _take_one(book: Book, msg: Message, stop: StopSignal) -> None:
     """Take *msg*, the stop looked at first: set before any service's, so a
     run it stopped, asking to finalize, is held."""
     if stop.is_set():
         book.stop_restarts()
-    _take_message(book, msg, now)
+    _take_message(book, msg)
 
 
-def _take_message(book: Book, msg: Message, now: float) -> None:
-    """Take a spawn, a start, a readiness, a stop, a lookup or a removal into *book*."""
+def _take_message(book: Book, msg: Message) -> None:
+    """Take a spawn, a readiness, a stop, a lookup or a removal into *book*."""
     if isinstance(msg, Spawned):
-        book.spawned(msg, now)
-    elif isinstance(msg, Started):
-        book.started(msg, now)
+        book.spawned(msg)
     elif isinstance(msg, Current):
         book.current(msg)
     elif isinstance(msg, Forget):
