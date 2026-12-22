@@ -15,12 +15,28 @@ from dataclasses import dataclass, field
 from .core.kind import TaskKind
 
 
-def check_kill_timeout(seconds: float) -> None:
-    """ValueError unless *seconds* is a finite number of seconds, 0 or more."""
-    if isinstance(seconds, bool) or not 0 <= seconds < math.inf:
-        raise ValueError(
-            f"kill_timeout must be a finite number of seconds, 0 or more, not {seconds!r}"
-        )
+def check_kill_timeout(seconds: float) -> float:
+    """*seconds* as a float; ValueError unless a finite number, 0 or more."""
+    try:
+        if not isinstance(seconds, bool) and 0 <= seconds < math.inf:
+            return float(seconds)
+    except OverflowError:  # an int too large for one
+        pass
+    raise ValueError(
+        f"kill_timeout must be a finite number of seconds, 0 or more, not {seconds!r}"
+    )
+
+
+def _check_timeout(seconds: float) -> float:
+    """*seconds* as a float; ValueError unless a number, 0 or more."""
+    try:
+        if not isinstance(seconds, bool) and 0 <= seconds <= math.inf:
+            return float(seconds)
+    except OverflowError:  # an int too large for one
+        pass
+    raise ValueError(
+        f"a timeout must be a number of seconds, 0 or more, not {seconds!r}"
+    )
 
 
 # Not frozen: a cancel makes one per task it reaches, and a frozen one takes
@@ -92,12 +108,12 @@ class TimeoutPolicy(ABC):
     kill_timeout: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        if isinstance(self.timeout, bool) or not 0 <= self.timeout <= math.inf:
-            raise ValueError(
-                f"a timeout must be a number of seconds, 0 or more, not {self.timeout!r}"
-            )
+        # Kept as floats: a cancel calculates with them once it is under way.
+        # Set past the frozen dataclass's own __setattr__
+        object.__setattr__(self, "timeout", _check_timeout(self.timeout))
         if self.kill_timeout is not None:
-            check_kill_timeout(self.kill_timeout)
+            kill = check_kill_timeout(self.kill_timeout)
+            object.__setattr__(self, "kill_timeout", kill)
 
     @abstractmethod
     def give(self, ctx: TimeoutContext) -> float:
@@ -134,6 +150,7 @@ class Reduced(TimeoutPolicy):
         super().__post_init__()
         if isinstance(self.share, bool) or not 0 < self.share <= 1:
             raise ValueError(f"share must be in (0, 1], not {self.share!r}")
+        object.__setattr__(self, "share", float(self.share))
 
     def give(self, ctx: TimeoutContext) -> float:
         """*share* of its owner's timeout; the cancel's own total with none."""

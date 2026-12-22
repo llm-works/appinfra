@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import math
 import pickle
+from decimal import Decimal
 
 import pytest
 
@@ -52,7 +53,18 @@ def test_no_bound_stays_unbounded() -> None:
         assert [seconds(ctx) for ctx in a_chain(policy, 3)] == [(math.inf, 1.0)] * 3
 
 
-@pytest.mark.parametrize("kill", [-1.0, math.nan, math.inf, True])
+def test_a_policys_numbers_are_kept_as_floats() -> None:
+    half = Decimal("0.5")
+    policy = Reduced(Decimal(5), half, kill_timeout=1)  # type: ignore[arg-type]
+    numbers = (policy.timeout, policy.share, policy.kill_timeout)
+    assert numbers == (5.0, 0.5, 1.0)
+    assert [type(number) for number in numbers] == [float] * 3
+
+
+TOO_LARGE = pytest.param(10**400, id="too-large")  # for a float
+
+
+@pytest.mark.parametrize("kill", [-1.0, math.nan, math.inf, True, TOO_LARGE])
 def test_a_kill_timeout_is_finite_seconds_zero_or_more(kill: float) -> None:
     with pytest.raises(ValueError, match="kill_timeout"):
         Flat(1.0, kill_timeout=kill)
@@ -60,7 +72,7 @@ def test_a_kill_timeout_is_finite_seconds_zero_or_more(kill: float) -> None:
         Reduced(1.0, kill_timeout=kill)
 
 
-@pytest.mark.parametrize("timeout", [-1.0, math.nan, True])
+@pytest.mark.parametrize("timeout", [-1.0, math.nan, True, TOO_LARGE])
 def test_a_timeout_is_seconds_zero_or_more(timeout: float) -> None:
     with pytest.raises(ValueError, match="0 or more"):
         Flat(timeout)

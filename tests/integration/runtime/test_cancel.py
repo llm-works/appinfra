@@ -11,6 +11,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
@@ -690,14 +691,24 @@ def test_a_spawn_racing_the_last_task_of_an_ended_owner_is_cancelled(
     assert ended_on_its_stop(late)
 
 
-def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
+@pytest.mark.parametrize("timeout", [-1.0, 10**400], ids=["negative", "too-large"])
+def test_a_scope_refusing_a_timeout_is_left_as_it_was(
+    rt: Runtime, timeout: float
+) -> None:
     scope = Scope(rt)
     first = rt.spawn(nest, Chan(None), 1, scope=scope)
     with pytest.raises(ValueError, match="0 or more"):
-        scope.cancel(-1.0)
+        scope.cancel(timeout)
     second = rt.spawn(nest, Chan(None), 1, scope=scope)  # still takes tasks
     assert scope.cancel().join(DUE)
     assert ended_on_its_stop(first) and ended_on_its_stop(second)
+
+
+def test_a_scope_takes_a_timeout_of_another_number_type(rt: Runtime) -> None:
+    scope = Scope(rt)
+    task = rt.spawn(nest, Chan(None), 1, scope=scope)
+    scope.cancel(Decimal(5))  # type: ignore[arg-type]
+    assert ended_on_its_stop(task)
 
 
 def test_a_scopes_kill_kills_every_task(rt: Runtime) -> None:
