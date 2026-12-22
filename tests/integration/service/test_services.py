@@ -317,9 +317,9 @@ def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> N
         holder = pool.spawn(held.wait, DUE)
         try:
             if given_up == "timeout":
-                # The timeout is the subject: a short one, the path expected to pass it
+                # The slot is held, so the manager cannot run: no wait needed
                 with pytest.raises(TimeoutError):
-                    Services.start(pool, Config(target=Target.LOCAL), timeout=0.05)
+                    Services.start(pool, Config(target=Target.LOCAL), timeout=0)
             else:
                 stop = StopSignal()
                 stop.set()

@@ -199,8 +199,10 @@ and so does a stop of the runtime the `Services` is on: the cancel reaches the `
 services as it reaches any task and the scope it owns (see the runtime's
 [Stopping](runtime.md#stopping)). Every service is told to stop at once. They end in reverse
 dependency order: a service whose `run()` has ended calls `finalize()` only once every service
-depending on it has ended. A dependency leaves its `run()` with its dependents, so it serves them
-no longer: what a dependent still sends a dependency, it sends before its own `run()` returns.
+depending on it has ended. A dependency leaves its `run()` at the same stop as its dependents, so
+from the stop on nothing serves them: what a dependent's stop or `finalize()` does cannot count on
+a dependency's `run()`. What the order guarantees is that a dependency has not finalized yet, so
+what its `setup()` made is still there for its dependents' `finalize()`.
 
 ```
 web depends on api, api on db; all three are told to stop at once
