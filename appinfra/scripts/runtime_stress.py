@@ -956,7 +956,7 @@ class Depends(_Stress):
         policy = SchedulerPolicy(max_workers=2, sync_slots=_PAIRS)
         spawner = functools.partial(Scheduler, policy=policy)
         with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
-            config = ServicesConfig(stop_timeout=_DUE, target=target)
+            config = ServicesConfig(target=target)
             services = Services.start(rt, config)
             dependents = []
             for i in range(_PAIRS):

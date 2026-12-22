@@ -10,6 +10,7 @@ runtime:
       method: forkserver       # start method of a process task's child: forkserver or spawn
       log_buffer: !size 256KB  # bytes a child may log ahead of the handlers before its log calls wait
     stop_timeout: !duration 5s # how long a task has after a cancel() given no timeout, before it is killed: a task's, a scope's or the runtime's
+    stop_share: 0.7            # what each level down gets of its owner's timeout, for its own timeout and kill_timeout together
     kill_timeout: !duration 1s # how long a task has to end after its hard stop, before it is lost
     default_target: sched      # where a task spawned with no target runs: local, sched or isolated
     scheduler:

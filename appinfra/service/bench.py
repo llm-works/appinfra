@@ -75,7 +75,7 @@ ServiceMaker = Callable[[Logger, str], Service]
 def service_cost(rt: Runtime, lg: Logger, count: int) -> TaskCost:
     """Bytes per idle service: *count* plain asyncio tasks parked on the loop of
     *rt* (the base), and what *count* Idle services of a Services on it add."""
-    config = Config(target=Target.LOCAL, stop_timeout=DUE)
+    config = Config(target=Target.LOCAL)
     return task_cost(
         lambda: _start_plain(rt, count),
         lambda: _start_services(rt, lg, Idle, count, config),
@@ -90,7 +90,7 @@ def service_rates(
     """Services per second a Services on *rt* spawns and has ready, over
     *count* idle ones *make* makes, on *target*, and services per second a
     cancel() of each, then a wait for each, stops."""
-    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
+    end, services = _manager(rt, Config(target=target))
     try:
         began = time.perf_counter()
         tasks = _spawn_ready(services, lg, make, count)
@@ -108,7 +108,7 @@ def service_stop_all_rate(
     """Services per second one cancel() of their Services stops, over *count*
     idle ones *make* makes, on *target*: in reverse dependency order, which
     none of these have."""
-    end = _start_services(rt, lg, make, count, Config(target=target, stop_timeout=DUE))
+    end = _start_services(rt, lg, make, count, Config(target=target))
     began = time.perf_counter()
     end()
     return count / (time.perf_counter() - began)
@@ -152,7 +152,7 @@ def service_latencies(
     """Latencies from a spawn() into a running Services on *rt* to its
     service's run() of *count* services *make* makes (Stamp, StampSync), on
     *target*, spawned one at a time."""
-    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
+    end, services = _manager(rt, Config(target=target))
     names = itertools.count()
     try:
         return start_latencies(
@@ -218,7 +218,7 @@ def service_round_trip_rate(
     check_count(count)
     inbox, outbox = Chan[int](1), Chan[int](1)
     caller = _Caller(lg, inbox, outbox, count)
-    end, services = _manager(rt, Config(target=target, stop_timeout=DUE))
+    end, services = _manager(rt, Config(target=target))
     try:
         services.spawn(caller)
         services.spawn(_Doubler(lg, inbox, outbox))

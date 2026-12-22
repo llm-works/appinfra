@@ -958,10 +958,13 @@ class _Task(ABC):
         process that runs it: the policy whose deadline the task has, the
         first cancel's if none gave one, with the seconds left to it; None if
         no cancel reached it."""
+        # Before deadline_by, which _set_deadline() writes first: read None
+        # there, this deadline is no cancel's
+        deadline = self.deadline
         if (by := self.deadline_by) is not None:
             deadline, policy = by
         elif (first := self.cancelled) is not None:
-            deadline, policy = self.deadline, first  # inf, or a kill's now
+            policy = first  # its deadline inf, or a kill's now
         else:
             return None
         return policy.left(deadline - time.monotonic())

@@ -52,6 +52,11 @@ For API stability guarantees and deprecation policy, see
   out, and reach the tasks of the scopes a task owns, each level down given a share of it
   (`Reduced`, by default 0.7) or the same (`Flat`), in other processes too; `Shutdown` is the
   protocol of either, and of a `Runtime`.
+- A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `Reduced` gives a
+  level down its share for timeout and `kill_timeout` together: a task that overruns is lost
+  within that share, which leaves its owner the rest of its timeout to end.
+- Runtime config `stop_share` (0.7): the share a cancel given seconds, or nothing, hands each
+  level down.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
   ended (succeeded, failed, stopped, lost, or ended where the outcome is not told), read from its
   handle without waiting.
@@ -127,10 +132,14 @@ For API stability guarantees and deprecation policy, see
   which cuts the 2–3s their pytest-xdist workers spent exiting.
 - `make check`'s coverage run combines its coverage data files in parallel before pytest-cov
   reads them: about 1.5s less for a run whose tests start many measured subprocesses.
-- **Breaking:** `Services.remove(name, timeout=None)` kills the run if it has not ended within
-  `timeout` seconds, `Config.stop_timeout` by default (0: at once). `timeout` no longer bounds
-  the wait for the manager's answer. A service removed before a stop is no longer held for the
-  services depending on it.
+- **Breaking:** `Services.remove(name, timeout=None)` cancels the run as `Task.cancel(timeout)`
+  does: the runtime kills one not ended in time (its `stop_timeout` by default; 0: at once).
+  `timeout` no longer bounds the wait for the manager's answer.
+- **Breaking:** a `Services` owns its services' scope, so a stop of the runtime stops them as
+  `services.cancel(timeout)` does: all told at once, each finalizing after the services depending
+  on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
+  the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
+  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
 - `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
   the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
   running then is logged.
@@ -250,7 +259,7 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
-- `service.Config` refuses a `start_timeout` or `stop_timeout` above `threading.TIMEOUT_MAX`
+- `service.Config` refuses a `start_timeout` above `threading.TIMEOUT_MAX`
   with `ValueError`; one was accepted, and the Services' manager then failed with `OverflowError`.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.

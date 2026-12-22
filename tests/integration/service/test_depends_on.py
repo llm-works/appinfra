@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A service's depends_on: it starts once those it names are ready, is
-stopped before them, and a cycle is refused."""
+"""A service's depends_on: it starts once those it names are ready,
+finalizes before them, and a cycle is refused."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -60,7 +61,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
 @pytest.fixture
 def local(rt: Runtime) -> Iterator[Services]:
     """Services on threads: a service waiting for another holds no worker."""
-    services = Services.start(rt, Config(stop_timeout=DUE, target=Target.LOCAL))
+    services = Services.start(rt, Config(target=Target.LOCAL))
     yield services
     assert services.cancel().join(DUE)
 
@@ -84,7 +85,7 @@ def test_each_starts_once_those_it_depends_on_are_ready_and_stops_before_them(
 def test_in_other_processes_readiness_is_told_across(
     rt: Runtime, lg: Logger, kind: type[Tier] | type[AsyncTier], target: Target
 ) -> None:
-    services = Services.start(rt, Config(stop_timeout=DUE, target=target))
+    services = Services.start(rt, Config(target=target))
     steps: Chan[str] = Chan(None)
     api = services.spawn(kind(lg, "api", steps, depends_on=("db",)))
     services.spawn(kind(lg, "db", steps))
@@ -97,7 +98,7 @@ def test_in_other_processes_readiness_is_told_across(
 def test_services_waiting_on_one_worker_hold_none_of_its_slot(lg: Logger) -> None:
     # One sync slot in all: each dependent, spawned first, would hold it
     with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config(stop_timeout=DUE))
+        services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
         waiting = [
             services.spawn(Tier(lg, f"api{n}", steps, depends_on=("db",)))
@@ -151,3 +152,50 @@ def test_one_waiting_at_the_stop_ends_without_its_setup(
         api.wait_ready(DUE)
     assert isinstance(raised.value.__cause__, StoppedError)
     assert len(steps) == 0
+
+
+class Held(Tier):
+    """Tier that reports "<name> stopped" at its stop, then runs until *held* is set."""
+
+    def __init__(
+        self,
+        lg: Logger,
+        name: str,
+        steps: Chan[str],
+        held: threading.Event,
+        depends_on: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(lg, name, steps, depends_on)
+        self._held = held
+
+    def run(self) -> None:
+        super().run()
+        self._steps.send(f"{self._name} stopped", timeout=DUE)
+        self._held.wait(DUE)
+
+
+def recv_until(steps: Chan[str], seen: list[str], suffix: str, count: int) -> None:
+    """Take from *steps* into *seen* until *count* of them end with *suffix*."""
+    while sum(step.endswith(suffix) for step in seen) < count:
+        seen.append(steps.recv(timeout=DUE))
+
+
+def test_a_runtime_stop_ends_each_after_those_depending_on_it(lg: Logger) -> None:
+    steps: Chan[str] = Chan(None)
+    held, free = threading.Event(), threading.Event()
+    free.set()
+    seen: list[str] = []
+    with Runtime(lg) as rt:
+        services = Services.start(rt, Config(target=Target.LOCAL))
+        web = services.spawn(Held(lg, "web", steps, held, depends_on=("api", "db")))
+        services.spawn(Held(lg, "api", steps, free, depends_on=("db",)))
+        services.spawn(Held(lg, "db", steps, free))
+        web.wait_ready(DUE)
+        recv_all(steps, 6)
+        rt.cancel(DUE)
+        # api and db are past their run() while web still runs
+        recv_until(steps, seen, "stopped", 3)
+        held.set()
+        recv_until(steps, seen, "finalize", 3)
+    ended = [step for step in seen if step.endswith("finalize")]
+    assert ended == ["web finalize", "api finalize", "db finalize"]

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.dot_dict import DotDict
-from appinfra.runtime import Config, ProcessConfig, Runtime, Target
+from appinfra.runtime import Config, ProcessConfig, Reduced, Runtime, Target
 from tests.helpers.runtime import local_config
 
 
@@ -20,8 +20,18 @@ class TestConfig:
         config = Config()
         assert config.process.method == "forkserver"
         assert config.stop_timeout == 5.0
+        assert config.stop_share == Reduced.share == 0.7
         assert config.kill_timeout == 1.0
         assert config.default_target is Target.LOCAL
+
+    @pytest.mark.parametrize("bad", [0, 1.5, -0.1, float("nan"), True, "0.5"])
+    def test_a_stop_share_is_in_zero_to_one(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="stop_share must be in"):
+            Config(stop_share=bad)  # type: ignore[arg-type]
+
+    def test_a_section_gives_the_stop_share(self) -> None:
+        assert Config.from_config({"stop_share": 0.5}).stop_share == 0.5
+        assert Config.from_config({"stop_share": 1}).stop_share == 1
 
     def test_a_default_target_must_be_a_target(self) -> None:
         """Its value is read as one from a section alone."""

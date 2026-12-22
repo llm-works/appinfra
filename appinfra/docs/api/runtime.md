@@ -293,15 +293,27 @@ is killed, as `kill()` does. `None` is the config's `stop_timeout`, and `math.in
 The cancel reaches the tasks of the scopes the task owns (see [Scope](#scope)), a level down per
 owner, and each level gets what a `TimeoutPolicy` gives it:
 
-- `Reduced(timeout, share=0.7)`, what plain seconds and `None` give: each level down gets `share`
-  of the level above, so an owner keeps the rest for itself once what it owns has ended
+- `Reduced(timeout, share=0.7)`, what plain seconds and `None` give, with the config's
+  `stop_share` as their share: each level down gets `share` of the timeout above for its timeout
+  and its `kill_timeout` together, so an owner keeps the rest for itself once what it owns has
+  ended. A `Reduced` given to a cancel keeps its own share, 0.7 unless given
 - `Flat(timeout)`: every level gets the same
+
+A policy carries the kill grace too: `Reduced(10.0, kill_timeout=2.0)`; one given none, plain
+seconds and `None` take the config's `kill_timeout`. Plain seconds and `None` take the config's
+`stop_share` as their share too. A task killed at its deadline has its
+policy's `kill_timeout` to end before it is lost. `Reduced` splits a level's share as the level
+above splits its own, so a task that overruns is lost, at the latest, as `share` of its owner's
+timeout is up, whatever its timeout and `kill_timeout` are. Its owner keeps the rest of its own
+timeout, `(1 - share)` of it, to end after that; at `share` 1 it keeps none.
 
 ```python
 from appinfra.runtime import Flat
 
-server.cancel(10.0)  # the server 10 s, its connections 7 s, theirs 4.9 s
-server.cancel(Flat(10.0))  # 10 s each
+# With the config's kill_timeout of 1 s: the server 10 s and 1 s; its connections 7 s in all,
+# 6.36 s and 0.64 s; theirs 4.45 s in all
+server.cancel(10.0)
+server.cancel(Flat(10.0))  # 10 s and 1 s each
 ```
 
 A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so
@@ -407,8 +419,9 @@ logged. The runtime is done with it then. If its function returns after all, a `
 gets a second `TaskDone` for it, with what it returned or raised; nothing else hears of that. A
 function that must be killable for certain is spawned with `target=Target.ISOLATED`.
 
-A task of another kind is lost the same way if it is still running the config's `kill_timeout`
-after its hard stop, 1 second unless set:
+A task of another kind is lost the same way if it is still running its `kill_timeout` after its
+hard stop: its cancel's (see [A cancel's timeout](#a-cancels-timeout)), else the config's, 1
+second unless set:
 an async function that swallows every interruption, or a process task whose child is still
 starting, which is killed once it has.
 
@@ -790,6 +803,7 @@ runtime:
     process:
       method: spawn   # forkserver or spawn
     stop_timeout: 30s # seconds, or a duration: 500ms, 2s, 1m30s
+    stop_share: 0.8
     kill_timeout: 2s
     default_target: isolated  # local, sched or isolated
     scheduler:
@@ -808,6 +822,7 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
 | `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's |
+| `stop_share` | `0.7` | what each level down gets of its owner's timeout, for its own timeout and `kill_timeout` together, when a cancel is given seconds or nothing: the share of its `Reduced`, in (0, 1] |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
@@ -1907,7 +1922,7 @@ turns on the scheduler's decisions alone.
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks stopped together, with their owner's cancel too: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
-| `TimeoutPolicy` | what a cancel gives each level down: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
+| `TimeoutPolicy` | what a cancel gives each level down, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |

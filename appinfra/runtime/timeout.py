@@ -9,25 +9,38 @@ import dataclasses
 import math
 import pickle
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+def check_kill_timeout(seconds: float) -> None:
+    """ValueError unless *seconds* is a finite number of seconds, 0 or more."""
+    if isinstance(seconds, bool) or not 0 <= seconds < math.inf:
+        raise ValueError(
+            f"kill_timeout must be a finite number of seconds, 0 or more, not {seconds!r}"
+        )
 
 
 @dataclass(frozen=True)
 class TimeoutPolicy(ABC):
     """A cancel's timeout: seconds a task has to end before it is killed,
-    math.inf for no kill; next() is what the tasks of its scopes get.
+    math.inf for no kill, and *kill_timeout* seconds more before it is lost,
+    None for the runtime config's; next() is what the tasks of its scopes get.
 
     Raises:
-        ValueError: For a timeout that is not a number of seconds, 0 or more.
+        ValueError: For a timeout that is not a number of seconds, 0 or more,
+            or a kill_timeout that is not a finite one.
     """
 
     timeout: float
+    kill_timeout: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout, bool) or not 0 <= self.timeout <= math.inf:
             raise ValueError(
                 f"a timeout must be a number of seconds, 0 or more, not {self.timeout!r}"
             )
+        if self.kill_timeout is not None:
+            check_kill_timeout(self.kill_timeout)
 
     @abstractmethod
     def next(self) -> TimeoutPolicy:
@@ -50,8 +63,10 @@ class Flat(TimeoutPolicy):
 
 @dataclass(frozen=True)
 class Reduced(TimeoutPolicy):
-    """Each level down gets *share* of the timeout, so a task keeps the rest
-    for itself after what it owns has ended; the default policy.
+    """Each level down gets *share* of the timeout for its timeout and its
+    kill_timeout together, in this policy's proportion: it is lost, at the
+    latest, before its owner's timeout is up, and the owner keeps the rest
+    for itself. The default policy.
 
     Raises:
         ValueError: Also for a share outside (0, 1].
@@ -65,8 +80,17 @@ class Reduced(TimeoutPolicy):
             raise ValueError(f"share must be in (0, 1], not {self.share!r}")
 
     def next(self) -> Reduced:
-        """*share* of the timeout, as Reduced."""
-        return dataclasses.replace(self, timeout=self.timeout * self.share)
+        """*share* of the timeout, split as this policy's timeout and
+        kill_timeout are; with no kill_timeout, or no bound, the timeout's
+        alone."""
+        window = self.timeout * self.share
+        kill = self.kill_timeout
+        if not kill or window == math.inf:
+            return dataclasses.replace(self, timeout=window)
+        scale = window / (self.timeout + kill)
+        return dataclasses.replace(
+            self, timeout=self.timeout * scale, kill_timeout=kill * scale
+        )
 
 
 def checked(
@@ -92,11 +116,15 @@ def checked(
 def policy_of(
     timeout: float | TimeoutPolicy | None, default: TimeoutPolicy
 ) -> TimeoutPolicy:
-    """The policy a cancel() argument gives: *default* for None, Reduced of
-    the seconds, a policy as it is; refused as checked() refuses one."""
+    """The policy a cancel() argument gives: *default* for None, *default*
+    with the seconds as its timeout, its share too; a policy as it is, its
+    share its own, and with *default*'s kill_timeout if it has none.
+    Refused as checked() refuses one."""
     if timeout is None:
         return default
-    if isinstance(timeout, TimeoutPolicy):
-        checked(timeout)
-        return timeout
-    return Reduced(timeout)
+    if not isinstance(timeout, TimeoutPolicy):
+        return dataclasses.replace(default, timeout=timeout)
+    checked(timeout)
+    if timeout.kill_timeout is None:
+        return dataclasses.replace(timeout, kill_timeout=default.kill_timeout)
+    return timeout

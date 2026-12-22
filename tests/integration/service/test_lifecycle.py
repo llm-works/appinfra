@@ -44,7 +44,7 @@ def workers(rt: Runtime) -> Scheduler:
 def services(lg: Logger) -> Iterator[Services]:
     """Services on a runtime whose SCHED tasks run in workers."""
     with Runtime(lg, spawner=workers) as rt:
-        services = Services.start(rt, Config(stop_timeout=DUE))
+        services = Services.start(rt, Config())
         yield services
         assert services.cancel().join(DUE)
 
@@ -184,10 +184,10 @@ def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
     rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
     rt.start()
     try:
-        services = Services.start(rt, Config(target=Target.LOCAL, stop_timeout=0.01))
+        services = Services.start(rt, Config(target=Target.LOCAL))
         services.spawn(deaf)
         assert deaf.running.wait(DUE)
-        assert services.cancel().join(DUE)
+        assert services.cancel(0.01).join(DUE)
         rt.cancel(DUE).join()
     finally:
         release.set()

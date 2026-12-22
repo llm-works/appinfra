@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Callable
 
@@ -31,8 +32,8 @@ def _joined(t: _Task, deadline: float, ended: Ended) -> bool:
 
 
 def _left(deadline: float) -> float | None:
-    """Seconds to *deadline*, 0 once it has passed; None for an infinite one,
-    which no wait takes as a timeout."""
+    """Seconds to *deadline*, 0 once it has passed, at most what a lock takes;
+    None for an infinite one, which no wait takes as a timeout."""
     if math.isinf(deadline):
         return None
-    return max(0.0, deadline - time.monotonic())
+    return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
