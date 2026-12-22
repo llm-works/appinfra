@@ -95,13 +95,14 @@ For API stability guarantees and deprecation policy, see
   value, read and waited on by any number of readers), `Chan.call()` (sends a request and
   waits for its answer, a `ChanReply` answered without waiting, also across processes),
   `Correlator` for request and reply over a caller's transport, `Group` (tasks waited for
-  together, at most so many at once), `Scope` (tasks stopped together, and the tasks those
-  spawn: `cancel()`, `kill()`, `join()`; a cancel of its owner reaches them), `Promise` (a
+  together, at most so many at once), `Scope` (tasks stopped together, each spawned with it as
+  `scope=`, on any spawner, and the tasks those spawn: `cancel()`, `kill()`, `join()`; a cancel
+  of its owner, a task or another `Scope`, reaches them), `Promise` (a
   value settled one time and waited for by any number of callers, across processes as a `Chan`,
   and a `select()` case as `ChanRecv(promise)`),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once, the rest pending:
-  `spawn()` never waits; a `Scope` may be made on one), `Scheduler` (tasks in
+  `spawn()` never waits; one may bound the tasks of several `Scope`s), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; no worker starts before a task comes, unless `min_workers` is set;
   `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside `max_workers`; a
@@ -118,7 +119,7 @@ For API stability guarantees and deprecation policy, see
   `default_target`, `LOCAL` unless set; asked for in a process task, a
   `SCHED` or `ISOLATED` task is spawned from the main process, by what spawned that process
   task, or with a runtime's own spawner, by that one if `SCHED` and by the runtime if
-  `ISOLATED`, and outlives it, unless spawned through a `Scope` made there),
+  `ISOLATED`, and outlives it, unless spawned in a `Scope` made there),
   `Config`, and `Factory` (by name from a runtime section: `runtime()`, which starts with a
   `Scheduler` of its own and `default_target` `SCHED`, `scheduler()` and `pool()`;
   `SchedulerConfig` reads a scheduler section). A runtime from `Factory` logs as `runtime`;

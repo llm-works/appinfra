@@ -206,30 +206,30 @@ class TestGate:
         assert gated.join(DUE) and gated.state is TaskState.STOPPED
         assert pool.spawn(double, 2).wait(DUE) == 4
 
-    def test_a_failed_promise_lets_a_scope_behind_it_join(self, rt: Runtime) -> None:
+    def test_a_failed_promise_lets_the_tasks_scope_join(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         scope = Scope(rt)
-        task = After(scope, go).spawn(double, 1)
+        task = After(rt, go).spawn(double, 1, scope=scope)
         go.fail(ValueError("no"))
         assert task.join(DUE) and task.state is TaskState.STOPPED
         assert scope.task(task.id) is None
         assert scope.cancel().join(DUE)
 
-    def test_a_scope_on_it_holds_what_its_tasks_spawn(self, rt: Runtime) -> None:
+    def test_what_its_task_spawns_is_in_the_tasks_scope(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         go.settle(None)
         ids: Chan[int] = Chan(None)
-        scope = Scope(After(rt, go))
-        scope.spawn(spawns_a_child, ids)
+        scope = Scope(rt)
+        After(rt, go).spawn(spawns_a_child, ids, scope=scope)
         child = scope.task(ids.recv(timeout=DUE))
         assert child is not None  # in the scope, as through a Pool
         assert scope.cancel().join(DUE)
         assert not child.alive()
 
-    def test_a_scope_behind_it_holds_the_task_as_its_class(self, rt: Runtime) -> None:
+    def test_a_scope_holds_its_task_as_the_scopes_class(self, rt: Runtime) -> None:
         go: Promise[None] = Promise()
         with Scope(rt, task_type=Typed) as scope:
-            task = After(scope, go).spawn(double, 1)
+            task = After(rt, go).spawn(double, 1, scope=scope)
             assert isinstance(task, Typed)
             assert scope.task(task.id) is task  # held while pending
             go.settle(None)

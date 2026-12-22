@@ -76,8 +76,8 @@ class TestAJobsOwnId:
         self, rt: Runtime, kind: TaskKind, job: Callable[[], Any]
     ) -> None:
         sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
-        with Scope(sched) as scope:
-            task = scope.spawn(job)
+        with Scope(rt) as scope:
+            task = sched.spawn(job, scope=scope)
             assert task.wait(timeout=DUE) == task.id
 
     def test_is_its_tasks_id_on_the_worker_of_the_job_that_spawned_it(

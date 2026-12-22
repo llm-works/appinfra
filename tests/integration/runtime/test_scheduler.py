@@ -1864,7 +1864,7 @@ class TestStop:
     def test_a_scope_that_kills_what_outlives_it_kills_its_workers(
         self, rt: Runtime
     ) -> None:
-        """Spawned on a Scope, its kill is the scope's too: a job that ignores
+        """Spawned in a Scope, its kill is the scope's too: a job that ignores
         its stop leaves no worker behind once the scope is left."""
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
@@ -1936,23 +1936,16 @@ class TestStop:
         with pytest.raises(NotRunningError, match="stopped"):
             sched.spawn(pid)
 
-    def test_a_scope_on_another_runtime_is_refused(self, rt: Runtime) -> None:
-        """Its task runs where its workers do: on a scope of another runtime
+    def test_a_scope_of_another_runtime_is_refused(self, rt: Runtime) -> None:
+        """Its task runs where its workers do: in a scope of another runtime
         it would outlive the shutdown of its own."""
         other = Runtime(rt.lg, local_config())
         other.start()
         try:
-            with pytest.raises(ValueError, match="spawns on its runtime"):
+            with pytest.raises(ValueError, match="belongs to its own runtime"):
                 Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
         finally:
             other.cancel(DUE).join()
-
-    def test_a_scope_on_a_scheduler_is_refused(self, rt: Runtime) -> None:
-        """Its task is no job of another scheduler's worker."""
-        with pytest.raises(ValueError, match="spawns on its runtime"):
-            Scheduler(
-                rt, SchedulerPolicy(min_workers=0), scope=Scope(one_at_a_time(rt))
-            )
 
     def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
         with Scope(rt) as outer:

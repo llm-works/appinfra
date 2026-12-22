@@ -468,8 +468,8 @@ async def _apooled(seed: int, depth: int) -> int:
 
 
 class Pooled(_Stress):
-    """Trees of tasks spawned through a Pool of few slots and a Scope, the
-    Pool in front of it or below, each task waiting for those it spawned.
+    """Trees of tasks spawned in a Scope through a Pool of few slots, or one
+    Pool in front of another, each waiting for those it spawned.
     What a task spawns through this_task() takes no slot: were it to, the
     tasks that wait would come to hold every slot, and nothing would end."""
 
@@ -479,14 +479,16 @@ class Pooled(_Stress):
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """Up to four trees; they all end, or the round is stuck."""
-        limit, below = rng.randint(1, 3), rng.random() < 0.5
-        layout = "pool below" if below else "pool in front"
+        limit, two = rng.randint(1, 3), rng.random() < 0.5
+        layout = "two pools" if two else "one pool"
         seeds = [rng.getrandbits(32) for _ in range(rng.randint(1, 4))]
         with _running(lg) as rt:
-            scope = Scope(Pool(rt, limit)) if below else Scope(rt)
-            spawner = scope if below else Pool(scope, limit)
+            scope, pool = Scope(rt), Pool(rt, limit)
+            if two:
+                pool = Pool(pool, rng.randint(1, 3))
             roots = [
-                spawner.spawn(rng.choice((_pooled, _apooled)), s, 2) for s in seeds
+                pool.spawn(rng.choice((_pooled, _apooled)), s, 2, scope=scope)
+                for s in seeds
             ]
             deadline = time.monotonic() + _DUE_POOLED
             ended = all(
@@ -567,9 +569,10 @@ def _peer(seed: int, out: Chan[_Value], into: Chan[_Value]) -> bool:
     """Send on *out* and receive on *into* at once; whether the values came
     in order."""
     rng = random.Random(seed)
-    with Scope(this_task()) as scope:
-        sending = scope.spawn(rng.choice((_sends, _asends)), seed, out)
-        receiving = scope.spawn(rng.choice((_receives, _areceives)), into)
+    me = this_task()
+    with Scope(me) as scope:
+        sending = me.spawn(rng.choice((_sends, _asends)), seed, out, scope=scope)
+        receiving = me.spawn(rng.choice((_receives, _areceives)), into, scope=scope)
         sending.wait()
         return bool(receiving.wait() == list(range(_VALUES)))
 
@@ -678,27 +681,27 @@ class Shutdown(_Stress):
         """One runtime, closed by one thread or two at once."""
         with _running(lg) as rt:
             scope = Scope(rt) if rng.random() < 0.5 else None
-            tasks = self._spawned(rt, scope or rt, rng, processes=n % 8 == 0)
+            tasks = self._spawned(rt, scope, rng, processes=n % 8 == 0)
             if scope is not None and not scope.cancel(math.inf).join(_DUE_PROCESSES):
                 _show_stacks()
                 return _STUCK
             return self._shut_down(rt, tasks, rng.random() < 0.5)
 
     def _spawned(
-        self, rt: Runtime, on: Runtime | Scope, rng: random.Random, processes: bool
+        self, rt: Runtime, scope: Scope | None, rng: random.Random, processes: bool
     ) -> list[Task]:
-        """The tasks of a round, spawned through *on*, a moment ago."""
+        """The tasks of a round, spawned in *scope*, a moment ago."""
         chan = Chan[int](rng.randint(0, 2))
         calls = [_spawns, _aspawns, _moves, _amoves]
         rng.shuffle(calls)
         tasks = []
         for call in calls:
             args = (chan,) if call in (_moves, _amoves) else (rng.getrandbits(32), chan)
-            tasks.append(on.spawn(call, *args))
+            tasks.append(rt.spawn(call, *args, scope=scope))
         if processes:
             seed = rng.getrandbits(32)
-            tasks.append(on.spawn(_spawns, seed, chan, target=Target.ISOLATED))
-            scope = on if isinstance(on, Scope) else None
+            isolated = Target.ISOLATED
+            tasks.append(rt.spawn(_spawns, seed, chan, target=isolated, scope=scope))
             sched = Scheduler(rt, scope=scope, kind=rng.choice(list(TaskKind)))
             tasks += [sched, sched.spawn(_tree, seed, _DEPTH)]
         time.sleep(rng.random() * (0.3 if processes else 0.003))
@@ -884,7 +887,8 @@ class Cross(_Stress):
         with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
             scope = Scope(rt)
             args = (rng.getrandbits(32), done, ids, dies_after)
-            child = scope.spawn(_spawns_across, *args, target=Target.ISOLATED)
+            isolated = Target.ISOLATED
+            child = rt.spawn(_spawns_across, *args, target=isolated, scope=scope)
             self._disturb(rng, how, scope, child)
             # It waits for its tasks: the cancel stops none left alone
             if not _all_end([child], _DUE_PROCESSES):

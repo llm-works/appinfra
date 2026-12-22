@@ -28,7 +28,7 @@ class _Owning(Service):
 
     def run(self) -> None:
         with Scope(this_task()) as scope:
-            self._held.append(scope.spawn(_until_stopped))
+            self._held.append(this_task().spawn(_until_stopped, scope=scope))
             self._running.set()
             self.stopping.wait(DUE)
 

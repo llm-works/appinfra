@@ -42,7 +42,7 @@ from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
 from .process import _ProcessTask
 from .sent import InScope
-from .task import Spawner, SpawnsFor, Target, Task, TaskDone, _Task
+from .task import Holder, SpawnsFor, Target, Task, TaskDone, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scheduler is made on a Runtime, which may have one
     from ..scheduler import Scheduler
@@ -189,7 +189,7 @@ class Runtime(_Runtime):
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -242,7 +242,7 @@ class Runtime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        spawner: Holder,
     ) -> _Task:
         """The task that calls *fn*: in a process if ISOLATED, else as _Runtime's."""
         if target is not Target.ISOLATED:
@@ -306,7 +306,7 @@ class Runtime(_Runtime):
         on = self._places(process.spawner(), target)
         scope = self._scope_of(asker, process.spawner())
         if view is not None:
-            scope = _mirror(on if scope is None else scope, view)
+            scope = _mirror(self if scope is None else scope, view)
         nested = self._is_nested(process)
 
         def spawn(name: str | None) -> Task:
@@ -329,24 +329,24 @@ class Runtime(_Runtime):
         # With a spawner of the runtime's, that one's jobs alone
         return process.nested or process.spawner() is self._spawner
 
-    def _places(self, starter: Spawner | None, target: Target | None) -> SpawnsFor:
+    def _places(self, starter: Holder | None, target: Target | None) -> SpawnsFor:
         """What spawns a task with *target* that a child asks for whose process
         task spawns through *starter*: a Scheduler, or this runtime."""
         on = starter if isinstance(starter, SpawnsFor) else self
         # With a spawner of the runtime's, a Scheduler places its own alone
         routed = self._spawner is not None and _is_scheduler(on)
-        if on is not self and not routed and not isinstance(on, Scope):
+        if on is not self and not routed:
             return on
         placer = self._placer(_task_target(target, self._config.default_target))
         return self if placer is None else placer
 
-    def _sched(self, starter: Spawner) -> bool:
+    def _sched(self, starter: Holder) -> bool:
         """True if a SCHED task that a child asks for, whose process task spawns
         through *starter*, has a Scheduler to place it, as _places() finds one:
         the runtime's spawner, or the Scheduler whose worker the child is."""
         return self._make_spawner is not None or _is_scheduler(starter)
 
-    def _scope_of(self, asker: int | None, starter: Spawner | None) -> Scope | None:
+    def _scope_of(self, asker: int | None, starter: Holder | None) -> Scope | None:
         """The Scope of task *asker*; if None, the one *starter* is, if any."""
         if asker is None:
             return starter if isinstance(starter, Scope) else None
@@ -486,11 +486,11 @@ def _check_may_roll_back() -> None:
     check_off_io("Runtime.start() with a spawner")
 
 
-def _mirror(on: Spawner, view: InScope) -> Scope:
-    """A Scope made in a child, *view* of it, here: on *on*, the Scope its
-    task is in, as the child's is on that task. What a task spawned through
-    it is held in. TypeError if its class cannot be imported here."""
-    return Scope(on, name=view.name, task_type=view.task_type.get())
+def _mirror(owner: Runtime | Scope, view: InScope) -> Scope:
+    """A Scope made in a child, *view* of it, here: *owner*'s, the Scope its
+    task is in or this runtime. What a task spawned in it there is held in.
+    TypeError if its class cannot be imported here."""
+    return Scope(owner, name=view.name, task_type=view.task_type.get())
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

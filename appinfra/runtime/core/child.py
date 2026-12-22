@@ -26,9 +26,9 @@ from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
-from .node import owned, without
+from .node import Branch, owned, without
 from .sent import InScope
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
+from .task import H, Holder, Target, Task, TaskDone, TaskKind, _spawned_as, _Task
 
 # A Stop's policy, with when it came (monotonic seconds)
 Told = tuple[float, TimeoutPolicy]
@@ -58,7 +58,7 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
-def _view_of(spawner: Spawner) -> InScope | None:
+def _view_of(spawner: Holder) -> InScope | None:
     """*spawner*, a Scope made here, as the main process holds its tasks;
     None for any other. TypeError for a task_type that does not pickle."""
     in_scope = getattr(spawner, "_in_scope", None)  # a Scope's
@@ -118,7 +118,7 @@ class _InChildRuntime(_Runtime):
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -128,10 +128,9 @@ class _InChildRuntime(_Runtime):
         task_id: int | None = None,
     ) -> Task:
         """_Runtime._spawn_for(); for a task not LOCAL, the handle of the one
-        the main runtime spawns. TypeError if its call does not pickle, its
-        Scope's task_type cannot be imported here, or, through a Scope made
-        here, that one's task_type does not pickle; ValueError for SCHED
-        with no Scheduler to place it."""
+        the main runtime spawns. TypeError if its call does not pickle, or its
+        Scope's task_type cannot be imported here or, for a Scope made here,
+        does not pickle; ValueError for SCHED with no Scheduler to place it."""
         target = _task_target(target, self._config.default_target)
         if target is Target.SCHED and not self._sched:
             raise sched_refused()
@@ -163,7 +162,7 @@ class _InChildRuntime(_Runtime):
         self,
         asker: Asker | None,
         view: InScope | None,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -181,7 +180,7 @@ class _InChildRuntime(_Runtime):
         # Checked before the call is packed, which hands its Chans over
         options = (name, done, target, _lg_suffix(derive_lg), task_id)
         # Here, not under the runtime's lock: pickling runs the caller's code.
-        # Spawned through a Scope of this process, the task is owned
+        # Spawned in a Scope of this process, the task is owned
         asker_id = None if asker is None else asker.task_id
         owned = spawner is not self
         call = packed(
@@ -189,7 +188,7 @@ class _InChildRuntime(_Runtime):
         )
         return self._spawn_packed(spawner, call, *options)
 
-    def _spawn_packed(self, spawner: Spawner, call: Packed, *options: Any) -> Task:
+    def _spawn_packed(self, spawner: Holder, call: Packed, *options: Any) -> Task:
         """The handle of the task the main runtime spawns to make *call*."""
         fn: Any = call  # stands in for the function until _task_for()
         try:
@@ -219,7 +218,7 @@ class _InChildRuntime(_Runtime):
         self,
         asker: Asker,
         view: InScope | None,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -263,7 +262,7 @@ class _InChildRuntime(_Runtime):
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        spawner: Holder,
     ) -> _Task:
         """_Runtime._task_for(); for a call packed by _spawn_for(), its handle."""
         if not isinstance(fn, Packed):
@@ -365,7 +364,8 @@ class _ChildRuntime:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Runtime.spawn() on the child's runtime, made on the first."""
         return self._running().spawn(
             fn,
@@ -374,9 +374,10 @@ class _ChildRuntime:
             done=done,
             target=target,
             derive_lg=derive_lg,
+            scope=scope,
         )
 
-    def _spawn_for(self, spawner: Spawner, *call: Any) -> Task:
+    def _spawn_for(self, spawner: Holder, *call: Any) -> Task:
         """_Runtime._spawn_for() on the child's runtime."""
         return self._running()._spawn_for(spawner, *call)
 

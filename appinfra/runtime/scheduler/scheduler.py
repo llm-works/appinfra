@@ -21,9 +21,10 @@ from ..chan.codec import MAX_CALL
 from ..chan.link import describe
 from ..core.args import _lg_suffix, _task_name, _task_target
 from ..core.callables import _async_callable, _check_has_result
+from ..core.node import Branch
 from ..core.runtime import Runtime
 from ..core.sent import InScope
-from ..core.task import Spawner, Target, Task, TaskDone, TaskKind
+from ..core.task import H, Holder, Target, Task, TaskDone, TaskKind, _spawn_in
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
@@ -86,11 +87,11 @@ class Scheduler(Task):
         each task and outcome crosses to it and back.
 
         Raises:
-            ValueError: If *scope* spawns on anything but *rt*: another
-                runtime, or a Scheduler; or for a *kind* that is not a
-                TaskKind.
+            ValueError: If *scope* is another runtime's; or for a *kind* that
+                is not a TaskKind.
         """
-        on = _its_spawner(rt, scope)
+        if scope is not None and scope._on is not rt:
+            raise ValueError("a Scheduler's scope belongs to its own runtime")
         self._runtime = rt
         self._policy = policy
         self._job_ids = itertools.count(1)
@@ -99,17 +100,17 @@ class Scheduler(Task):
         # so: posted to (Chan.post()) from rt-io and loops, which must not wait;
         # nothing slows a sender down, so a backlog grows in memory
         self._events: Chan[Any] = Chan(None)
-        self._serve(on, kind, name)
+        self._serve(scope, kind, name)
 
-    def _serve(self, on: Runtime | Scope, kind: TaskKind, name: str) -> None:
-        """Start what serves its events as a task of *kind* on *on*, and be
-        that task."""
+    def _serve(self, scope: Scope | None, kind: TaskKind, name: str) -> None:
+        """Start what serves its events as a task of *kind* in *scope*, and
+        be that task."""
         ended: Callable[[TaskDone], None]
         if kind is TaskKind.PROCESS:
-            stub = self._in_process(on, name)
+            stub = self._in_process(scope, name)
             self._dispatcher, serving, ended = stub, stub.task, stub.ended
         else:
-            self._dispatcher, serving, ended = self._here(on, kind, name)
+            self._dispatcher, serving, ended = self._here(scope, kind, name)
         # The scheduler is that task: its cancel(), wait() and the rest are
         # this object's
         self._become(serving)
@@ -118,12 +119,12 @@ class Scheduler(Task):
         self._on_end(ended)
         self._when_returned(self._dispatcher.returned)
 
-    def _in_process(self, on: Runtime | Scope, name: str) -> Stub:
-        """The stand-in of a dispatcher run in a process task spawned on *on*."""
+    def _in_process(self, scope: Scope | None, name: str) -> Stub:
+        """The stand-in of a dispatcher run in a process task in *scope*."""
         return Stub(
             self._runtime,
             self,
-            on,
+            scope,
             dispatches=self._dispatches,
             policy=self._policy,
             name=name,
@@ -132,9 +133,9 @@ class Scheduler(Task):
         )
 
     def _here(
-        self, on: Runtime | Scope, kind: TaskKind, name: str
+        self, scope: Scope | None, kind: TaskKind, name: str
     ) -> tuple[Dispatcher, Task, Callable[[TaskDone], None]]:
-        """A dispatcher, its call spawned on *on* as a task of *kind*, and
+        """A dispatcher, its call spawned in *scope* as a task of *kind*, and
         that task's end hook."""
         dispatcher = self._dispatches(
             LoggerFactory.derive(self._runtime.lg, name),
@@ -146,7 +147,8 @@ class Scheduler(Task):
             worker=self._worker,
         )
         call, ended = _its_call(dispatcher, kind)
-        return dispatcher, on.spawn(call, name=name, target=Target.LOCAL), ended
+        task = self._runtime.spawn(call, name=name, target=Target.LOCAL, scope=scope)
+        return dispatcher, task, ended
 
     def spawn(
         self,
@@ -156,13 +158,14 @@ class Scheduler(Task):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Call *fn*(*args*) as a task in a worker, and return its Task.
 
         Its cancel() stops the call and its kill() hard-stops it; it ends
         with the call's outcome. A task lost by its kill keeps its slot, and
-        its worker takes no more tasks: see Task.lost. *name* and *done* are
-        as for Runtime.spawn(). *target* is SCHED if None: the policy picks
+        its worker takes no more tasks: see Task.lost. *name*, *done* and
+        *scope* are as for Runtime.spawn(). *target* is SCHED if None: the policy picks
         the worker. An ISOLATED task gets one of its own, outside
         max_workers, which kill() kills. *derive_lg* is the suffix of the
         task's logger below its worker's.
@@ -173,11 +176,11 @@ class Scheduler(Task):
             ValueError: If *target* is LOCAL.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
         """
-        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        return _spawn_in(scope, self, (fn, args, name, done, target, derive_lg))
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -248,18 +251,6 @@ def _job_target(target: object) -> Target:
     return checked
 
 
-def _its_spawner(rt: Runtime, scope: Scope | None) -> Runtime | Scope:
-    """What spawns a scheduler's task: *scope*, which must spawn on *rt*, or *rt*."""
-    if scope is None:
-        return rt
-    if scope._base() is not rt:
-        raise ValueError(
-            "a Scheduler's scope spawns on its runtime: "
-            f"this one spawns on {scope._base()!r}"
-        )
-    return scope
-
-
 def _its_call(
     dispatcher: Dispatcher, kind: TaskKind
 ) -> tuple[Callable[[], Any], Callable[[TaskDone], None]]:
@@ -274,9 +265,9 @@ def _its_call(
     )
 
 
-def _scoped(spawner: Spawner) -> InScope | None:
-    """The Scope a job spawned through *spawner* is in, as its worker needs
-    it; TypeError if its task_type cannot be sent there."""
+def _scoped(spawner: Holder) -> InScope | None:
+    """The Scope a job bound to *spawner* is in, as its worker needs it, if
+    any; TypeError if its task_type cannot be sent there."""
     return spawner._in_scope() if isinstance(spawner, Scope) else None
 
 

@@ -9,7 +9,9 @@ down each, also once the task has ended."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Generic, Protocol
+
+from typing_extensions import TypeVar
 
 from ..timeout import TimeoutPolicy
 
@@ -25,14 +27,27 @@ class Member(Protocol):
 
 M = TypeVar("M", bound=Member)
 
+# The class of the handles a scope makes: a Task's
+H = TypeVar("H", default=Any)
+
 # Whether a task still runs, as the runtime that holds the tree knows it
 Running = Callable[[Member], bool]
 
 
-class Branch:
-    """A scope, as the tree holds it: a Scope is one."""
+class Branch(Generic[H]):
+    """A scope of tasks of class *H*, as the tree and a spawn take it: a Scope
+    is one."""
 
     _node: Node[Any]
+    # The runtime of its owner, which its tasks' own spawns go through
+    _on: Any
+
+    def _spawn_on(
+        self, on: Any, call: tuple[Any, ...], holder: object | None = None
+    ) -> H:
+        """Have *on* spawn *call*, _spawn_for()'s arguments past its spawner,
+        and hold the task. What it spawns through is the scope, or *holder*."""
+        raise NotImplementedError
 
     def _owner_task(self) -> Member | None:
         """The task that owns the scope, if one does and it is still there."""

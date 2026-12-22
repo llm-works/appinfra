@@ -51,7 +51,8 @@ def nest(spawned: Chan[Task], depth: int) -> bool:
     """Spawn this again in a scope this task owns, *depth* levels down, each
     sent on *spawned*; then wait for the task's stop."""
     if depth > 1:
-        spawned.send(Scope(this_task()).spawn(nest, spawned, depth - 1))
+        me = this_task()
+        spawned.send(me.spawn(nest, spawned, depth - 1, scope=Scope(me)))
     return this_task().stop.wait(DUE)
 
 
@@ -206,7 +207,7 @@ def test_a_spawn_racing_its_owners_cancel_is_reached(
 
     def spawn_first(self: _Runtime, t: _Task, policy: TimeoutPolicy) -> bool:
         if not spawned:  # another thread's spawn, as the cancel begins
-            spawned.append(Scope(rt, owner=context).spawn(nest, Chan(None), 1))
+            spawned.append(rt.spawn(nest, Chan(None), 1, scope=Scope(context)))
         return cancel_one(self, t, policy)
 
     monkeypatch.setattr(_Runtime, "_cancel_one", spawn_first)  # Private
@@ -224,7 +225,7 @@ def test_an_interrupt_in_a_cancel_leaves_none_beneath_uncancelled(
     def owner() -> bool:
         scope = Scope(this_task())
         for _ in range(2):
-            spawned.send(scope.spawn(nest, Chan(None), 1))
+            spawned.send(rt.spawn(nest, Chan(None), 1, scope=scope))
         return this_task().stop.wait(DUE)
 
     owning = rt.spawn(owner)
@@ -257,7 +258,7 @@ def test_a_pending_task_a_cancel_reached_is_never_called(
     pool = Pool(rt, 1)
 
     def owner() -> bool:
-        spawned.send(Scope(pool, owner=this_task()).spawn(called.set))
+        spawned.send(pool.spawn(called.set, scope=Scope(this_task())))
         return this_task().stop.wait(DUE)
 
     owning = pool.spawn(owner)
@@ -276,14 +277,13 @@ def test_a_pending_task_a_cancel_reached_is_never_called(
     assert not called.is_set()
 
 
-class Plain:
-    """Spawns on *rt* as it is, the scope's tasks outside its tree."""
+def held_outside_its_tree(rt: Runtime, scope: Scope) -> Task:
+    """nest(), held by *scope* as it is, spawned on *rt* outside its tree."""
 
-    def __init__(self, rt: Runtime) -> None:
-        self.rt = rt
+    def spawn(name: str | None) -> Task:
+        return rt.spawn(nest, Chan(None), 1, name=name)
 
-    def spawn(self, fn: Any, *args: Any, **kwargs: Any) -> Task:
-        return self.rt.spawn(fn, *args, **kwargs)
+    return scope._hold(spawn, None)  # Private
 
 
 def test_an_interrupt_in_a_scopes_cancel_leaves_none_uncancelled(
@@ -291,8 +291,8 @@ def test_an_interrupt_in_a_scopes_cancel_leaves_none_uncancelled(
 ) -> None:
     """Tasks the tree does not hold too: the interrupt is raised once each
     is cancelled."""
-    scope = Scope(Plain(rt))
-    first, second = (scope.spawn(nest, Chan(None), 1) for _ in range(2))
+    scope = Scope(rt)
+    first, second = (held_outside_its_tree(rt, scope) for _ in range(2))
     cancel = Task.cancel
 
     def interrupted(self: Task, timeout: Any = None) -> Task:
@@ -317,9 +317,8 @@ def test_an_interrupt_in_a_scopes_cancel_of_its_tree_leaves_none_uncancelled(
     """The tasks the tree holds too: one whose cancel raises still lets the
     cancel reach those the tree does not hold."""
     scope = Scope(rt)
-    in_tree = scope.spawn(nest, Chan(None), 1)
-    # Private: held by the scope as it is, spawned outside its tree
-    outside = scope._hold(lambda name: rt.spawn(nest, Chan(None), 1, name=name), None)
+    in_tree = rt.spawn(nest, Chan(None), 1, scope=scope)
+    outside = held_outside_its_tree(rt, scope)
     cancel = _Runtime._cancel
 
     def interrupted(self: _Runtime, t: Any) -> None:
@@ -342,7 +341,7 @@ def test_a_kill_of_an_ended_owner_kills_its_tasks(rt: Runtime) -> None:
     entered, release = threading.Event(), threading.Event()
 
     def owner() -> Task:
-        return Scope(this_task()).spawn(stubborn, entered, release)
+        return rt.spawn(stubborn, entered, release, scope=Scope(this_task()))
 
     owning = rt.spawn(owner)
     try:
@@ -360,7 +359,7 @@ def test_a_scopes_cancel_gives_its_tasks_the_timeout_itself(rt: Runtime) -> None
     own gets its next()."""
     scope = Scope(rt)
     spawned: Chan[Task] = Chan(None)
-    first = scope.spawn(nest, spawned, 2)
+    first = rt.spawn(nest, spawned, 2, scope=scope)
     owned = spawned.recv(DUE)
     assert scope.alive()
     assert scope.cancel(Reduced(10.0)).join(DUE)
@@ -390,7 +389,7 @@ def test_leaving_the_block_keeps_a_cancel_given_in_it(
     monkeypatch.setattr(Scope, "join", lambda self, timeout=None: True)  # no wait
     try:
         with Scope(rt) as scope:
-            task = scope.spawn(stubborn, entered, release)
+            task = rt.spawn(stubborn, entered, release, scope=scope)
             assert entered.wait(DUE)
             scope.cancel(Flat(100.0))
             given = task._t.deadline  # Private
@@ -410,7 +409,7 @@ def test_leaving_the_block_keeps_the_owners_cancel(
 
     def owner() -> float:
         with Scope(this_task()) as scope:
-            task = scope.spawn(stubborn, entered, release)
+            task = rt.spawn(stubborn, entered, release, scope=scope)
             spawned.send(task)
             this_task().stop.wait(DUE)
         return task._t.deadline  # Private
@@ -436,7 +435,7 @@ def test_a_spawn_racing_the_last_task_of_an_ended_owner_is_cancelled(
 
     def owner() -> Scope:
         scope = Scope(this_task())
-        scope.spawn(stubborn, entered, release)
+        rt.spawn(stubborn, entered, release, scope=scope)
         return scope
 
     owning = rt.spawn(owner)
@@ -450,16 +449,16 @@ def test_a_spawn_racing_the_last_task_of_an_ended_owner_is_cancelled(
         assert wait_until(lambda: owning._t.held_in is None, DUE)  # Private
 
     monkeypatch.setattr(Scope, "_check_open", then_let_go)  # Private
-    late = scope.spawn(nest, Chan(None), 1)
+    late = rt.spawn(nest, Chan(None), 1, scope=scope)
     assert ended_on_its_stop(late)
 
 
 def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
     scope = Scope(rt)
-    first = scope.spawn(nest, Chan(None), 1)
+    first = rt.spawn(nest, Chan(None), 1, scope=scope)
     with pytest.raises(ValueError, match="0 or more"):
         scope.cancel(-1.0)
-    second = scope.spawn(nest, Chan(None), 1)  # still takes tasks
+    second = rt.spawn(nest, Chan(None), 1, scope=scope)  # still takes tasks
     assert scope.cancel().join(DUE)
     assert ended_on_its_stop(first) and ended_on_its_stop(second)
 
@@ -467,21 +466,21 @@ def test_a_scope_refusing_a_timeout_is_left_as_it_was(rt: Runtime) -> None:
 def test_a_scopes_kill_kills_every_task(rt: Runtime) -> None:
     entered, release = [threading.Event(), threading.Event()], threading.Event()
     scope = Scope(rt)
-    tasks = [scope.spawn(stubborn, each, release) for each in entered]
+    tasks = [rt.spawn(stubborn, each, release, scope=scope) for each in entered]
     try:
         assert all(each.wait(DUE) for each in entered)  # each call has begun
         assert scope.kill() is scope
         assert all(task.lost for task in tasks)  # threads: lost at once
         assert not scope.alive()
         with pytest.raises(StoppedError, match="scope was cancelled"):
-            scope.spawn(nest, Chan(None), 1)
+            rt.spawn(nest, Chan(None), 1, scope=scope)
     finally:
         release.set()
 
 
 def test_a_scopes_ajoin_waits_on_the_loop(rt: Runtime) -> None:
     scope = Scope(rt)
-    task = scope.spawn(nest, Chan(None), 1)
+    task = rt.spawn(nest, Chan(None), 1, scope=scope)
 
     async def joins() -> bool:
         return await scope.cancel().ajoin(DUE)
@@ -495,7 +494,7 @@ def test_a_scope_a_cancel_reached_takes_no_more_tasks(rt: Runtime) -> None:
 
     def owner() -> None:
         scope = Scope(this_task())
-        scope.spawn(nest, Chan(None), 1)
+        rt.spawn(nest, Chan(None), 1, scope=scope)
         scopes.send(scope)
         this_task().stop.wait(DUE)
 
@@ -503,6 +502,6 @@ def test_a_scope_a_cancel_reached_takes_no_more_tasks(rt: Runtime) -> None:
     scope = scopes.recv(DUE)
     owning.cancel().join(DUE)
     with pytest.raises(StoppedError, match="scope was cancelled"):
-        scope.spawn(nest, Chan(None), 1)
+        rt.spawn(nest, Chan(None), 1, scope=scope)
     with pytest.raises(StoppedError, match="scope was cancelled"):
-        Scope(scope).spawn(nest, Chan(None), 1)  # nested on it
+        rt.spawn(nest, Chan(None), 1, scope=Scope(scope))  # nested in it

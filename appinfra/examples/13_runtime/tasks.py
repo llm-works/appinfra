@@ -94,7 +94,7 @@ def error_group(lg: Logger, rt: Runtime) -> None:
         return host
 
     for host in hosts:
-        group.spawn(check, host, name=host, done=done)
+        rt.spawn(check, host, name=host, done=done, scope=group)
     first_error = None
     for _ in hosts:
         end = done.recv(timeout=5.0)
@@ -117,7 +117,7 @@ def cancellation_tree(lg: Logger, rt: Runtime) -> None:
     def parent() -> list[Task]:
         """Spawn three children it owns, then run until stopped."""
         with Scope(this_task()) as scope:
-            children = [scope.spawn(child) for _ in range(3)]
+            children = [this_task().spawn(child, scope=scope) for _ in range(3)]
             spawned.set()
             this_task().stop.wait()
         return children

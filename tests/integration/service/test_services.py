@@ -20,6 +20,7 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    Scope,
     StoppedError,
     StopSignal,
     Target,
@@ -271,7 +272,8 @@ def test_a_service_is_awaited_ready_in_a_coroutine(
 
 def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -> None:
     with Runtime(lg) as rt:
-        services = Services.start(Pool(rt, 3), Config(target=Target.LOCAL))
+        config = Config(target=Target.LOCAL)
+        services = Services.start(Pool(rt, 3), config, scope=Scope(rt))
         steps: Chan[str] = Chan(None)
         tasks = [services.spawn(Tier(lg, f"s{n}", steps)) for n in range(3)]
         tasks[0].wait_ready(DUE)
@@ -280,6 +282,26 @@ def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -
         tasks[0].cancel()
         tasks[2].wait_ready(DUE)
         assert services.cancel().join(DUE)
+
+
+def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
+    """The scope's cancel stops its services, and its join waits for them."""
+    with Runtime(lg) as rt:
+        scope = Scope(rt)
+        config = Config(target=Target.LOCAL)
+        services = Services.start(Pool(rt, 2), config, scope=scope)
+        service = services.spawn(Tier(lg, "svc", Chan[str](None)))
+        service.wait_ready(DUE)
+        assert services in scope.tasks
+        assert scope.cancel().join(DUE)
+        assert not services.alive() and not service.alive()
+
+
+def test_a_start_on_a_spawner_that_owns_nothing_needs_a_scope(rt: Runtime) -> None:
+    pool = Pool(rt, 1)
+    with pytest.raises(TypeError, match="needs scope="):
+        Services.start(pool, Config(target=Target.LOCAL))
+    assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
 
 
 def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
@@ -302,9 +324,10 @@ def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
         pool = Pool(rt, 2)  # the manager's slot, and its service's
         holders = [pool.spawn(held.wait) for _ in range(2)]  # set in the finally below
         started: Chan[Services] = Chan(1)
+        config = Config(target=Target.LOCAL)
         starter = threading.Thread(
             target=lambda: started.send(
-                Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
+                Services.start(pool, config, scope=Scope(rt), timeout=DUE)
             )
         )
         starter.start()
@@ -327,18 +350,19 @@ def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> N
     """Its manager is cancelled, not left pending for the slot."""
     held = threading.Event()
     with Runtime(lg) as rt:
-        pool = Pool(rt, 1)
+        pool, scope = Pool(rt, 1), Scope(rt)
+        config = Config(target=Target.LOCAL)
         holder = pool.spawn(held.wait, DUE)
         try:
             if given_up == "timeout":
                 # The slot is held, so the manager cannot run: no wait needed
                 with pytest.raises(TimeoutError):
-                    Services.start(pool, Config(target=Target.LOCAL), timeout=0)
+                    Services.start(pool, config, scope=scope, timeout=0)
             else:
                 stop = StopSignal()
                 stop.set()
                 with pytest.raises(StoppedError):
-                    Services.start(pool, Config(target=Target.LOCAL), stop=stop)
+                    Services.start(pool, config, scope=scope, stop=stop)
         finally:
             held.set()
         assert holder.join(DUE)
@@ -349,9 +373,10 @@ def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
     held = threading.Event()
     raised: Chan[BaseException | None] = Chan(1)
 
-    def start(pool: Pool) -> None:
+    def start(pool: Pool, scope: Scope) -> None:
+        config = Config(target=Target.LOCAL)
         try:
-            Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
+            Services.start(pool, config, scope=scope, timeout=DUE)
         except BaseException as e:
             raised.send(e)
         else:
@@ -360,7 +385,7 @@ def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
     with Runtime(lg) as rt:
         pool = Pool(rt, 1)
         holder = pool.spawn(held.wait)
-        starter = threading.Thread(target=start, args=(pool,))
+        starter = threading.Thread(target=start, args=(pool, Scope(rt)))
         starter.start()
         try:
             assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued

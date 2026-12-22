@@ -26,12 +26,14 @@ from typing import (
     Literal,
     Protocol,
     Self,
-    TypeVar,
     TypeVarTuple,
+    cast,
     final,
     overload,
     runtime_checkable,
 )
+
+from typing_extensions import TypeVar
 
 from ...log import Logger
 from ..chan import Chan, ClosedError, Promise
@@ -41,12 +43,13 @@ from ..chan.waiter import StopLike
 from ..errors import StoppedError
 from ..timeout import TimeoutPolicy
 from . import calls
-from .gate import ungated
 from .node import Branch, Node
 
 # TaskContext.call()'s result, and its function's arguments
 T = TypeVar("T")
 Ts = TypeVarTuple("Ts")
+# What a spawn returns: a Task, or one of its scope's task_type
+H = TypeVar("H", bound="Task", default="Task")
 
 
 class Target(enum.StrEnum):
@@ -59,7 +62,8 @@ class Target(enum.StrEnum):
 
 class Spawner(Protocol):
     """What can spawn tasks, and nothing else: a Runtime, this_task(), a
-    Scheduler, a Scope, a Pool or an After."""
+    Scheduler, a Pool or an After. It says where and when a task runs;
+    *scope*, whose it is."""
 
     def spawn(
         self,
@@ -69,9 +73,14 @@ class Spawner(Protocol):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Call *fn*(*args*) as a task; as Runtime.spawn()."""
         ...
+
+
+# What a task is bound to: the Scope it is in, or in none, what spawned it
+Holder = Spawner | Branch[Any]
 
 
 class Shutdown(Protocol):
@@ -92,12 +101,12 @@ class Shutdown(Protocol):
 
 @runtime_checkable
 class SpawnsFor(Spawner, Protocol):
-    """A Spawner a task's own spawn() goes through, which takes the task's
-    id: the runtimes, a Scope, a Scheduler, a Pool or an After."""
+    """A Spawner that makes the task itself, and takes its id: the runtimes
+    and a Scheduler."""
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -106,9 +115,18 @@ class SpawnsFor(Spawner, Protocol):
         derive_lg: str | None,
         task_id: int | None = None,
     ) -> Task:
-        """spawn(), for a task that spawns through *spawner*, with the id
-        *task_id*."""
+        """spawn(), for a task bound to *spawner*, with the id *task_id*."""
         ...
+
+
+def _spawn_in(scope: Branch[H] | None, on: SpawnsFor, call: tuple[Any, ...]) -> H:
+    """Have *on* spawn *call*, _spawn_for()'s arguments past its spawner, in
+    *scope*, or in none; TypeError for a *scope* that is no Scope."""
+    if scope is None:
+        return cast(H, on._spawn_for(on, *call))
+    if not isinstance(scope, Branch):
+        raise TypeError(f"scope must be a Scope, not {scope!r}")
+    return scope._spawn_on(on, call)
 
 
 # Has rt-io call a function, without waiting: IO.call_soon
@@ -134,9 +152,7 @@ class TaskContext:
     # not fields, set once by _Task.bind() before the launch, in a process
     # task's child too; None in a context made by hand. id too is set late,
     # for a Scheduler's job only, by _Task.known_as(), also before the launch
-    _spawner: Spawner | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
+    _spawner: Holder | None = field(default=None, init=False, repr=False, compare=False)
     _post: Post | None = field(default=None, init=False, repr=False, compare=False)
     # The task itself, weakly: for a Scope it owns; None in one made by hand
     _task: weakref.ReferenceType[_Task] | None = field(
@@ -151,36 +167,39 @@ class TaskContext:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Call *fn*(*args*) as a task on this task's runtime, as Runtime.spawn().
 
         The new task is a peer: this task's end or stop does not stop it. It
-        is in the Scope this task is in, if any. In a process task's child a
-        LOCAL task runs there and stops with the process task; a SCHED or
-        ISOLATED one is spawned by the main runtime, and runs on once the
-        child ends unless spawned through a Scope made there. With no target
-        it is the runtime config's default_target.
+        is in *scope*, or if None in the Scope this task is in, if any. In a
+        process task's child a LOCAL task runs there and stops with the process
+        task; a SCHED or ISOLATED one is spawned by the main runtime, and runs
+        on once the child ends unless it is in a Scope made there.
 
         Raises:
-            RuntimeError: In a context made by hand; and as Runtime.spawn(), or
-                as Scope.spawn() in a task of one, StoppedError too.
+            RuntimeError: In a context made by hand; and as Runtime.spawn().
             TypeError: In a process task's child, for a SCHED or ISOLATED
                 task whose function or arguments do not pickle.
             ValueError: For SCHED with no Scheduler to place it: the runtime
                 has no spawner, and this is not a Scheduler's worker.
         """
-        if self._spawner is None:
+        on = self._spawner
+        if on is None:
             raise RuntimeError("no runtime to spawn on: the context was made by hand")
-        # In a Scope's task: held by the scope, and no Pool under it bounds it
-        with ungated():
-            return self._spawner.spawn(
-                fn,
-                *args,
-                name=name,
-                done=done,
-                target=target,
-                derive_lg=derive_lg,
-            )
+        if isinstance(on, Branch):  # its scope: that one's runtime spawns
+            if scope is None:
+                scope = cast("Branch[H]", on)
+            on = cast(Spawner, on._on)
+        return on.spawn(
+            fn,
+            *args,
+            name=name,
+            done=done,
+            target=target,
+            derive_lg=derive_lg,
+            scope=scope,
+        )
 
     @overload
     def call(
@@ -917,9 +936,10 @@ class _Task(ABC):
         self.stopped = True
         self._end()
 
-    def bind(self, spawner: Spawner, post: Post) -> None:
-        """Make *spawner* what this_task().spawn() spawns through, and *post*
-        the call_soon of the runtime's rt-io; before the launch."""
+    def bind(self, spawner: Holder, post: Post) -> None:
+        """Make *spawner*, its scope if it is in one, what this_task().spawn()
+        spawns through, and *post* the call_soon of the runtime's rt-io;
+        before the launch."""
         running = self._context.run(_running)
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "_spawner", spawner)
@@ -933,7 +953,7 @@ class _Task(ABC):
         assert running is not None, "set in __init__"
         object.__setattr__(running.context, "id", task_id)
 
-    def spawner(self) -> Spawner | None:
+    def spawner(self) -> Holder | None:
         """What this_task().spawn() spawns through in the task: what bind() set;
         from any thread, the task's call running in its context or not."""
         # Read, not entered: a thread may be running in the context

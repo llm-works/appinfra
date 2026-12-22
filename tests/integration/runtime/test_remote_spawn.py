@@ -538,13 +538,15 @@ def leaves_an_async_remote_task(said: Chan[str]) -> None:
 
 def leaves_a_remote_task_it_owns(up: Chan[None], said: Chan[bool]) -> None:
     """Returns with a remote task of a Scope made here still running."""
-    Scope(this_task()).spawn(says_if_told, up, said, target=Target.SCHED)
+    me = this_task()
+    me.spawn(says_if_told, up, said, target=Target.SCHED, scope=Scope(me))
     up.recv(DUE)
 
 
 def dies_with_a_remote_task(up: Chan[None], said: Chan[bool]) -> None:
     """Exits, nothing unwound, once a remote task of a Scope made here runs."""
-    Scope(this_task()).spawn(says_if_told, up, said, target=Target.SCHED)
+    me = this_task()
+    me.spawn(says_if_told, up, said, target=Target.SCHED, scope=Scope(me))
     up.recv(DUE)
     os._exit(1)
 
@@ -552,8 +554,9 @@ def dies_with_a_remote_task(up: Chan[None], said: Chan[bool]) -> None:
 def leaves_its_scope_once_the_link_ends(up: Chan[None], gate: Chan[None]) -> str:
     """Leaves a Scope, no timeout, that owns a remote task deaf to its stop,
     once this process's link has ended as its parent's death ends it."""
-    with Scope(this_task()) as scope:
-        scope.spawn(deaf_until_let_go, up, gate, target=Target.SCHED)
+    me = this_task()
+    with Scope(me) as scope:
+        me.spawn(deaf_until_let_go, up, gate, target=Target.SCHED, scope=scope)
         up.recv(DUE)
         controls = _Child.controls
         assert controls is not None
@@ -658,10 +661,11 @@ def task_type_of_a_module_made_here() -> type[Task]:
 
 def member_spawns_what_the_main_cannot_hold(done: Chan[TaskDone]) -> None:
     """A process task of a Scope in the main process: spawn a task here with
-    *done*, through a Scope whose task_type the main process cannot import,
+    *done*, in a Scope whose task_type the main process cannot import,
     and wait for it: refused there, it is stopped."""
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
-    scope.spawn(told_to_stop, Chan[None](None), done=done).join(DUE)
+    call = (told_to_stop, Chan[None](None))
+    this_task().spawn(*call, done=done, scope=scope).join(DUE)
 
 
 def member_dies_with_what_the_main_cannot_hold(
@@ -673,7 +677,8 @@ def member_dies_with_what_the_main_cannot_hold(
     to the main process, comes back after the join it asked first."""
     up: Chan[None] = Chan(None)
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
-    task = scope.spawn(deaf_until_let_go, up, Chan[None](None), done=done)
+    call = (deaf_until_let_go, up, Chan[None](None))
+    task = this_task().spawn(*call, done=done, scope=scope)
     up.recv(DUE)
     ids.send(task.id)
     os._exit(1)
@@ -681,10 +686,11 @@ def member_dies_with_what_the_main_cannot_hold(
 
 def member_spawns_what_the_main_cannot_hold_with_no_done() -> bool:
     """A process task of a Scope in the main process: spawn a task here with no
-    done, through a Scope whose task_type the main process cannot import; what
+    done, in a Scope whose task_type the main process cannot import; what
     it returned once refused there and stopped."""
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
-    result: bool = scope.spawn(told_to_stop, Chan[None](None)).wait(DUE)
+    task = this_task().spawn(told_to_stop, Chan[None](None), scope=scope)
+    result: bool = task.wait(DUE)
     return result
 
 
@@ -696,7 +702,7 @@ def member_loses_what_the_main_cannot_hold(
     kill it, say whether it is lost, and stay until *bye*."""
     up: Chan[None] = Chan(None)
     scope = Scope(this_task(), task_type=task_type_of_a_module_made_here())
-    task = scope.spawn(deaf_until_let_go, up, gate, done=done)
+    task = this_task().spawn(deaf_until_let_go, up, gate, done=done, scope=scope)
     up.recv(DUE)
     said.send(task.kill().join(DUE) and task.lost)
     bye.recv(DUE)
@@ -759,8 +765,9 @@ def member_spawns_a_remote_task(up: Chan[None], ids: Chan[int]) -> None:
 def scopes_a_remote_task(up: Chan[None]) -> tuple[bool, bool]:
     """Whether a remote task of its Scope had ended as the block was left,
     and what it returned."""
-    with Scope(this_task()) as scope:
-        remote = scope.spawn(told_to_stop, up, target=Target.SCHED)
+    me = this_task()
+    with Scope(me) as scope:
+        remote = me.spawn(told_to_stop, up, target=Target.SCHED, scope=scope)
         up.recv(DUE)
     return not remote.alive(), remote.wait(0)
 
@@ -1046,7 +1053,8 @@ class TestWhatDoesNotCross:
 
     def test_a_join_past_a_frame_keeps_no_receiver(self, rt: Runtime) -> None:
         with Scope(rt) as scope:
-            t = scope.spawn(holds_after_a_join_past_a_frame, target=Target.ISOLATED)
+            fn = holds_after_a_join_past_a_frame
+            t = rt.spawn(fn, target=Target.ISOLATED, scope=scope)
             assert t.wait(DUE) == ("ValueError", 0)
 
     def test_a_spawn_never_sent_keeps_no_chan_of_its_arguments(
@@ -1142,7 +1150,8 @@ class TestOnceItsProcessEnds:
         up: Chan[None] = Chan(None)
         ids: Chan[int] = Chan(None)
         scope = Scope(rt)
-        scope.spawn(member_spawns_a_remote_task, up, ids, target=Target.ISOLATED)
+        call = (member_spawns_a_remote_task, up, ids)
+        rt.spawn(*call, target=Target.ISOLATED, scope=scope)
         up.recv(DUE)
         remote_id = ids.recv(DUE)
         remote = scope.task(remote_id)
@@ -1212,7 +1221,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_spawns_a_local_task_with_a_done, gate, done)
-            member = scope.spawn(*call, target=Target.ISOLATED)
+            member = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
             gate.send(None)
             end = done.recv(DUE)
             assert (end.result, end.error) == ("let go", None)
@@ -1226,7 +1235,7 @@ class TestADoneOfAnotherProcess:
             Scope(rt) as scope,
         ):
             call = (member_spawns_what_fails_after_its_join, done)
-            member = scope.spawn(*call, target=Target.ISOLATED)
+            member = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
             assert member.wait(DUE) == "LoggerExistsError"
         assert len(done) == 0
 
@@ -1238,7 +1247,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_waits_for_a_local_failure_with_a_done, done)
-            assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) == []
+            assert rt.spawn(*call, target=Target.ISOLATED, scope=scope).wait(DUE) == []
             error = done.recv(DUE).error
             assert isinstance(error, ValueError)
             [note] = error.__notes__
@@ -1254,7 +1263,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_spawns_what_returns_what_does_not_cross, done, how)
-            scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
+            rt.spawn(*call, target=Target.ISOLATED, scope=scope).wait(DUE)
             end = done.recv(DUE)
             assert end.result is None
             assert isinstance(end.error, RuntimeError)
@@ -1267,7 +1276,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_spawns_what_the_main_cannot_hold, done)
-            scope.spawn(*call, target=Target.ISOLATED).wait(DUE)
+            rt.spawn(*call, target=Target.ISOLATED, scope=scope).wait(DUE)
             end = done.recv(DUE)
             assert (end.result, end.error) == (True, None)
 
@@ -1284,7 +1293,7 @@ class TestADoneOfAnotherProcess:
             Scope(rt) as scope,
         ):
             call = (member_dies_with_what_the_main_cannot_hold, ids, done)
-            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+            assert rt.spawn(*call, target=Target.ISOLATED, scope=scope).join(DUE)
         assert len(done) == 1
         end = done.recv(0)
         assert end.task_id == ids.recv(0)
@@ -1300,7 +1309,9 @@ class TestADoneOfAnotherProcess:
         lg.addHandler(records)
         with Runtime(lg, local_config()) as rt, Scope(rt) as scope:
             call = (member_spawns_what_the_main_cannot_hold_with_no_done,)
-            assert scope.spawn(*call, target=Target.ISOLATED).wait(DUE) is True
+            assert (
+                rt.spawn(*call, target=Target.ISOLATED, scope=scope).wait(DUE) is True
+            )
         messages = [r.getMessage() for r in records.records]
         assert "task stopped: its scope cannot hold it" in messages
         assert "io callback failed" not in messages
@@ -1315,7 +1326,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_loses_what_the_main_cannot_hold, gate, said, bye, done)
-            member = scope.spawn(*call, target=Target.ISOLATED)
+            member = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
             assert said.recv(DUE) is True
             assert isinstance(done.recv(DUE).error, TaskLostError)
             gate.send(None)
@@ -1337,7 +1348,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_holds_a_deaf_local_task, up, gate, ids, bye, done)
-            member = scope.spawn(*call, target=Target.ISOLATED)
+            member = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
             up.recv(DUE)
             task = scope.task(ids.recv(DUE))
             assert task is not None
@@ -1359,7 +1370,7 @@ class TestADoneOfAnotherProcess:
         done: Chan[TaskDone] = Chan(None)
         with Scope(rt) as scope:
             call = (member_dies_with_a_local_task_with_a_done, up, ids, done)
-            assert scope.spawn(*call, target=Target.ISOLATED).join(DUE)
+            assert rt.spawn(*call, target=Target.ISOLATED, scope=scope).join(DUE)
             end = done.recv(DUE)
             assert end.task_id == ids.recv(DUE)
             assert isinstance(end.error, StoppedError)
@@ -1397,13 +1408,8 @@ class TestALostRemoteTask:
         up: Chan[None] = Chan(None)
         ids: Chan[int] = Chan(None)
         scope = Scope(rt)
-        asker = scope.spawn(
-            waits_out_a_kill_in_the_main_process,
-            up,
-            ids,
-            Chan(None),
-            target=Target.ISOLATED,
-        )
+        call = (waits_out_a_kill_in_the_main_process, up, ids, Chan[None](None))
+        asker = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
         up.recv(DUE)
         remote_id = ids.recv(DUE)
         remote = scope.task(remote_id)

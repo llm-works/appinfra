@@ -6,21 +6,20 @@ gate before it is launched, as a Pool and an After do."""
 
 from __future__ import annotations
 
-import contextlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.gate import gated_spawn, ungated
-from .core.task import Spawner, SpawnsFor, Target, Task, TaskContext, TaskDone
+from .core.gate import gated_spawn
+from .core.node import Branch
+from .core.task import H, Spawner, Target, Task, TaskDone
 
 
 class Gated(ABC):
     """A spawner in front of *spawner*: each task spawned through it passes
     its gate, _gate(), before it is launched. The task is the spawner's,
-    returned unchanged. A Scope on it reaches through it to the spawner, and
-    holds what its tasks spawn through this_task()."""
+    returned unchanged. It owns nothing: whose a task is, its scope= says."""
 
     def __init__(self, spawner: Spawner) -> None:
         """A gate in front of *spawner*."""
@@ -39,7 +38,8 @@ class Gated(ABC):
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Spawn *fn*(*args*) on the spawner, as its spawn() does; the task
         runs once it passes the gate.
 
@@ -50,35 +50,12 @@ class Gated(ABC):
         return gated_spawn(
             self._gate,
             lambda: self._spawner.spawn(
-                fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
+                fn,
+                *args,
+                name=name,
+                done=done,
+                target=target,
+                derive_lg=derive_lg,
+                scope=scope,
             ),
         )
-
-    def _spawn_for(
-        self,
-        spawner: Spawner,
-        fn: Callable[..., Any],
-        args: tuple[Any, ...],
-        name: str | None,
-        done: Chan[TaskDone] | None,
-        target: Target | None,
-        derive_lg: str | None,
-        task_id: int | None = None,
-    ) -> Task:
-        """spawn(), for a task whose this_task() spawns through *spawner*: a
-        Scope on this. The rest: as SpawnsFor._spawn_for()."""
-        on, from_task = self._spawner, False
-        if isinstance(on, TaskContext) and on._spawner is not None:
-            on, from_task = on._spawner, True
-        call = (fn, args, name, done, target, derive_lg, task_id)
-
-        def spawn() -> Task:
-            # Through this_task(), no gate of a Gated under the scope on it
-            with ungated() if from_task else contextlib.nullcontext():
-                if isinstance(on, SpawnsFor):
-                    return on._spawn_for(spawner, *call)
-                return on.spawn(
-                    fn, *args, name=name, done=done, target=target, derive_lg=derive_lg
-                )
-
-        return gated_spawn(self._gate, spawn)  # this one's gate

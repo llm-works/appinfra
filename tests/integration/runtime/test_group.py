@@ -376,8 +376,8 @@ class TestFailure:
         with pytest.raises(ValueError, match="refused"):
             Group(Refusing()).spawn(double, 1)  # type: ignore[arg-type]
 
-    def test_a_stopped_caller_stops_a_group_on_its_scope(self, rt: Runtime) -> None:
-        """On a Scope of the calling task, the caller owns the tasks: a
+    def test_a_stopped_caller_stops_a_group_in_its_scope(self, rt: Runtime) -> None:
+        """In a Scope of the calling task, the caller owns the tasks: a
         stop of the caller reaches them. The wait gives what they end with:
         here a member's own StoppedError."""
         started = threading.Event()
@@ -389,8 +389,8 @@ class TestFailure:
             raise StoppedError("stopped")
 
         def caller() -> None:
-            g = Group(Scope(this_task()))
-            g.spawn(parked)
+            g = Group(this_task())
+            g.spawn(parked, scope=Scope(this_task()))
             try:
                 g.wait(timeout=DUE)
             except BaseException as e:
@@ -439,8 +439,8 @@ class TestFailure:
             return "stopped"
 
         def caller() -> list[str]:
-            g = Group(Scope(this_task()))
-            g.spawn(returns_on_stop)
+            g = Group(this_task())
+            g.spawn(returns_on_stop, scope=Scope(this_task()))
             return g.wait(timeout=DUE)
 
         task = rt.spawn(caller)

@@ -39,7 +39,17 @@ from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .node import Branch, Member, Node, add, levels, owned, remove
 from .shutdown import STAGE_TIMEOUT, _joined, _left
-from .task import Spawner, Target, Task, TaskDone, TaskKind, _in_task, _Task
+from .task import (
+    H,
+    Holder,
+    Target,
+    Task,
+    TaskDone,
+    TaskKind,
+    _in_task,
+    _spawn_in,
+    _Task,
+)
 from .thread import _ThreadTask
 
 # The thread that stops the tasks of a runtime that failed (_fail())
@@ -130,7 +140,8 @@ class _Runtime:
         done: Chan[TaskDone] | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Call *fn*(*args*) as a task, where *target* says.
 
         Args:
@@ -141,19 +152,22 @@ class _Runtime:
                 process: arguments and outcome are pickled. None is the
                 runtime config's default_target.
             derive_lg: Suffix of a logger of the task's own, as this_task().lg.
+            scope: The Scope the task belongs to: stopped and waited for with
+                it, and of its task_type. None is none.
 
         Raises:
             NotRunningError: If the runtime is not running; a RuntimeError.
             RuntimeError: In a process forked while a runtime ran.
+            StoppedError: If *scope* takes no more tasks.
             TypeError: If *fn* is the spawner's to place and does not pickle.
             ValueError: For SCHED with no Scheduler to place it: the runtime
                 has no spawner, and this is not a Scheduler's worker.
         """
-        return self._spawn_for(self, fn, args, name, done, target, derive_lg)
+        return _spawn_in(scope, self, (fn, args, name, done, target, derive_lg))
 
     def _spawn_for(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -169,7 +183,7 @@ class _Runtime:
 
     def _spawn_as(
         self,
-        spawner: Spawner,
+        spawner: Holder,
         fn: Callable[..., Any],
         args: tuple[Any, ...],
         name: str | None,
@@ -202,7 +216,7 @@ class _Runtime:
         make: Callable[[Callable[[_Task], None], int, StopSignal], _Task],
         task_id: int | None,
         done: Chan[TaskDone] | None,
-        spawner: Spawner,
+        spawner: Holder,
     ) -> Task:
         """Take the task *make*(on_end, id, stop) makes among the runtime's,
         bound to *spawner*, and launch it, once it has passed the gates of the
@@ -252,7 +266,7 @@ class _Runtime:
         stop: StopSignal,
         target: Target,
         derive_lg: str | None,
-        spawner: Spawner,
+        spawner: Holder,
     ) -> _Task:
         """The task for *fn*: on the loop if it makes a coroutine, else on a
         thread. *spawner* is what its this_task() spawns through."""
@@ -275,7 +289,7 @@ class _Runtime:
             t.stop.set()
             raise
 
-    def _claim(self, spawner: Spawner) -> None:
+    def _claim(self, spawner: Holder) -> None:
         """Bind a Scope *spawner* to this runtime, under the lock, before a
         task is made: RuntimeError if it is another runtime's."""
         if not isinstance(spawner, Branch):

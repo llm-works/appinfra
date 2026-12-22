@@ -33,7 +33,7 @@ class Pool(Gated):
 
     def __init__(self, spawner: Spawner, limit: int) -> None:
         """A pool of *limit* slots in front of *spawner*: a Runtime,
-        this_task(), a Scheduler, a Scope, another Pool or an After.
+        this_task(), a Scheduler, another Pool or an After.
 
         Raises:
             TypeError: If *limit* is not an int; a bool is none.

@@ -63,8 +63,11 @@ with Runtime(lg) as rt:
 ### Spawning
 
 ```python
-t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)
+t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None, scope=None)
 ```
+
+What `spawn()` is called on says where and when the task runs; `scope=`, a [`Scope`](#scope), says
+whose it is: what it is stopped and waited for with. Every `spawn()` takes it.
 
 `target` says where the task runs:
 
@@ -164,7 +167,7 @@ if __name__ == "__main__":
   that one spawns every `SCHED` task, so that only a `LOCAL` one runs in the child, and an
   `ISOLATED` one is a process task of the runtime, in a worker too
 - such a task is a peer of the main process: it runs on once the child has ended, and the `Task`
-  in the child ends as stopped when the child stops. One spawned through a `Scope` made in the
+  in the child ends as stopped when the child stops. One spawned in a `Scope` made in the
   child is stopped by that scope, and by the end or the death of the child. If the process task
   is in a `Scope` of the main process, the new task is in it too
 - the result comes back pickled; an exception is raised with the child's traceback as a note
@@ -476,25 +479,29 @@ function the call is made; outside a task it raises `RuntimeError`.
 | `lg` | the task's logger: the runtime's own, shared by every task, or one derived with `derive_lg`; a `Scheduler`'s task logs below its worker, `<runtime lg>/worker-<id>` (see [Scheduler](#scheduler)) |
 | `stop` | the task's `StopSignal` |
 | `call(fn, *args, uninterrupted=False)` | awaited in an async task: calls *fn* as part of this task, a plain function on a thread, an async one in the task itself (see [Calling either kind](#calling-either-kind)) |
-| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` on `this_task()` is cancelled with this task, also once it has ended, and waited for as the scope's `with` block is left. In a task of a `Scope`, the new task is in that [scope](#scope) too. In a process task's child it spawns a `LOCAL` task on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `SCHED` or `ISOLATED` task is spawned from the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned through a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a `SCHED` task, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
+| `spawn()` | spawns a task on the runtime this one runs on, as `Runtime.spawn()`: the new task is a peer, which this task's end or stop does not stop. One spawned in a `Scope` this task owns, `scope=Scope(this_task())`, is cancelled with this task, also once it has ended, and waited for as the scope's `with` block is left. With no `scope=`, the new task of a task in a `Scope` is in that [scope](#scope) too. In a process task's child it spawns a `LOCAL` task on a runtime of the child's own, made on the first spawn: thread and async tasks, which stop with the process task and are waited for as its call ends. A `SCHED` or `ISOLATED` task is spawned from the main process by what spawned the process task (the runtime, or a `Scheduler` for its worker), and runs on once the child has ended unless spawned in a `Scope` made there (see [Processes](#processes)). On a runtime with [a spawner of its own](#the-runtimes-spawner), that one places a `SCHED` task, and the runtime spawns an `ISOLATED` one, whichever process asks for it |
 
 `TaskContext` exposes only `spawn()` of its runtime, never `cancel()`, `join()` or `start()`: a
 task cannot end the runtime it runs on through it. `Spawner` is the protocol a `Runtime`,
-`this_task()`, a `Scheduler`, a `Scope` and a `Pool` satisfy; code that only starts tasks takes a
-`Spawner`:
+`this_task()`, a `Scheduler`, a `Pool` and an `After` satisfy; code that only starts tasks takes a
+`Spawner`, and the `Scope` they are to be in:
 
 ```python
 from appinfra.runtime import Chan, Scope, Spawner, Task, this_task
 
 
-def start_workers(spawner: Spawner, jobs: Chan[int]) -> list[Task]:
-    return [spawner.spawn(worker, jobs, name=f"worker-{i}") for i in range(4)]
+def start_workers(
+    spawner: Spawner, jobs: Chan[int], scope: Scope | None = None
+) -> list[Task]:
+    return [
+        spawner.spawn(worker, jobs, name=f"worker-{i}", scope=scope) for i in range(4)
+    ]
 
 
 start_workers(rt, jobs)  # they stop with the runtime
 
 with Scope(this_task()) as scope:  # in a task: they stop with it
-    start_workers(scope, jobs)
+    start_workers(rt, jobs, scope)
     feed(jobs)  # the task's own work; leaving the block stops the workers
 ```
 
@@ -1017,8 +1024,7 @@ for another that needs one. Once every slot is held by such a task, none frees.
 - **`Pool`**: tasks that spawn into the pool they run in, and wait for what they spawned, need a
   limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
   What they spawned stays pending for good otherwise. What a task spawns through `this_task()`
-  takes no slot, also in a `Scope` on the pool: only a spawn handed to the pool, or to the
-  scope by name, `scope.spawn()`, does
+  takes no slot, whatever its `scope=`: only a spawn on the pool does
 - **`Scheduler`**: a task that waits for a task it spawned there
   [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Three waits,
   of which the first two keep the slot, need more slots than there are tasks in them at once:
@@ -1370,10 +1376,10 @@ c.send(answer_to(request))
 ## Group
 
 `Group(spawner, limit=None, *, name=None)` runs tasks together and waits for them together, at
-most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Scope`, a
-`Pool` or an `After`; each task is the spawner's own, and stops as one. For a stop of the calling
-task to stop them, give the group a scope of that task: `with Scope(this_task()) as scope:`, then
-`Group(scope)`.
+most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an
+`After`; each task is the spawner's own, and stops as one. For a stop of the calling task to stop
+them, spawn them in a scope of that task: `with Scope(this_task()) as scope:`, then
+`g.spawn(lookup, name, scope=scope)`.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -1386,15 +1392,15 @@ def versions_of(names: list[str]) -> list[str]:
     return g.wait(timeout=30.0)  # results in spawn order
 ```
 
-- `spawn(fn, *args, name=None, target=None, derive_lg=None)` adds a task and returns its
-  `Task` at once, in any thread or coroutine; while `limit` tasks run, the task is pending until
+- `spawn(fn, *args, name=None, target=None, derive_lg=None, scope=None)` adds a task and returns
+  its `Task` at once, in any thread or coroutine; while `limit` tasks run, the task is pending until
   one ends, as in a [`Pool`](#pool)
 - `wait(timeout=None)` waits for every task and returns their results in spawn order; `await g`
   is the same in a coroutine, and `await asyncio.wait_for(g, timeout)` bounds it there: at the
   timeout it raises `TimeoutError`, and the tasks run on. A task spawned while it waits is
   waited for too, and a group that was waited for takes more tasks: a later wait gives every
   result again
-- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. On a
+- the wait joins the tasks, as `Task.wait()` does: a stop of the caller does not end it. In a
   `Scope` of `this_task()` that stop reaches the tasks, and the wait gives what they end with: a
   task that returns on its stop gives its result
 - the first task to fail cancels the others as it ends, not at `wait()`, which raises its error
@@ -1414,45 +1420,52 @@ launched, so a failure has cancelled what is pending before its slot launches th
 
 ## Scope
 
-`Scope(spawner, *, name=None, owner=None, task_type=Task)` holds tasks stopped together:
-`cancel(timeout)` stops every task still running, `join(timeout)` waits for each to end, and
-leaving its `with` block does both, `cancel().join()`. The spawner is a `Runtime`, `this_task()`,
-a `Scheduler`, a `Pool`, an `After` or another `Scope`. Its tasks can be of a class of their own
-(see [below](#tasks-of-a-class-of-their-own)).
-
-What a scope's task spawns through `this_task()` is in the scope too, and what that one spawns, at
-any depth. A spawn on the runtime itself, `rt.spawn()`, or through a `Pool` or a `Scheduler` made
-on it, is in no scope: that is how a task starts one that outlives the scope. A scope belongs to
-one root runtime, a `Runtime` with the runtimes its process tasks' children make, and its spawner
-is one of that runtime's: on a `Spawner` of the caller's own, whose tasks the runtime does not
-hold as the scope's, how a cancel reaches them is undefined, an owner's included. The tasks of a
-scope are not tied to each other: one that is cancelled, fails or ends leaves those it spawned
-running.
-
-A scope made on another, or on `this_task()` in a task of another, is nested in it: its tasks are
-the outer scope's as well, which stops them and waits for them. Cancelling the nested one leaves
-the outer scope's other tasks running.
-
-A scope with an owner is cancelled with it: a cancel or kill of the owner reaches every task of
-the scope, whichever task spawned it, a level down (see [A cancel's timeout](#a-cancels-timeout)).
-The owner's end alone stops none: an owner that returns while its scope holds tasks stays in the
-runtime's tree until they have ended, so a cancel of it still reaches them, and its `join()`
-returns at once. The owner is the task whose `this_task()` the scope is given, or the one passed
-as `owner=`: `Scope(sched, owner=this_task())`. A scope has one parent: `owner=` is refused with
-`ValueError` on a scope nested in another, or on `this_task()` of another task, also through a
-`Pool` or an `After`. A scope on a `Runtime` or a `Scheduler` with no `owner=` has none: its own
-`cancel()` stops its tasks together.
+`Scope(owner, *, name=None, task_type=Task)` holds tasks stopped together: `cancel(timeout)` stops
+every task still running, `join(timeout)` waits for each to end, and leaving its `with` block does
+both, `cancel().join()`. It says whose its tasks are, and nothing of where or when they run: a
+task is put in it by its spawn, on any spawner, with `scope=`. Its tasks can be of a class of
+their own (see [below](#tasks-of-a-class-of-their-own)).
 
 ```python
-from appinfra.runtime import Scope, this_task
+from appinfra.runtime import Pool, Scope, this_task
+
+pool = Pool(rt, limit=64)  # shared: at most 64 connections, whoever serves them
 
 
 def serve(listener: Listener) -> None:
     with Scope(this_task()) as scope:  # no connection outlives the server
         while not this_task().stop.is_set():
             conn = listener.accept()
-            scope.spawn(handle, conn, name=conn.peer)
+            pool.spawn(handle, conn, name=conn.peer, scope=scope)
 ```
+
+The owner is what the scope is stopped with:
+
+| Owner | The scope |
+|-------|-----------|
+| a `Runtime` | stops with the runtime, or by its own `cancel()` |
+| a task, `this_task()` | is cancelled with that task too |
+| another `Scope` | is nested in that one: its tasks are the outer scope's as well, which stops them and waits for them. Cancelling the nested one leaves the outer scope's other tasks running |
+
+Anything else raises `TypeError`: a `Pool`, an `After`, a `Group` and a `Scheduler` say where and
+when a task runs, and own none.
+
+A cancel or kill of the owning task reaches every task of the scope, whichever task spawned it, a
+level down (see [A cancel's timeout](#a-cancels-timeout)). The owner's end alone stops none: an
+owner that returns while its scope holds tasks stays in the runtime's tree until they have ended,
+so a cancel of it still reaches them, and its `join()` returns at once. A scope of `this_task()`
+in a task of another scope is nested in that one.
+
+What a scope's task spawns through `this_task()` with no `scope=` is in the scope too, and what
+that one spawns, at any depth; a `Pool`, an `After` or a `Group` on `this_task()` spawns as it
+does. A spawn on the runtime itself, `rt.spawn()`, or on a `Scheduler`, or through a `Pool` on
+either, is in no scope unless given one: that is how a task starts one that outlives the scope.
+The tasks of a scope are not tied to each other: one that is cancelled, fails or ends leaves those
+it spawned running.
+
+A scope belongs to one root runtime, a `Runtime` with the runtimes its process tasks' children
+make: a spawn on another runtime with it as `scope=` raises `RuntimeError`. A `Spawner` of the
+caller's own takes `scope=` as every spawner does, and hands it on.
 
 ### Tasks of a class of their own
 
@@ -1469,32 +1482,29 @@ class Job(Task):
     label: str = ""  # a field: a class attribute with its default
 
 
-jobs = Scope(rt, task_type=Job)  # on any spawner a scope takes
-job = jobs.spawn(render, path)  # a Job
+jobs = Scope(rt, task_type=Job)
+job = sched.spawn(render, path, scope=jobs)  # a Job, whatever spawns it
 job.label = "frame"
 job.wait(5.0)  # a Task as any: wait(), cancel(), kill(), join(), lost
 ```
 
-The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in.
-Through a `Pool`, `Scope(Pool(outer, 8))`, the two scopes each hold the task as an object of
-their own `task_type`, equal to the other's, with fields of its own; an inner scope whose
-`task_type` is `Task` holds, and its `spawn()` returns, the outer scope's object. What its tasks
-spawn through `this_task()` is of the class too, a task a process task's child asks the main
-runtime for included: in a worker or a process task's child, the handle `spawn()` returns there
-is of the class, as is the object the scope holds. Each process makes an object of its own, its
-fields at their defaults until a spawner in that process sets them. A child imports the class, so
-for a task of the scope that runs in another process (`SCHED`, `ISOLATED`, or any task of a
-`Scheduler`'s) the class is defined at module level: `spawn()` raises `TypeError` for one that is
-not, such as a class defined in a function, which a scope of `LOCAL` tasks takes. A class that
-pickles in the main process but that a child cannot import, such as one defined under
-`if __name__ == "__main__":`, is refused there instead: the `spawn()` in that child that needs it
-raises `TypeError`, and the child and its other tasks run on. A nested scope's tasks are of that
-scope's own `task_type`; one of `Task` hands out what a scope it reaches through a `Pool` makes,
-and plain `Task`s otherwise, in a child as in the main process. A scope made in a task of a scope
-that runs in another process, such as `Scope(this_task())`, is nested in that scope: the main
-process holds what it spawns as objects of its class too, so its class is defined at module
-level, whatever its tasks' target. The scope does not have to be cancelled: one left open holds
-its tasks as they run, and they stop with its owner's cancel or the runtime.
+The object `spawn()` returns is the one `tasks` holds, and so does every scope it is nested in,
+whatever the outer one's class: a scope's `task_type` is its own, and a nested one given none
+makes plain `Task`s. What its tasks spawn through `this_task()` is of the class too, a task a
+process task's child asks the main runtime for included: in a worker or a process task's child,
+the handle `spawn()` returns there is of the class, as is the object the scope holds. Each process
+makes an object of its own, its fields at their defaults until a spawner in that process sets
+them. A child imports the class, so for a task of the scope that runs in another process
+(`SCHED`, `ISOLATED`, or any task of a `Scheduler`'s) the class is defined at module level:
+`spawn()` raises `TypeError` for one that is not, such as a class defined in a function, which a
+scope of `LOCAL` tasks takes. A class that pickles in the main process but that a child cannot
+import, such as one defined under `if __name__ == "__main__":`, is refused there instead: the
+`spawn()` in that child that needs it raises `TypeError`, and the child and its other tasks run
+on. A scope made in a task of a scope that runs in another process, such as `Scope(this_task())`,
+is nested in that scope: the main process holds its tasks as objects of its class too, so its
+class is defined at module level, whatever its tasks' target. The scope does not have to be
+cancelled: one left open holds its tasks as they run, and they stop with its owner's cancel or the
+runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
@@ -1508,13 +1518,12 @@ another `Task` member or an attribute hook (`__setattr__`, `__getattribute__`, `
 mixin's included, is abstract, or declares `__slots__`, whose fields would have no default, raises
 `TypeError`.
 
-- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` spawns through the
-  spawner and returns its `Task`; it raises `StoppedError` once a cancel or kill has reached the
-  scope, its own or its owner's, or once its owner has ended with no task left in it. It waits for
-  nothing but, in a worker or a process task's child, the main process's answer (below), so a
-  spawn racing a cancel, or its owner's end, is either refused or its task is cancelled with it,
-  and waited for by a `join()`. In one of its tasks, `this_task().spawn()` is refused the same
-  way, which ends that task, cancelled, as stopped
+- a spawn in it raises `StoppedError` once a cancel or kill has reached the scope, its own or its
+  owner's, or once its owner has ended with no task left in it. It waits for nothing but, in a
+  worker or a process task's child, the main process's answer (below), so a spawn racing a cancel,
+  or its owner's end, is either refused or its task is cancelled with it, and waited for by a
+  `join()`. In one of its tasks, `this_task().spawn()` is refused the same way, which ends that
+  task, cancelled, as stopped
 - `name` is the name of each task spawned without one, also by the scope's tasks
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
   task in a `Scheduler` worker or a process task's child that spawns `LOCAL` has the main process
@@ -1527,19 +1536,18 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   rather than refused, or killed once the scope is killed, and `join()` waits for it too. A
   `Scheduler` made in a scope is in it as one task: what its own process and workers spawn for
   themselves is not
-- a scope made in a process task's child, or in a worker, holds the tasks spawned through it there,
+- a scope made in a process task's child, or in a worker, holds the tasks spawned in it there,
   those the main runtime spawns for it included
-- a `Pool` bounds a scope from in front of it, `Pool(scope, 8).spawn(handle, conn)`, or from below
-  it, `Scope(pool)`, where one pool can bound several scopes. A task past the limit is in the
-  scope as it is spawned, pending; a cancel reaches it with the rest, the latest first, and it
-  ends without waiting for a slot, whoever holds the slots. Either way the pool bounds what is
-  handed to it: what the tasks spawn through `this_task()` is in the scope, and takes no slot. A
-  `scope.spawn()` from one of its tasks goes through the pool, as from anywhere
+- the tasks of one scope may be spawned through a `Pool`, and one pool may bound the tasks of
+  several scopes. A task past the limit is in its scope as it is spawned, pending; a cancel
+  reaches it with the rest, the latest first, and it ends without waiting for a slot, whoever
+  holds the slots. The pool bounds what is spawned on it: what the tasks spawn through
+  `this_task()` is in the scope, and takes no slot
 - a `join()` from one of the scope's own tasks raises `RuntimeError`: a task cannot wait for
   itself
 - `tasks` are those still running, in spawn order. A task is dropped as it ends, so a scope keeps
   nothing of work that keeps coming. `task(task_id)` is the one of that id among them, `None` if
-  it is not, found without a scan: a task a process task's child spawned through the scope, say,
+  it is not, found without a scan: a task a process task's child spawned in the scope, say,
   known to the main process by its id
 - `cancel(timeout=None)` takes no more tasks and cancels every task still running, as
   `Task.cancel(timeout)` does: the scope is no level of its own, so its tasks get `timeout`
@@ -1550,9 +1558,8 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   `True` once all have, `False` with the rest left in `tasks`. `await ajoin()` is the same in a
   coroutine. It joins as `Task.join()` does: the caller's own stop does not cut it short.
   `alive()` is `True` while a task still runs
-- a cancel first waits for a spawn under way to return. It is the spawner's own `spawn()`, which
-  returns at once, or, in a worker or a process task's child, once the main process holds the
-  task
+- a cancel first waits for a spawn in the scope under way to return, which it does at once, or,
+  in a worker or a process task's child, once the main process holds the task
 - leaving the `with` block is `cancel().join()`: the config's `stop_timeout` bounds it, then the
   kill and `kill_timeout`. A cancel that reached the scope first, a `cancel(t)` in the block or
   its owner's, sets the deadline instead, longer or shorter; `cancel(0)` kills at once. Leaving
@@ -1568,9 +1575,9 @@ for tasks that live as long as their owner, each on its own.
 ## Pool
 
 `Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`,
-a `Scheduler`, a `Scope`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the
-tasks spawned through it run at once. It runs nothing itself: each task is the spawner's own,
-returned unchanged, and `name`, `done`, `target` and `derive_lg` go to the spawner as given. A
+a `Scheduler`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the tasks
+spawned through it run at once. It runs nothing itself: each task is the spawner's own, returned
+unchanged, and `name`, `done`, `target`, `derive_lg` and `scope` go to the spawner as given. A
 `Spawner` of the caller's own has one of these spawn the task within its `spawn()` call, on the
 calling thread: for one that spawns on another thread, `spawn()` raises `RuntimeError` once the
 spawner has returned, and cancels the task it launched there, which no slot bounds; the same for
@@ -1584,11 +1591,11 @@ tasks = [pool.spawn(fetch, url) for url in urls]  # 8 run, the rest are pending
 pages = [task.wait(timeout=30.0) for task in tasks]
 ```
 
-- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` has the spawner spawn
-  the task, as its own `spawn()` does, and never waits, in any thread or coroutine. While
-  `limit` tasks run, the task is pending: made and registered with the runtime, launched in
-  spawn order as a slot frees. It is [placed](#the-task-handle) once launched: `wait_accepted()`
-  waits for its slot
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None, scope=None)` has the
+  spawner spawn the task, as its own `spawn()` does, and never waits, in any thread or
+  coroutine. While `limit` tasks run, the task is pending: made and registered with the runtime,
+  launched in spawn order as a slot frees. It is [placed](#the-task-handle) once launched:
+  `wait_accepted()` waits for its slot
 - a pending task that is cancelled or killed ends without its call and without waiting for a
   slot, and so does one the runtime's `cancel()` or `kill()` stops: a thread or process task
   before the call returns, a loop, remote or scheduler task on its next loop or io turn. It takes
@@ -1598,7 +1605,8 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   before the task is registered
 - the pool bounds the task it spawns, not what that one spawns: `this_task().spawn()` in it
   goes to its spawner directly
-- one pool bounds several [scopes](#scope) as the spawner of each, `Scope(pool)`
+- the pool owns no task: one pool bounds the tasks of several [scopes](#scope), each spawned with
+  its `scope=`, and a cancel of one scope gives its slots to the others' tasks
 - the pending tasks are held in memory, as many as are spawned: nothing slows the caller. For
   backpressure, wait for each task's slot before spawning the next, `task.wait_accepted()`, or
   `await task.accepted` in a coroutine: the caller then runs at most one task ahead of the limit.
@@ -1636,9 +1644,9 @@ task = After(rt, go).spawn(serve, port)  # pending
 go.settle(None)  # launched
 ```
 
-- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` has the spawner spawn
-  the task, as its own `spawn()` does, and never waits. The task is the spawner's, returned
-  unchanged: of a `Scope`'s `task_type` behind it, and held by that scope while pending
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None, scope=None)` has the
+  spawner spawn the task, as its own `spawn()` does, and never waits. The task is the spawner's,
+  returned unchanged, and in its `scope` while pending
 - one `After` gates every task spawned through it on the same promise; a promise settled already
   launches the task at once
 - a pending task that is cancelled or killed ends at once, without its call, and lets go of the
@@ -1648,8 +1656,8 @@ go.settle(None)  # launched
   there, of any target
 - the gate is passed before a `Pool`'s behind it: a pending task takes no slot until it is
   launched
-- a `Scope` on an `After`, `Scope(After(spawner, promise))`, holds what its tasks spawn through
-  `this_task()`, as one on a `Pool` does; that passes no gate
+- the gate is for the task spawned through it: what that one spawns through `this_task()` passes
+  none
 
 ## Scheduler
 
@@ -1679,14 +1687,14 @@ if __name__ == "__main__":
 A runtime from [`Factory`](#configuration) starts with one of its own: `Factory(lg).runtime()`
 spawns what is given no target on it, as `rt.spawner`.
 
-- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` takes
+- `spawn(fn, *args, name=None, done=None, target=None, derive_lg=None, scope=None)` takes
   `Runtime.spawn()`'s arguments and returns a `Task` at once, a task of the scheduling
   runtime: `wait()`, `await`, `done=` as any. Its target is `Target.SCHED` unless told
   otherwise: the policy picks its worker. `Target.LOCAL` raises `ValueError`, as the scheduler
   runs nothing in the scheduling process: `rt.spawn()` runs a task there. The task's logger with
   `derive_lg` is `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any
-  task, it is a peer of the task that spawned it and runs on past it. A task in
-  `Scope(sched, owner=this_task())` stops with the task that owns the scope. Its `cancel()` ends
+  task, it is a peer of the task that spawned it and runs on past it; one spawned with
+  `scope=Scope(this_task())` stops with the task that owns the scope. Its `cancel()` ends
   the `Task` at once if no worker has it yet (queued, or `Target.ISOLATED` with its worker still
   starting): its function never runs. Otherwise it tells the worker to stop the call, and the
   `Task` ends once the call has, with what the function did: its result, its error, or
@@ -1746,8 +1754,8 @@ spawns what is given no target on it, as `rt.spawner`.
   ended the last of them. `sched.kill()` kills its workers too; `join()` and `alive()`
   are a task's. It is a task of its runtime and stops with it
   (`Runtime.cancel()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
-  of that `Scope`, which stops and waits for it as for any of its tasks. The scope spawns on
-  the same runtime, itself or nested in one that does: any other raises `ValueError`. Once
+  of that `Scope`, which stops and waits for it as for any of its tasks. The scope is one of
+  the same runtime: any other raises `ValueError`. Once
   stopped, `spawn()` raises `NotRunningError`, with what the scheduler failed with as its cause,
   and its workers are told to stop. A task no
   worker has yet fails with `StoppedError`: its function never runs. A running one is told to
@@ -1948,7 +1956,7 @@ turns on the scheduler's decisions alone.
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
 | `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
-| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Scope` or a `Pool` |
+| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an `After` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
 | `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
@@ -1963,7 +1971,7 @@ turns on the scheduler's decisions alone.
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
-| `Scope` | tasks stopped together, with their owner's cancel too: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
+| `Scope` | tasks stopped together, with their owner's cancel too, each spawned with it as `scope=`: `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each level down, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |

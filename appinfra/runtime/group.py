@@ -14,7 +14,8 @@ from typing import Any
 
 from .chan.deadline import deadline_in, time_left
 from .core.gate import gated_spawn
-from .core.task import Spawner, Target, Task
+from .core.node import Branch
+from .core.task import H, Spawner, Target, Task
 from .pool import Pool
 
 
@@ -24,7 +25,7 @@ class Group:
     at once, as through a Pool: spawn() never waits. The first task to fail
     cancels the others, and the wait raises its error once all have ended.
 
-    Each task is the spawner's own, returned by spawn(): on a Scope of
+    Each task is the spawner's own, returned by spawn(): in a Scope of
     this_task(), a stop of the calling task stops them. A group keeps its
     tasks until it is dropped: it is for a batch; a Pool, which keeps nothing,
     for a stream.
@@ -39,9 +40,9 @@ class Group:
     def __init__(
         self, spawner: Spawner, limit: int | None = None, *, name: str | None = None
     ) -> None:
-        """A group on *spawner* (a Runtime, this_task(), a Scheduler, a Scope, a
-        Pool or an After); *limit* None is no limit, *name* the default name of
-        its tasks."""
+        """A group on *spawner* (a Runtime, this_task(), a Scheduler, a Pool
+        or an After); *limit* None is no limit, *name* the default name of its
+        tasks."""
         self._spawner = spawner if limit is None else Pool(spawner, limit)
         self._name = name
         self._lock = threading.Lock()  # guards the two below
@@ -55,7 +56,8 @@ class Group:
         name: str | None = None,
         target: Target | None = None,
         derive_lg: str | None = None,
-    ) -> Task:
+        scope: Branch[H] | None = None,
+    ) -> H:
         """Spawn *fn*(*args*) in the group; with a limit, it runs once it has
         a slot.
 
@@ -75,6 +77,7 @@ class Group:
                 name=name or self._name,
                 target=target,
                 derive_lg=derive_lg,
+                scope=scope,
             ),
         )
 
@@ -85,7 +88,7 @@ class Group:
 
     def wait(self, timeout: float | None = None) -> list[Any]:
         """Wait up to *timeout* seconds for every task to end. As Task.wait(),
-        it does not watch the caller's stop: on a Scope of this_task() that
+        it does not watch the caller's stop: in a Scope of this_task() that
         stop reaches the tasks, and the wait gives what they end with.
 
         Returns:

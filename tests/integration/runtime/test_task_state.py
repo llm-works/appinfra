@@ -157,8 +157,8 @@ def test_a_handle_not_told_the_outcome_reads_ended(rt: Runtime) -> None:
     """A worker's own task, held in a scope here: its outcome stays there."""
     gate: Chan[None] = Chan(None)
     sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
-    with Scope(sched) as scope:
-        scope.spawn(spawns_one_here, gate).wait(DUE)
+    with Scope(rt) as scope:
+        sched.spawn(spawns_one_here, gate, scope=scope).wait(DUE)
         assert wait_until(lambda: len(scope.tasks) == 1, DUE)
         (joined,) = scope.tasks
         gate.send(None)
@@ -174,7 +174,8 @@ def test_a_stop_set_through_another_process_shows_there_as_the_end(
     ask: Chan[None] = Chan(None)
     said: Chan[str] = Chan(None)
     with Scope(rt) as scope:
-        asker = scope.spawn(reads_its_handle, gate, ask, said, target=Target.ISOLATED)
+        call = (reads_its_handle, gate, ask, said)
+        asker = rt.spawn(*call, target=Target.ISOLATED, scope=scope)
         assert said.recv(timeout=DUE) == "RUNNING"
         assert wait_until(lambda: len(scope.tasks) == 2, DUE)
         (task,) = [held for held in scope.tasks if held != asker]
