@@ -85,6 +85,21 @@ async def test_a_started_server_reports_the_address_it_bound() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_startup_before_a_finite_deadline_serves() -> None:
+    """A deadline still ahead leaves the startup its time: not taken as passed."""
+    serving = AsyncMock()
+    deadline = time.monotonic() + 60.0
+    server = WatchedServer(
+        uvicorn.Config(app=MagicMock()), MagicMock(), serving, deadline
+    )
+
+    with patch.object(uvicorn.Server, "startup", new=_started):
+        await server.startup()
+
+    serving.assert_awaited_once_with((("127.0.0.1", 8123),))
+
+
+@pytest.mark.asyncio
 async def test_each_socket_is_reported_with_its_own_port() -> None:
     serving = AsyncMock()
     server = WatchedServer(uvicorn.Config(app=MagicMock()), MagicMock(), serving, DUE)

@@ -95,6 +95,23 @@ def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> 
     assert child.held == {"is_alive": True, "kill": True}
 
 
+@pytest.mark.parametrize(
+    "pid", [MagicMock(), 0, 1, 4321], ids=["mock", "zero", "one", "unrelated"]
+)
+def test_a_group_is_killed_only_for_a_real_child_leading_one(
+    monkeypatch: pytest.MonkeyPatch, pid: Any
+) -> None:
+    """A mock's pid is 1 as an int: killpg(1) would reach every process the
+    user may signal. A process not started here is sent its own kill()."""
+    killpg = MagicMock()
+    monkeypatch.setattr(process_module.os, "killpg", killpg)
+    child = MagicMock(pid=pid)
+    child.is_alive.return_value = True
+    process_module._kill(child, own_group=True)
+    killpg.assert_not_called()
+    child.kill.assert_called_once()
+
+
 def test_an_interrupt_as_its_stop_is_set_still_kills_the_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

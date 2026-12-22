@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import multiprocessing as mp
 import os
@@ -13,6 +14,7 @@ import queue
 import select
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -51,6 +53,7 @@ from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
 from tests.helpers.rt_io import as_rt_io, running_io
 from tests.helpers.runtime import local_config
+from tests.helpers.wait import wait_until
 
 # Seconds a frame or a call expected now may take: the failure path
 DUE = 10.0
@@ -129,6 +132,27 @@ def ignores_everything(started: Any = None) -> None:
     if started is not None:
         started.set()
     threading.Event().wait()
+
+
+def starts_a_subprocess(pids: Any) -> None:
+    """Starts a subprocess and sends its pid on *pids*, then ignores its stop
+    as ignores_everything() does: only a kill ends it."""
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    pids.put(sleeper.pid)
+    ignores_everything()
+
+
+def gone(pid: int) -> bool:
+    """True once *pid* has ended, within 30 s."""
+
+    def ended() -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    return wait_until(ended, 30.0)
 
 
 def holds_its_argument(_: Any) -> None:
@@ -457,6 +481,20 @@ class TestKill:
             task.wait(0)
         assert task.process.detail().exitcode == -signal.SIGKILL
         del started  # freed here: the error caught keeps this frame in a cycle
+
+    def test_a_kill_ends_what_the_child_started_too(self, rt: Runtime) -> None:
+        """The child leads its group: a kill reaches the processes it started,
+        which no terminal's Ctrl-C reaches any more."""
+        pids = rt.process_context.Queue()
+        task = rt.spawn(starts_a_subprocess, pids, target=Target.ISOLATED)
+        pid = pids.get(timeout=30.0)
+        try:
+            assert task.kill().join(30.0)
+            assert gone(pid)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        del pids
 
     def test_an_interrupt_in_a_with_blocks_stop_kills_the_child(
         self, monkeypatch: pytest.MonkeyPatch

@@ -317,7 +317,7 @@ Where many services run at once:
 A `Services` is its services' supervisor: a service spawned with a `RestartPolicy` is run again
 once its run ends, as the policy says. Each run is a `ServiceTask` of its own, under the service's
 name, on the service's target, starting again as any spawn does: once those it depends on are
-ready, with a start deadline of its own. The name is the service's identity across its runs, held
+ready, taking as long as its start takes. The name is the service's identity across its runs, held
 while a restart is due: a spawn under it meanwhile is refused with `DuplicateServiceError`.
 
 ```python

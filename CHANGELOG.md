@@ -197,8 +197,9 @@ For API stability guarantees and deprecation policy, see
   once it has no restart left, instead of returning.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has `start_timeout`
-  (`with_start_timeout()`, default 30 s) to serve or fails, counted as a failure, and a
-  run lost after its kill is not restarted.
+  (`with_start_timeout()`, default 30 s) for uvicorn's startup, lifespan included, or fails,
+  counted as a failure; a run lost after its kill is not restarted. A `Lazy` factory that
+  blocks while the app is built is bounded on the first run only, by `start_subprocess()`.
 - **Breaking:** the FastAPI server's app is built from the `ServerBuilder` calls, recorded and
   replayed in the subprocess; `Server` takes `steps=` instead of `adapter=`, and `FastAPIAdapter`
   and its Definition classes are removed. A handler that cannot be pickled fails

@@ -54,7 +54,7 @@ class Uvicorn(Service):
         from .watched_server import WatchedServer
 
         config = self._config
-        deadline = time.monotonic() + config.start_timeout  # the whole start's
+        deadline = time.monotonic() + config.start_timeout  # checked as uvicorn starts
         setup_subprocess_logging(config.log_file, log_level=config.uvicorn.log_level)
         ipc = (
             None
