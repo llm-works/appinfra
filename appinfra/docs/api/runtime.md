@@ -67,7 +67,8 @@ t = rt.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None, scope
 ```
 
 What `spawn()` is called on says where and when the task runs; `scope=`, a [`Scope`](#scope), says
-whose it is: what it is stopped and waited for with. Every `spawn()` takes it.
+whose it is: what it is stopped and waited for with. Every spawner's `spawn()` takes it, and
+`scope.spawn(fn)` is short for the `spawn()` of the scope's owner with it.
 
 `target` says where the task runs:
 
@@ -1379,7 +1380,7 @@ c.send(answer_to(request))
 most `limit` at once. The spawner is a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an
 `After`; each task is the spawner's own, and stops as one. For a stop of the calling task to stop
 them, spawn them in a scope of that task: `with Scope(this_task()) as scope:`, then
-`g.spawn(lookup, name, scope=scope)`.
+`g.spawn(lookup, name, scope=scope)`; `scope.spawn()` adds nothing to the group.
 
 ```python
 from appinfra.runtime import Group, this_task
@@ -1422,9 +1423,8 @@ launched, so a failure has cancelled what is pending before its slot launches th
 
 `Scope(owner, *, name=None, task_type=Task)` holds tasks stopped together: `cancel(timeout)` stops
 every task still running, `join(timeout)` waits for each to end, and leaving its `with` block does
-both, `cancel().join()`. It says whose its tasks are, and nothing of where or when they run: a
-task is put in it by its spawn, on any spawner, with `scope=`. Its tasks can be of a class of
-their own (see [below](#tasks-of-a-class-of-their-own)).
+both, `cancel().join()`. It says whose its tasks are, and nothing of where or when they run. Its
+tasks can be of a class of their own (see [below](#tasks-of-a-class-of-their-own)).
 
 ```python
 from appinfra.runtime import Pool, Scope, this_task
@@ -1434,10 +1434,22 @@ pool = Pool(rt, limit=64)  # shared: at most 64 connections, whoever serves them
 
 def serve(listener: Listener) -> None:
     with Scope(this_task()) as scope:  # no connection outlives the server
+        scope.spawn(report, listener)  # where the server's own spawns run
         while not this_task().stop.is_set():
             conn = listener.accept()
-            pool.spawn(handle, conn, name=conn.peer, scope=scope)
+            pool.spawn(handle, conn, name=conn.peer, scope=scope)  # past the pool
 ```
+
+A task is put in the scope by its spawn:
+
+- `scope.spawn(fn, *args, name=None, done=None, target=None, derive_lg=None)` is its owner's
+  `spawn()` with the scope as `scope=`, and nothing more: `Scope(this_task()).spawn(fn)` is
+  `this_task().spawn(fn, scope=scope)`. It goes through no `Pool`, `After` or `Scheduler` object,
+  so no pool bounds the task
+- `spawner.spawn(fn, *args, scope=scope)` puts a task of any other spawner in it
+
+A scope is not a `Spawner`: a `Pool`, an `After`, a `Group` and `Services.start()` raise
+`TypeError` for one. They take the spawner to go through, and the scope as `scope=`.
 
 The owner is what the scope is stopped with:
 
@@ -1755,7 +1767,7 @@ spawns what is given no target on it, as `rt.spawner`.
   are a task's. It is a task of its runtime and stops with it
   (`Runtime.cancel()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope is one of
-  the same runtime: any other raises `ValueError`. Once
+  the same runtime: any other raises `RuntimeError`, as at a spawn. Once
   stopped, `spawn()` raises `NotRunningError`, with what the scheduler failed with as its cause,
   and its workers are told to stop. A task no
   worker has yet fails with `StoppedError`: its function never runs. A running one is told to
@@ -1971,7 +1983,7 @@ turns on the scheduler's decisions alone.
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
-| `Scope` | tasks stopped together, with their owner's cancel too, each spawned with it as `scope=`: `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
+| `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each level down, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own |
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |

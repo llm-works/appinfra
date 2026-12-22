@@ -124,9 +124,24 @@ def _spawn_in(scope: Branch[H] | None, on: SpawnsFor, call: tuple[Any, ...]) -> 
     *scope*, or in none; TypeError for a *scope* that is no Scope."""
     if scope is None:
         return cast(H, on._spawn_for(on, *call))
+    return _checked_scope(scope)._spawn_on(on, call)
+
+
+def _checked_scope(scope: Branch[H]) -> Branch[H]:
+    """*scope*, given as a scope=; TypeError if it is no Scope."""
     if not isinstance(scope, Branch):
         raise TypeError(f"scope must be a Scope, not {scope!r}")
-    return scope._spawn_on(on, call)
+    return scope
+
+
+def _checked_spawner(on: Spawner) -> Spawner:
+    """*on*, for a gate or a Group to spawn through; TypeError for a Scope."""
+    if isinstance(on, Branch):
+        raise TypeError(
+            "a Scope says whose a task is, not where it runs: give the spawner "
+            "to go through, and the Scope as scope= of the spawn"
+        )
+    return on
 
 
 # Has rt-io call a function, without waiting: IO.call_soon

@@ -24,7 +24,16 @@ from ..core.callables import _async_callable, _check_has_result
 from ..core.node import Branch
 from ..core.runtime import Runtime
 from ..core.sent import InScope
-from ..core.task import H, Holder, Target, Task, TaskDone, TaskKind, _spawn_in
+from ..core.task import (
+    H,
+    Holder,
+    Target,
+    Task,
+    TaskDone,
+    TaskKind,
+    _checked_scope,
+    _spawn_in,
+)
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
@@ -87,11 +96,13 @@ class Scheduler(Task):
         each task and outcome crosses to it and back.
 
         Raises:
-            ValueError: If *scope* is another runtime's; or for a *kind* that
-                is not a TaskKind.
+            RuntimeError: If *scope* is another runtime's.
+            TypeError: If *scope* is no Scope.
+            ValueError: For a *kind* that is not a TaskKind.
         """
-        if scope is not None and scope._on is not rt:
-            raise ValueError("a Scheduler's scope belongs to its own runtime")
+        # As its spawn would refuse it, but before anything is made
+        if scope is not None and _checked_scope(scope)._on is not rt:
+            raise RuntimeError("the scope belongs to another runtime")
         self._runtime = rt
         self._policy = policy
         self._job_ids = itertools.count(1)

@@ -95,9 +95,9 @@ For API stability guarantees and deprecation policy, see
   value, read and waited on by any number of readers), `Chan.call()` (sends a request and
   waits for its answer, a `ChanReply` answered without waiting, also across processes),
   `Correlator` for request and reply over a caller's transport, `Group` (tasks waited for
-  together, at most so many at once), `Scope` (tasks stopped together, each spawned with it as
-  `scope=`, on any spawner, and the tasks those spawn: `cancel()`, `kill()`, `join()`; a cancel
-  of its owner, a task or another `Scope`, reaches them), `Promise` (a
+  together, at most so many at once), `Scope` (tasks stopped together, each spawned by its
+  `spawn()`, or on any spawner with it as `scope=`, and the tasks those spawn: `cancel()`,
+  `kill()`, `join()`; a cancel of its owner, a task or another `Scope`, reaches them), `Promise` (a
   value settled one time and waited for by any number of callers, across processes as a `Chan`,
   and a `select()` case as `ChanRecv(promise)`),
   `Pool` (a gate in

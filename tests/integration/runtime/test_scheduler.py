@@ -1942,10 +1942,15 @@ class TestStop:
         other = Runtime(rt.lg, local_config())
         other.start()
         try:
-            with pytest.raises(ValueError, match="belongs to its own runtime"):
+            with pytest.raises(RuntimeError, match="belongs to another runtime"):
                 Scheduler(rt, SchedulerPolicy(min_workers=0), scope=Scope(other))
         finally:
             other.cancel(DUE).join()
+
+    def test_no_other_thing_is_taken_for_its_scope(self, rt: Runtime) -> None:
+        no_scope: Any = rt
+        with pytest.raises(TypeError, match="scope must be a Scope"):
+            Scheduler(rt, SchedulerPolicy(min_workers=0), scope=no_scope)
 
     def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
         with Scope(rt) as outer:

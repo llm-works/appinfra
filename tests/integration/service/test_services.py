@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -302,6 +303,15 @@ def test_a_start_on_a_spawner_that_owns_nothing_needs_a_scope(rt: Runtime) -> No
     with pytest.raises(TypeError, match="needs scope="):
         Services.start(pool, Config(target=Target.LOCAL))
     assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["alone", "as scope= too"])
+def test_a_start_on_a_scope_is_refused(rt: Runtime, given: bool) -> None:
+    scope: Any = Scope(rt)
+    with pytest.raises(TypeError, match="a Scope as scope="):
+        Services.start(
+            scope, Config(target=Target.LOCAL), scope=scope if given else None
+        )
 
 
 def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:

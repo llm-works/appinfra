@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import sys
 import threading
 import weakref
@@ -705,6 +706,77 @@ class TestOwner:
         assert entered.recv(DUE)
         owning.cancel()
         assert job.wait(DUE) is True  # it saw its stop
+
+
+class TestSpawn:
+    """scope.spawn() is its owner's spawn() with the scope as scope=."""
+
+    @pytest.mark.parametrize("of", ["runtime", "task", "scope", "scope of a task"])
+    def test_a_task_is_in_the_scope_whatever_owns_it(
+        self, rt: Runtime, of: str
+    ) -> None:
+        owning, context = an_owner(rt)
+        outer = Scope(context if of == "scope of a task" else rt)
+        owners: dict[str, Any] = {"runtime": rt, "task": context}
+        scope = Scope(owners.get(of, outer), task_type=Job)
+        entered = threading.Event()
+        job = scope.spawn(parked, entered)
+        assert entered.wait(DUE)
+        assert type(job) is Job and scope.tasks == (job,)
+        assert outer.tasks == ((job,) if of.startswith("scope") else ())
+        (owning if "task" in of else scope).cancel()
+        assert job.wait(DUE) is True
+
+    def test_its_options_are_the_spawns(self, spawning_rt: Runtime) -> None:
+        done: Chan[TaskDone] = Chan(1)
+        with Scope(spawning_rt, name="scope's") as scope:
+            task = scope.spawn(
+                in_task, name="own", done=done, target=Target.SCHED, derive_lg="sub"
+            )
+            name, lg_name, pid = task.wait(DUE)
+            assert (task.name, name, done.recv(DUE).name) == ("own", "own", "own")
+            assert lg_name.endswith("sub") and pid != os.getpid()
+            assert scope.spawn(in_task).name == "scope's"
+
+    def test_in_a_process_task(self, rt: Runtime) -> None:
+        task = rt.spawn(spawned_by_a_scope_in_a_child, target=Target.ISOLATED)
+        assert task.wait(DUE) == (True, True)
+
+    def test_once_cancelled_it_is_refused(self, rt: Runtime) -> None:
+        scope = Scope(rt).cancel()
+        with pytest.raises(StoppedError, match="the scope was cancelled"):
+            scope.spawn(fails)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda scope: Pool(scope, 1),
+            lambda scope: After(scope, Promise()),
+            lambda scope: Group(scope),
+            lambda scope: Group(scope, 1),
+        ],
+        ids=["Pool", "After", "Group", "Group with a limit"],
+    )
+    def test_nothing_goes_in_front_of_a_scope(self, rt: Runtime, make: Any) -> None:
+        with pytest.raises(TypeError, match="as scope= of the spawn"):
+            make(Scope(rt))
+
+
+def in_task() -> tuple[str, str, int]:
+    """The task's name, its logger's and its process."""
+    return this_task().name, this_task().lg.name, os.getpid()
+
+
+def spawned_by_a_scope_in_a_child() -> tuple[bool, bool]:
+    """In a process task: whether a scope there holds what it spawns, in the
+    child and in a process of its own, and ends it."""
+    entered: Chan[bool] = Chan(None)
+    with Scope(this_task()) as scope:
+        here = scope.spawn(parked_on, entered, target=Target.LOCAL)
+        apart = scope.spawn(parked_on, entered, target=Target.ISOLATED)
+        assert entered.recv(DUE) and entered.recv(DUE)
+        kept = scope.tasks == (here, apart)
+    return kept, not (here.alive() or apart.alive())
 
 
 def chain(spawned: Chan[Task], depth: int) -> bool:

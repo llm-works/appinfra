@@ -268,7 +268,7 @@ class Crawler(Service):
     def run(self) -> None:
         with Scope(this_task()) as fetchers:  # stopped with the service
             for url in self._urls:
-                this_task().spawn(fetch, url, scope=fetchers)
+                fetchers.spawn(fetch, url)
             self.stopping.wait()
         # leaving the block stopped them and waited for each, before finalize()
 ```

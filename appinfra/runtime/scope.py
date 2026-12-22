@@ -16,6 +16,7 @@ from typing import Any, Generic, Self, cast
 
 from typing_extensions import TypeVar
 
+from .chan import Chan
 from .chan.deadline import check_valid, deadline_in, time_left
 from .chan.waiter import check_off_io
 from .core.base import _Runtime, run_each
@@ -26,8 +27,10 @@ from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     Spawner,
     SpawnsFor,
+    Target,
     Task,
     TaskContext,
+    TaskDone,
     _running,
     _spawned_as,
     _Task,
@@ -43,14 +46,16 @@ class Scope(Branch[T], Generic[T]):
     join() waits for each to end; leaving its ``with`` block does both, the
     cancel's deadline bounding the wait.
 
-    It says whose its tasks are, not where they run: a spawn with ``scope=``
-    puts its task in it. What one of its tasks spawns through this_task() is in
-    the scope too, and a task's failure stays with it. Owned by a task, a
-    cancel or kill of that one reaches every task of the scope, a level down,
-    also once it has ended; its end alone stops none. See docs/api/runtime.md.
+    It says whose its tasks are, not where they run: spawn() is its owner's,
+    and any other spawner's puts a task in it with ``scope=``. What one of its
+    tasks spawns through this_task() is in the scope too, and a task's failure
+    stays with it. Owned by a task, a cancel or kill of that one reaches every
+    task of the scope, a level down, also once it has ended; its end alone
+    stops none. See docs/api/runtime.md.
 
     Example:
         with Scope(this_task()) as scope:
+            scope.spawn(watch, listener)
             for conn in listener:
                 pool.spawn(serve, conn, scope=scope)
     """
@@ -142,6 +147,34 @@ class Scope(Branch[T], Generic[T]):
         with self._lock:
             task = self._live.get(task_id)
         return task if task is not None and task.alive() else None
+
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+        target: Target | None = None,
+        derive_lg: str | None = None,
+    ) -> T:
+        """Call *fn*(*args*) as a task in the scope: its owner's spawn(), the
+        scope as its scope=. Through no Pool or other spawner: that one's own
+        spawn() takes the scope.
+
+        Raises:
+            StoppedError: If the scope takes no more tasks; else as
+                Runtime.spawn().
+        """
+        spawned = self._on.spawn(  # its runtime: the same as through the owner
+            fn,
+            *args,
+            name=name,
+            done=done,
+            target=target,
+            derive_lg=derive_lg,
+            scope=self,
+        )
+        return cast(T, spawned)
 
     def _spawn_on(
         self, on: SpawnsFor, call: tuple[Any, ...], holder: object | None = None

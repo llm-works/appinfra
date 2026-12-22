@@ -15,7 +15,7 @@ from typing import Any
 from .chan.deadline import deadline_in, time_left
 from .core.gate import gated_spawn
 from .core.node import Branch
-from .core.task import H, Spawner, Target, Task
+from .core.task import H, Spawner, Target, Task, _checked_spawner
 from .pool import Pool
 
 
@@ -43,7 +43,8 @@ class Group:
         """A group on *spawner* (a Runtime, this_task(), a Scheduler, a Pool
         or an After); *limit* None is no limit, *name* the default name of its
         tasks."""
-        self._spawner = spawner if limit is None else Pool(spawner, limit)
+        on = _checked_spawner(spawner)
+        self._spawner = on if limit is None else Pool(on, limit)
         self._name = name
         self._lock = threading.Lock()  # guards the two below
         self._tasks: list[Task] = []

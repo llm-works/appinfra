@@ -13,7 +13,7 @@ from typing import Any
 from .chan import Chan
 from .core.gate import gated_spawn
 from .core.node import Branch
-from .core.task import H, Spawner, Target, Task, TaskDone
+from .core.task import H, Spawner, Target, Task, TaskDone, _checked_spawner
 
 
 class Gated(ABC):
@@ -22,8 +22,8 @@ class Gated(ABC):
     returned unchanged. It owns nothing: whose a task is, its scope= says."""
 
     def __init__(self, spawner: Spawner) -> None:
-        """A gate in front of *spawner*."""
-        self._spawner = spawner
+        """A gate in front of *spawner*; TypeError for a Scope."""
+        self._spawner = _checked_spawner(spawner)
 
     @abstractmethod
     def _gate(self, task: Task, go: Callable[[], None]) -> None:
