@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import appinfra.service
-from appinfra.runtime import Chan, ChanReply, TaskDone
+from appinfra.runtime import Chan, ChanReply, StopSignal, TaskDone
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -207,7 +207,7 @@ class TestLoop:
         scope.spawned(3)
         successor = Run()
         inbox.send(told(3, "db", (), successor))
-        _take(book, done, inbox, 0.0)  # the end, chosen first by select
+        _take(book, done, inbox, 0.0, StopSignal())  # the end, chosen first by select
         assert api.refusal is None
         ready(book, 3, successor)
         assert api.let_go
@@ -221,7 +221,7 @@ class TestLoop:
         db.ready.settle(None)
         inbox.send(Ready(1))
         scope.spawned(3)
-        _take(book, scope.end(3), inbox, 0.0)  # another task's end
+        _take(book, scope.end(3), inbox, 0.0, StopSignal())  # another task's end
         assert api.let_go
 
 
@@ -510,6 +510,20 @@ def answered(reply: ChanReply[None]) -> bool:
     return True
 
 
+class StopsAsDrained:
+    """An inbox holding one message, whose stop is set as it is drained: as
+    a cancel landing after the manager checked its stop."""
+
+    def __init__(self, stop: StopSignal, msg: Message) -> None:
+        self._stop, self._left = stop, [msg]
+
+    def recv(self, timeout: float) -> Message:
+        if not self._left:
+            raise TimeoutError
+        self._stop.set()
+        return self._left.pop()
+
+
 class TestEnding:
     def tiers(self, book: Book, scope: FakeScope) -> None:
         """db (1), api (2) on db, web (3) on api and db: all ready."""
@@ -579,6 +593,28 @@ class TestEnding:
         book.stop_restarts()
         assert answered(ending(book, 1))
         assert not answered(ending(book, 2))  # api: web runs on
+
+    def test_one_removed_while_held_finalizes_at_once(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        self.tiers(book, scope)
+        book.stop_restarts()
+        db = ending(book, 1)
+        assert not answered(db)
+        book.remove(Remove("db", 2.0, ChanReply()))
+        assert answered(db)
+
+    def test_one_asking_as_the_stop_lands_mid_drain_is_held(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """The stop set after the manager last looked: looked at again per message."""
+        self.tiers(book, scope)
+        stop = StopSignal()
+        db: ChanReply[None] = ChanReply()
+        inbox = StopsAsDrained(stop, Finalizing(1, db))
+        scope.spawned(4)
+        _take(book, scope.end(4), inbox, 0.0, stop)  # type: ignore[arg-type]
+        assert not answered(db)
 
     def test_a_manager_closing_lets_those_waiting_finalize(
         self, book: Book, scope: FakeScope

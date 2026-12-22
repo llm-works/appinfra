@@ -49,7 +49,7 @@ def manage(
     try:
         _serve(book, inbox, ends, stop)
         book.stop_restarts()
-        _end(book, inbox, ends)
+        _end(book, inbox, ends, stop)
     finally:
         inbox.close()
         _drain(inbox)
@@ -73,33 +73,45 @@ def _serve(
             continue
         except StoppedError:
             return
-        if stop.is_set():  # set before any service's: one stopped by it waits
-            book.stop_restarts()
-        _take(book, value, inbox, time.monotonic())
+        _take(book, value, inbox, time.monotonic(), stop)
 
 
-def _end(book: Book, inbox: Chan[Message], ends: Chan[TaskDone]) -> None:
+def _end(
+    book: Book, inbox: Chan[Message], ends: Chan[TaskDone], stop: StopSignal
+) -> None:
     """Take messages and ends until every run taken has ended."""
     cases = (ChanRecv(inbox), ChanRecv(ends))
     while book.running():
         _, value = select(*cases)
-        _take(book, value, inbox, time.monotonic())
+        _take(book, value, inbox, time.monotonic(), stop)
 
 
 def _take(
-    book: Book, value: Message | TaskDone, inbox: Chan[Message], now: float
+    book: Book,
+    value: Message | TaskDone,
+    inbox: Chan[Message],
+    now: float,
+    stop: StopSignal,
 ) -> None:
     """Take *value*, a message or an end, into *book*."""
     if isinstance(value, TaskDone):
         # The messages buffered first: the task's own were sent before it ended
         while True:
             try:
-                _take_message(book, inbox.recv(timeout=0), now)
+                _take_one(book, inbox.recv(timeout=0), now, stop)
             except TimeoutError:
                 break
         book.ended(value)
     else:
-        _take_message(book, value, now)
+        _take_one(book, value, now, stop)
+
+
+def _take_one(book: Book, msg: Message, now: float, stop: StopSignal) -> None:
+    """Take *msg*, the stop looked at first: set before any service's, so a
+    run it stopped, asking to finalize, is held."""
+    if stop.is_set():
+        book.stop_restarts()
+    _take_message(book, msg, now)
 
 
 def _take_message(book: Book, msg: Message, now: float) -> None:

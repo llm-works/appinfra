@@ -304,8 +304,8 @@ seconds and `None` take the config's `kill_timeout`. Plain seconds and `None` ta
 `stop_share` as their share too. A task killed at its deadline has its
 policy's `kill_timeout` to end before it is lost. `Reduced` splits a level's share as the level
 above splits its own, so a task that overruns is lost, at the latest, as `share` of its owner's
-timeout is up, whatever the two numbers are: an owner that waits for it and then ends is neither
-killed nor lost.
+timeout is up, whatever its timeout and `kill_timeout` are. Its owner keeps the rest of its own
+timeout, `(1 - share)` of it, to end after that; at `share` 1 it keeps none.
 
 ```python
 from appinfra.runtime import Flat

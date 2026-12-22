@@ -204,6 +204,11 @@ from the stop on nothing serves them: what a dependent's stop or `finalize()` do
 a dependency's `run()`. What the order guarantees is that a dependency has not finalized yet, so
 what its `setup()` made is still there for its dependents' `finalize()`.
 
+The order holds while the services end within the cancel's timeout. All of them share its
+deadline: a service that overruns it is lost, and so are those held for it. Each of them then
+finalizes, if it can, on a thread nothing waits for, as the ends come in. Their `finalize()`
+calls may overlap, and may still run after `services.join()` returns.
+
 ```
 web depends on api, api on db; all three are told to stop at once
 
@@ -215,14 +220,16 @@ db:  finalizes once api has ended
 The cancel's timeout bounds the stop, and the runtime does the kills: the services have what a
 task's scope gets of the timeout (its policy's `next()`), and the `Services` task the rest. A
 cancel given no timeout has the runtime's `stop_timeout`: at the defaults, the services get
-2.9 s to end and 0.6 s more before they are lost. `services.cancel(30.0)`, `rt.cancel(30.0)` or
-a longer `stop_timeout` in the runtime's config gives them more. A service killed counts as
-ended, and those it depended on go on.
+2.9 s to end. Past that they are killed: a `Service` on a thread is lost at once, since nothing
+can interrupt it; an `AsyncService` or an `ISOLATED` service gets 0.6 s more to end.
+`services.cancel(30.0)`, `rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config
+gives them more. A service killed counts as ended, and those it depended on go on.
 
-A kill is `Task.kill()`: a service on a thread that ignores its stop cannot be ended, and its
-task is lost its cancel's `kill_timeout` after the kill (the 0.6 s above), with a warning. The
-cancel reaches what else is in the scope too: a spawn the manager had not taken yet, and tasks
-the services spawned through `this_task()`.
+A kill is `Task.kill()`. A `Service` on a thread that ignores its stop cannot be ended: its task
+is lost at the kill, with a warning, and its thread is left running. An `AsyncService` is
+interrupted where it awaits, and an `ISOLATED` one is sent SIGKILL: each has the cancel's
+`kill_timeout` to end before it is lost. The cancel reaches what else is in the scope too: a
+spawn the manager had not taken yet, and tasks the services spawned through `this_task()`.
 
 ## Tasks a service spawns
 

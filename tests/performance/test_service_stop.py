@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 from appinfra.runtime import TaskDone
 from appinfra.service.book import Book
-from appinfra.service.messages import Finalizing, Started
+from appinfra.service.messages import Finalizing, Ready, Started
 from tests.helpers.book import Run, told
 from tests.helpers.perf import times_under
 
@@ -50,6 +50,8 @@ def book_of(scope: Scope) -> Book:
         depends_on = ("svc-1",) if task_id > 1 else ()
         book.spawned(told(task_id, f"svc-{task_id}", depends_on, Run()), 0.0)
         book.started(Started(task_id), 0.0)
+        if task_id == 1:
+            book.ready(Ready(1))  # lets each dependent go at its spawn
     return book
 
 

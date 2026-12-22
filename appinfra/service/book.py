@@ -204,7 +204,11 @@ class Book:
         Task.cancel(*msg.timeout*) does, or drop its restart."""
         holder = self._names.get(msg.name)
         if holder is not None:  # its task may have ended, its end yet to come
-            self._runs[holder].removed = True
+            run = self._runs[holder]
+            run.removed = True
+            if run.ending is not None:  # held already: cut loose now
+                run.ending.answer(None)
+                run.ending = None
             task = self._scope.task(holder)
             if task is not None:
                 task.cancel(msg.timeout)
