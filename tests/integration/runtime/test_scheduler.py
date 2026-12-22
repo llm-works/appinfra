@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import math
 import os
 import re
 import threading
@@ -1715,7 +1716,7 @@ class TestStop:
             sched.spawn(spins, report, target=Target.ISOLATED)  # on a worker of its own
             drain(report, 2)
             assert len(sched.load().workers) == 2
-            sched.cancel()
+            sched.cancel(math.inf)  # no kill: the one that spins stays until the exit
             assert returning.wait(DUE) is True
             until(lambda: len(sched.load().workers) == 1)
 

@@ -11,6 +11,7 @@ import contextlib
 import dataclasses
 import math
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -27,10 +28,14 @@ from appinfra.runtime import (
     Scope,
     StoppedError,
     Target,
+    TaskKind,
+    TimeoutContext,
     TimeoutPolicy,
     this_task,
 )
+from appinfra.runtime.timeout import policy_of
 from tests.helpers.lg import quiet_lg
+from tests.helpers.reach import a_chain, seconds
 from tests.helpers.runtime import local_config
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -39,6 +44,8 @@ DUE = 30.0
 GIVEN = 60.0
 # What the crossing may take of it, at most
 SLACK = 10.0
+# The config's kill_timeout: what a policy given none of its own has
+KILL = local_config().kill_timeout
 
 ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
 
@@ -60,7 +67,19 @@ def parked() -> bool:
     return this_task().stop.wait(DUE)
 
 
-def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
+def refused_by_a_cancelled_scope() -> str:
+    """Cancel a scope before anything is spawned in this process, then have it
+    refuse a task: with what."""
+    with Scope(this_task()) as scope:
+        scope.cancel(Flat(GIVEN))
+        try:
+            scope.spawn(parked, target=Target.LOCAL)
+        except StoppedError as e:
+            return str(e)
+    return "spawned"
+
+
+def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutContext | None:
     """Run a task in a scope this one owns, report on *up*, and once this
     task's stop came and that task ended, return the cancel that task got."""
     me = this_task()
@@ -73,7 +92,7 @@ def an_owned_tasks_cancel(up: Chan[None]) -> TimeoutPolicy | None:
     return inner._t.cancelled  # Private
 
 
-async def an_owned_tasks_cancel_on_the_loop(up: Chan[None]) -> TimeoutPolicy | None:
+async def an_owned_tasks_cancel_on_the_loop(up: Chan[None]) -> TimeoutContext | None:
     """an_owned_tasks_cancel(), as a coroutine: its cancel raises at an
     await, the send's or the wait's, each task marked by then."""
     me = this_task()
@@ -124,7 +143,7 @@ def a_pending_tasks_end(up: Chan[None]) -> tuple[bool, bool]:
         release.set()
 
 
-def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutPolicy | None:
+def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutContext | None:
     """Report on *up*, and once this task's stop came, spawn a task and
     return the cancel it got. *early*: one spawned before the stop too, so
     the child's runtime is there when it comes."""
@@ -140,24 +159,25 @@ def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutPolicy | None:
 
 @dataclasses.dataclass(frozen=True)
 class Halved(TimeoutPolicy):
-    """A policy of one's own: half the timeout a level down, and a field of
-    its own, which a crossing keeps."""
+    """A policy of one's own: half the owner's time a level down, and a field
+    of its own, which a crossing keeps."""
 
     label: str = ""
 
-    def next(self) -> Halved:
-        return dataclasses.replace(self, timeout=self.timeout / 2)
+    def give(self, ctx: TimeoutContext) -> float:
+        return ctx.limit / 2 if ctx.owners else ctx.requested
 
 
 def a_level_down(got: object, policy: TimeoutPolicy) -> bool:
     """True if *got* is what a task a level below one cancelled with *policy*
-    gets: its kind, with the seconds left of its timeout."""
-    most = policy.next().timeout
-    if type(got) is not type(policy) or not isinstance(got, TimeoutPolicy):
+    gets: that policy, with the seconds left, its owner's known."""
+    if not isinstance(got, TimeoutContext) or type(got.policy) is not type(policy):
         return False
-    return (
-        got.timeout == most if math.isinf(most) else most - SLACK < got.timeout <= most
-    )
+    if got.level != 1 or [owner.level for owner in got.owners] != [0]:
+        return False
+    policy = policy_of(policy, Reduced(0.0, kill_timeout=KILL))
+    most, has = seconds(a_chain(policy, 2)[1])[0], seconds(got)[0]
+    return has == most if math.isinf(most) else most - SLACK < has <= most
 
 
 @pytest.mark.parametrize(
@@ -193,25 +213,74 @@ def test_a_cancel_of_a_task_the_child_asked_for_carries_its_policy(
     assert a_level_down(task.wait(DUE), Flat(GIVEN))
 
 
+@pytest.mark.parametrize(
+    ("fn", "kind"),
+    [
+        (an_owned_tasks_cancel, TaskKind.THREAD),
+        (an_owned_tasks_cancel_on_the_loop, TaskKind.LOOP),
+    ],
+)
+def test_a_policy_is_told_what_a_workers_task_runs_as(
+    rt: Runtime, fn: Callable[..., Any], kind: TaskKind
+) -> None:
+    """Here and in the worker."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(fn, up, target=Target.SCHED)
+    up.recv(DUE)
+    beneath = task.cancel(GIVEN).wait(DUE)
+    assert task._t.cancelled.kind is kind  # Private
+    assert beneath.owners[0].kind is kind and task.kind is kind
+
+
 def test_a_policy_of_ones_own_crosses_with_its_fields(rt: Runtime) -> None:
     up: Chan[None] = Chan(None)
     task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
     up.recv(DUE)
     policy = Halved(GIVEN, label="kept")
     got = task.cancel(policy).wait(DUE)
-    assert a_level_down(got, policy) and got.label == "kept"
+    assert a_level_down(got, policy) and got.policy.label == "kept"
+
+
+def test_what_has_elapsed_counts_from_the_cancel_across_processes(
+    rt: Runtime,
+) -> None:
+    """The clock both read is the machine's."""
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    before = time.monotonic()
+    got = task.cancel(GIVEN).wait(DUE)
+    assert before <= got.began <= time.monotonic()
+    assert got.owners[0].kind is TaskKind.PROCESS
+
+
+def test_a_childs_scope_is_cancelled_before_its_first_spawn(rt: Runtime) -> None:
+    task = rt.spawn(refused_by_a_cancelled_scope, target=Target.ISOLATED)
+    assert "scope was cancelled" in task.wait(DUE)
+
+
+def test_what_a_cancel_overrides_crosses_with_it(rt: Runtime) -> None:
+    up: Chan[None] = Chan(None)
+    task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
+    up.recv(DUE)
+    got = task.cancel(GIVEN).wait(DUE)
+    config = local_config()
+    assert got.policy.timeout == GIVEN and got.requested == GIVEN + KILL
+    assert got.default == Reduced(config.stop_timeout, kill_timeout=KILL)
 
 
 @pytest.mark.parametrize("early", [False, True], ids=["no-runtime-yet", "runtime"])
 def test_a_task_spawned_after_the_stop_gets_the_cancels_policy(
     rt: Runtime, early: bool
 ) -> None:
-    """A level down, as one there when the Stop came: whether the child had
-    a runtime by then or not."""
+    """A level down, its time counted from the cancel, as one there when the
+    Stop came: whether the child had a runtime by then or not."""
     up: Chan[None] = Chan(None)
     task = rt.spawn(a_late_tasks_cancel, up, early, target=Target.ISOLATED)
     up.recv(DUE)
-    assert a_level_down(task.cancel(Reduced(GIVEN)).wait(DUE), Reduced(GIVEN))
+    got = task.cancel(Reduced(GIVEN)).wait(DUE)
+    assert a_level_down(got, Reduced(GIVEN))
+    assert got.since == got.owners[0].since
 
 
 def test_a_child_told_to_stop_ends_a_pending_task_at_once(rt: Runtime) -> None:

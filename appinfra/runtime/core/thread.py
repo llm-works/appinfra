@@ -11,7 +11,8 @@ from typing import Any
 
 from ...log import Logger
 from ..chan.stop import StopSignal
-from .task import TaskKind, _label, _Task
+from .kind import TaskKind
+from .task import _label, _Task
 
 
 class _ThreadTask(_Task):

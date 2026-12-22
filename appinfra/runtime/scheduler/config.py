@@ -12,7 +12,7 @@ from types import NoneType, UnionType
 from typing import Any, Union, get_args, get_origin
 
 from ..config import _check_keys, _seconds
-from ..core.task import TaskKind
+from ..core.kind import TaskKind
 from .policy import DEFAULT_POLICY, Policy
 
 _KINDS = tuple(kind.value for kind in TaskKind)

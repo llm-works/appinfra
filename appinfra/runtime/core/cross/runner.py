@@ -13,7 +13,7 @@ import threading
 from ....log import Logger
 from ...chan.codec import MAX_PAYLOAD
 from ...chan.waiter import on_io
-from ...timeout import TimeoutPolicy
+from ...timeout import TimeoutContext
 from ..ends import bounded, trace_of
 from ..task import Task, TaskDone
 from .controls import LinkSide
@@ -38,7 +38,7 @@ class Runner:
         "_lock",
         "_task",
         "_level",
-        "_policy",
+        "_ctx",
     )
 
     def __init__(
@@ -46,11 +46,11 @@ class Runner:
     ) -> None:
         self._lg, self._key, self._side = lg, key, side
         self._outcome, self._owned = outcome, owned
-        self._lock = threading.Lock()  # guards _task, _level and _policy
+        self._lock = threading.Lock()  # guards _task, _level and _ctx
         self._task: Task | None = None  # once followed
-        # The hardest stop asked before it was followed, and a cancel's policy
+        # The hardest stop asked before it was followed, and a cancel's context
         self._level = 0
-        self._policy: TimeoutPolicy | None = None
+        self._ctx: TimeoutContext | None = None
 
     def register(self) -> bool:
         """Have the handle's frames reach this runner; False once the link
@@ -66,7 +66,7 @@ class Runner:
         """rt-io: the handle asked a stop."""
         if not isinstance(frame, TaskStop):
             raise unknown(frame)
-        self.stop_at(frame.level, frame.policy)
+        self.stop_at(frame.level, frame.ctx)
 
     def link_ended(self) -> None:
         """The link ended: an owned task is cancelled, posted, so that what
@@ -76,24 +76,24 @@ class Runner:
             self._side.io.call_soon(cancel)
 
     @on_io
-    def stop_at(self, level: int, policy: TimeoutPolicy | None) -> None:
-        """rt-io: stop the task at *level*, a cancel with *policy* (None: this
+    def stop_at(self, level: int, ctx: TimeoutContext | None) -> None:
+        """rt-io: stop the task at *level*, a cancel as *ctx* (None: this
         side's default) or a kill; once it is followed, if it is not yet."""
         with self._lock:
             task = self._task
             if task is None:
                 if level > self._level:
-                    self._level, self._policy = level, policy
+                    self._level, self._ctx = level, ctx
                 return
-        stop(task, level, policy)
+        stop(task, level, ctx)
 
     def follow(self, task: Task) -> None:
         """*task* runs: stop it as asked, a stop asked before included, and
         tell its handle how it ends."""
         with self._lock:
-            self._task, level, policy = task, self._level, self._policy
+            self._task, level, ctx = task, self._level, self._ctx
         if level:
-            self._side.io.call_soon(functools.partial(stop, task, level, policy))
+            self._side.io.call_soon(functools.partial(stop, task, level, ctx))
         # Before its end is told: the return of one lost is never missed
         task._when_returned(functools.partial(self._returned, task))
         task._on_end(functools.partial(self._ended, task))
@@ -143,10 +143,12 @@ class Runner:
 
 
 @on_io
-def stop(task: Task, level: int, policy: TimeoutPolicy | None) -> None:
-    """rt-io: stop *task* as its handle asked: a cancel with *policy*, or a
-    kill."""
+def stop(task: Task, level: int, ctx: TimeoutContext | None) -> None:
+    """rt-io: stop *task* as its handle asked: a cancel as *ctx*, this side's
+    default if None, or a kill."""
     if level >= KILL:
         task.kill()
+    elif ctx is None:
+        task.cancel()
     else:
-        task.cancel(policy)
+        task._cancel_as(ctx)

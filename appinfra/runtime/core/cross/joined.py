@@ -20,8 +20,9 @@ from ....log import Logger
 from ...chan import Chan, ClosedError
 from ...chan.stop import StopSignal
 from ...chan.waiter import on_io
+from ..kind import TaskKind
 from ..sent import InScope
-from ..task import Task, TaskDone, TaskKind
+from ..task import Task, TaskDone
 from .controls import Answer, Crossing, ask, child_side, tell
 from .frames import TaskEnd, TaskFrame, TaskStop, TaskUnspawned, unknown
 from .handle import CANCEL, Handle, Handles

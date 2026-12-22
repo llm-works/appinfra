@@ -16,8 +16,8 @@ from appinfra.runtime.core.cross.frames import (
     TaskStop,
     TaskUnspawned,
 )
-from appinfra.runtime.timeout import Flat, Reduced, TimeoutPolicy
-from appinfra.testing import FakeClock
+from appinfra.runtime.timeout import Flat, Reduced, TimeoutContext
+from tests.helpers.reach import context
 
 
 class Kept:
@@ -46,23 +46,29 @@ class TestChildControls:
         with pytest.raises(TypeError, match="unknown control frame: TaskUnspawned"):
             _ChildControls(StopSignal()).control(TaskUnspawned(1))
 
-    def test_a_stop_before_the_handler_is_replayed_with_the_time_left(self) -> None:
+    def test_a_stop_before_the_handler_is_replayed_as_it_came(self) -> None:
         """As the child starts, a Stop may come before its main registers
-        what cancels its tasks: that gets it then, its deadline kept."""
+        what cancels its tasks: that gets it then, its time counted from
+        when it was sent."""
         stop, got = StopSignal(), []
-        controls = _ChildControls(stop)
-        with FakeClock(modules=["appinfra.runtime.core.cross.controls"]) as clock:
-            controls.control(Stop(Reduced(10.0)))
-            clock.sleep(2.0)
-            controls.at_stop(got.append)
-        assert stop.is_set() and got == [Reduced(8.0)]
+        controls, ctx = _ChildControls(stop), context(Reduced(10.0, kill_timeout=1.0))
+        controls.control(Stop(ctx))
+        controls.at_stop(got.append)
+        assert stop.is_set() and len(got) == 1 and got[0] is ctx
+
+    def test_the_links_end_before_the_handler_is_replayed(self) -> None:
+        got: list[TimeoutContext | None] = []
+        controls = _ChildControls(StopSignal())
+        controls.link_ended()
+        controls.at_stop(got.append)
+        assert got == [None]
 
     def test_a_stop_after_the_handler_reaches_it_once(self) -> None:
-        got: list[TimeoutPolicy | None] = []
-        controls = _ChildControls(StopSignal())
+        got: list[TimeoutContext | None] = []
+        controls, ctx = _ChildControls(StopSignal()), context(Flat(3.0))
         controls.at_stop(got.append)
-        controls.control(Stop(Flat(3.0)))
-        assert got == [Flat(3.0)]
+        controls.control(Stop(ctx))
+        assert got == [ctx]
 
     def test_a_task_stop_reaches_the_receiver_of_its_task(self) -> None:
         controls, kept = _ChildControls(StopSignal()), Kept()

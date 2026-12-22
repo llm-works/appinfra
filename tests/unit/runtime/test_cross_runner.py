@@ -18,6 +18,7 @@ from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskFrame, Ta
 from appinfra.runtime.core.cross.handle import CANCEL, KILL
 from appinfra.runtime.core.cross.runner import Runner
 from appinfra.runtime.timeout import Flat
+from tests.helpers.reach import context
 from tests.helpers.rt_io import as_rt_io
 
 
@@ -49,14 +50,14 @@ def runner_on(side: Side, owned: bool = False) -> Runner:
 
 class TestAStopBeforeTheTaskIsFollowed:
     def test_waits_for_the_task_then_stops_it(self) -> None:
-        side, task = Side(), MagicMock()
+        side, task, ctx = Side(), MagicMock(), context(Flat(2.0))
         runner = runner_on(side)
         with as_rt_io():
-            runner.stop_at(CANCEL, Flat(2.0))
+            runner.stop_at(CANCEL, ctx)
         runner.follow(task)
-        task.cancel.assert_not_called()  # posted, not called by follow()
+        task._cancel_as.assert_not_called()  # posted, not called by follow()
         side.run_posted()
-        task.cancel.assert_called_once_with(Flat(2.0))  # with its policy
+        task._cancel_as.assert_called_once_with(ctx)
 
     def test_the_hardest_of_several_is_kept(self) -> None:
         side, task = Side(), MagicMock()
@@ -68,6 +69,7 @@ class TestAStopBeforeTheTaskIsFollowed:
         side.run_posted()
         task.kill.assert_called_once_with()
         task.cancel.assert_not_called()
+        task._cancel_as.assert_not_called()
 
     def test_one_that_comes_by_frame_waits_too(self) -> None:
         side, task = Side(), MagicMock()
@@ -82,12 +84,12 @@ class TestAStopBeforeTheTaskIsFollowed:
 
 class TestAStopOnceTheTaskIsFollowed:
     def test_stops_it_at_once(self) -> None:
-        side, task = Side(), MagicMock()
+        side, task, ctx = Side(), MagicMock(), context(Flat(2.0))
         runner = runner_on(side)
         runner.follow(task)
         with as_rt_io():
-            runner.stop_at(CANCEL, Flat(2.0))
-        task.cancel.assert_called_once_with(Flat(2.0))
+            runner.stop_at(CANCEL, ctx)
+        task._cancel_as.assert_called_once_with(ctx)
         assert side.posted == []
 
 
@@ -105,7 +107,7 @@ class TestARunnerOnceTheLinkHasEnded:
             runner.link_ended()
         runner.follow(task)
         side.run_posted()  # the cancel, posted as the link's end came
-        task.cancel.assert_called_once_with(None)  # this side's default
+        task.cancel.assert_called_once_with()  # this side's default
 
     def test_one_not_owned_runs_on(self) -> None:
         side, task = Side(), MagicMock()
@@ -116,6 +118,7 @@ class TestARunnerOnceTheLinkHasEnded:
         runner.follow(task)
         side.run_posted()
         task.cancel.assert_not_called()
+        task._cancel_as.assert_not_called()
         task.kill.assert_not_called()
 
 

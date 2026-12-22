@@ -28,7 +28,7 @@ from ..core.sent import InScope
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext
 from .slot import Slot
 
 
@@ -75,7 +75,7 @@ WAITS = "waits"
 # runners on the loop
 Control = tuple[str, Any]
 JOB = "job"  # (JOB, job): a sync job to start
-CANCEL = "cancel"  # (CANCEL, (job id, its policy: _Task.cancel_to_send()))
+CANCEL = "cancel"  # (CANCEL, (job id, the cancel: _Task.cancel_to_send()))
 KILL = "kill"  # (KILL, job id), the job's hard stop
 # (FORGET, job id): the job, told to stop, has ended; a CANCEL or KILL of it
 # that came after its end is dropped
@@ -161,15 +161,18 @@ class _Running:
         with self._lock:
             self._tasks.pop(jid, None)
 
-    def cancel(self, jid: int, policy: TimeoutPolicy | None) -> None:
-        """Cancel job *jid* with *policy*, the default if None: now if it
-        runs, else as it is taken, when it never runs."""
+    def cancel(self, jid: int, ctx: TimeoutContext | None) -> None:
+        """Cancel job *jid* as *ctx*, the default if None: now if it runs,
+        else as it is taken, when it never runs."""
         with self._lock:
             task = self._tasks.get(jid)
             if task is None:
                 self._cancelled.add(jid)
                 return
-        task.cancel(policy)
+        if ctx is None:
+            task.cancel()
+        else:
+            task._cancel_as(ctx)
 
     def kill(self, jid: int) -> None:
         """Hard-stop job *jid* if it runs; one not taken yet never runs."""
@@ -517,9 +520,9 @@ def _control(control: Chan[Control], running: _Running, sync: _SyncJobs) -> None
         elif kind == FORGET:
             running.forget(what)
         elif kind == CANCEL:
-            jid, policy = what
+            jid, ctx = what
             if not sync.drop(jid):  # A sync job not begun ends there
-                running.cancel(jid, policy)
+                running.cancel(jid, ctx)
         elif kind == KILL:
             if not sync.drop(what):
                 running.kill(what)

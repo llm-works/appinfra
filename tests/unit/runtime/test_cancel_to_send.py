@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The cancel a task sends to the process that runs it: a policy with the
-deadline it gave, read without the runtime's lock."""
+"""The cancel a task sends to the process that runs it: with the deadline it
+gave, read without the runtime's lock."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import math
 from typing import cast
 
 from appinfra.runtime.core.task import _Task
-from appinfra.runtime.timeout import Flat, Reduced, TimeoutPolicy
+from appinfra.runtime.timeout import Flat, Reduced, TimeoutContext
 from appinfra.testing import FakeClock
+from tests.helpers.reach import context
 
 
 class RacedTask:
@@ -19,14 +20,14 @@ class RacedTask:
     reached first; a tighter cancel's writes land as deadline_by is read, in
     the order _set_deadline() makes them: deadline_by, then deadline."""
 
-    def __init__(self, tighter: tuple[float, TimeoutPolicy]) -> None:
-        self.cancelled: TimeoutPolicy | None = Flat(math.inf)
+    def __init__(self, tighter: tuple[float, TimeoutContext]) -> None:
+        self.cancelled: TimeoutContext | None = context(Flat(math.inf))
         self.deadline = math.inf
-        self._by: tuple[float, TimeoutPolicy] | None = None
-        self._tighter: tuple[float, TimeoutPolicy] | None = tighter
+        self._by: tuple[float, TimeoutContext] | None = None
+        self._tighter: tuple[float, TimeoutContext] | None = tighter
 
     @property
-    def deadline_by(self) -> tuple[float, TimeoutPolicy] | None:
+    def deadline_by(self) -> tuple[float, TimeoutContext] | None:
         by = self._by
         if (tighter := self._tighter) is not None:  # lands after this read
             self._by, self.deadline, self._tighter = tighter, tighter[0], None
@@ -34,9 +35,13 @@ class RacedTask:
 
 
 def test_a_tighter_cancel_between_the_reads_never_mixes_two_cancels() -> None:
-    """The first cancel's policy with its own deadline, or the tighter one's
-    with its: never one's policy with the other's deadline."""
+    """The first cancel with its own deadline, or the tighter one with its:
+    never one with the other's deadline."""
     with FakeClock(start=1000.0, modules=["appinfra.runtime.core.task"]):
-        task = RacedTask((1010.0, Reduced(10.0)))
+        task = RacedTask((1010.0, context(Reduced(10.0))))
         sent = _Task.cancel_to_send(cast(_Task, task))
-    assert sent in (Flat(math.inf), Reduced(10.0))
+    assert sent is not None
+    assert (sent.policy, sent.timeout) in (
+        (Flat(math.inf), math.inf),
+        (Reduced(10.0), 10.0),
+    )

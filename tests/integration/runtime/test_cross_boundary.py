@@ -29,7 +29,9 @@ CROSS_MODULES = frozenset(p.stem for p in CROSS.glob("*.py"))
 CHAN_HOOKS = frozenset({"_offer", "_feed", "_undeliverable"})
 
 # The modules of core/ that cross/ builds on
-TASK_MODEL = frozenset({"args", "callables", "delivery", "ends", "sent", "task"})
+TASK_MODEL = frozenset(
+    {"args", "callables", "delivery", "ends", "kind", "reach", "sent", "task"}
+)
 
 # controls.py's senders typed by direction: Crossing.send, _to_parent
 TYPED_SENDERS = frozenset({"Crossing.send", "_to_parent"})

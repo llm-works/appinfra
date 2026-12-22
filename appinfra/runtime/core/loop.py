@@ -17,7 +17,8 @@ from ..chan.stop import StopSignal
 from ..errors import StoppedError
 from . import calls
 from .callables import _on_sync_lane
-from .task import TaskKind, _label, _past_own_frames, _running, _Task
+from .kind import TaskKind
+from .task import _label, _past_own_frames, _running, _Task
 from .uninterrupted import is_uninterrupted
 
 # Prefixed, as the stdlib names the threads it creates: a thread dump shows whose it is

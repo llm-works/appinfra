@@ -42,9 +42,11 @@ from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike
 from ..errors import StoppedError
-from ..timeout import TimeoutPolicy
+from ..timeout import TimeoutContext, TimeoutPolicy
 from . import calls
+from .kind import TaskKind
 from .node import Branch, Node
+from .reach import Reach, left
 
 if TYPE_CHECKING:  # A cycle: a Scope holds tasks
     from ..scope import Scope
@@ -339,15 +341,6 @@ class TaskDone:
     overdue: float | None = None
 
 
-class TaskKind(enum.Enum):
-    """What a task runs as: a coroutine on the runtime's loop, a call on a
-    thread of its own, or a call in a child process."""
-
-    LOOP = "loop"
-    THREAD = "thread"
-    PROCESS = "process"
-
-
 class TaskState(enum.Enum):
     """Where a task is, as the handle read in this process knows it: not
     placed yet, running, stopping (its stop is set: told to stop, or ending),
@@ -399,9 +392,9 @@ class _TaskOps(Protocol):
 
     def _detach(self, t: _Task) -> None: ...
 
-    def _cancel_below(
-        self, t: _Task, timeout: float | TimeoutPolicy | None
-    ) -> None: ...
+    def _new_cancel(self, timeout: float | TimeoutPolicy | None) -> Reach: ...
+
+    def _cancel_below(self, t: _Task, cancel: Reach | TimeoutContext) -> None: ...
 
     def _kill_below(self, t: _Task) -> None: ...
 
@@ -577,13 +570,18 @@ class Task:
 
         One still running *timeout* seconds later is killed: a policy, seconds
         as Reduced, or None for the config's stop_timeout; math.inf never
-        kills. The tasks of the scopes it owns are cancelled too, with the
-        policy's next(), also once it has ended. A task on a thread sees its
-        stop and returns; one pending for a slot ends without its call.
-        Returns the task: ``task.cancel().join()``.
+        kills. The tasks of the scopes it owns are cancelled too, each with
+        the time the policy gives it, also once it has ended. A task on a
+        thread sees its stop and returns; one pending for a slot ends without
+        its call. Returns the task: ``task.cancel().join()``.
         """
-        self._rt._cancel_below(self._t, timeout)
+        self._rt._cancel_below(self._t, self._rt._new_cancel(timeout))
         return self
+
+    def _cancel_as(self, cancel: Reach | TimeoutContext) -> None:
+        """cancel(), for one under way already: it reaches the task as it
+        reached the task's scope, or as its context, from another process."""
+        self._rt._cancel_below(self._t, cancel)
 
     def kill(self) -> Self:
         """The hard stop: set the task's stop and end its call; returns at once.
@@ -844,13 +842,13 @@ class _Task(ABC):
     held_by: Branch[Any] | None
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
-    # What the first cancel to reach it came with, and when it is killed if
-    # it still runs, in monotonic seconds; deadline_by, the deadline a cancel
-    # gave with its policy, one value so a reader without the lock sees a
-    # matching pair. Written under the runtime's lock
-    cancelled: TimeoutPolicy | None
+    # The first cancel to reach it, and when it is killed if it still runs, in
+    # monotonic seconds; deadline_by, the deadline a cancel gave with that
+    # cancel, one value so a reader without the lock sees a matching pair.
+    # Written under the runtime's lock
+    cancelled: TimeoutContext | None
     deadline: float
-    deadline_by: tuple[float, TimeoutPolicy] | None
+    deadline_by: tuple[float, TimeoutContext] | None
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -997,21 +995,21 @@ class _Task(ABC):
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()
 
-    def cancel_to_send(self) -> TimeoutPolicy | None:
+    def cancel_to_send(self) -> TimeoutContext | None:
         """The cancel that reached the task, as cancel() sends it to the
-        process that runs it: the policy whose deadline the task has, the
-        first cancel's if none gave one, with the seconds left to it; None if
-        no cancel reached it."""
+        process that runs it: the one whose deadline the task has, the first
+        if none gave one, with the seconds left to it; None if no cancel
+        reached it."""
         # Before deadline_by, which _set_deadline() writes first: read None
         # there, this deadline is no cancel's
         deadline = self.deadline
         if (by := self.deadline_by) is not None:
-            deadline, policy = by
+            deadline, ctx = by
         elif (first := self.cancelled) is not None:
-            policy = first  # its deadline inf, or a kill's now
+            ctx = first  # its deadline inf, or a kill's now
         else:
             return None
-        return policy.left(deadline - time.monotonic())
+        return left(ctx, deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:
@@ -1031,6 +1029,11 @@ class _Task(ABC):
     @abstractmethod
     def hard_stop(self) -> None:
         """Task.kill(): set the task's stop and end its call; returns at once."""
+
+    def lost_at_kill(self) -> bool:
+        """Whether one still running after hard_stop() is lost at once: a
+        thread, which nothing ends; else once its kill_timeout has passed."""
+        return self.kind is TaskKind.THREAD
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:

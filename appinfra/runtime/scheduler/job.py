@@ -21,15 +21,16 @@ from ..chan.chan import Pickled
 from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..core.ends import _noop
+from ..core.kind import TaskKind
 from ..core.sent import InScope
-from ..core.task import TaskKind, _Task
+from ..core.task import _Task
 from ..errors import StoppedError
 from .policy import Lane
 from .worker import _NO_CALL
 
 # Events of a job's handle to the scheduler's serving task
 SUBMIT = "submit"  # (SUBMIT, job): queue it
-# (STOP, job id, TOLD_CANCEL or TOLD_KILL, a cancel's policy: _Task.cancel_to_send())
+# (STOP, job id, TOLD_CANCEL or TOLD_KILL, the cancel: _Task.cancel_to_send())
 STOP = "stop"
 
 # How far a job was told to stop (_Job.told)
@@ -126,12 +127,9 @@ class _Job:
 class _JobTask(_Task):
     """The handle of a job: no thread and no coroutine of its own."""
 
-    __slots__ = ("_events", "_job", "_done", "_sent", "_settled")
+    __slots__ = ("_events", "_job", "_done", "_sent", "_settled", "kind")
 
-    # Killed, it is lost once the runtime's kill_timeout has passed, as a
-    # coroutine is: its worker is told first. Killed before a worker has
-    # the job (begin()), it ends as stopped
-    kind = TaskKind.LOOP
+    # Killed before a worker has the job (begin()), it ends as stopped
     claims_start = True
 
     # Its worker reports a stop as either
@@ -151,6 +149,8 @@ class _JobTask(_Task):
     ) -> None:
         """The handle of *job*, not yet submitted on *events*; see _Task."""
         super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
+        # Its function's, in its worker, on one of its own (isolated) too
+        self.kind = TaskKind.LOOP if job.coroutine else TaskKind.THREAD
         self._events = events
         self._job = job
         job.handle, job.task_id = self, task_id
@@ -179,14 +179,18 @@ class _JobTask(_Task):
         self.stop.set()
         self._tell(TOLD_KILL)
 
+    def lost_at_kill(self) -> bool:
+        """Never: its worker is told first, whatever it runs as there."""
+        return False
+
     def _tell(self, level: int) -> None:
         """Send the stop *level*, once, a cancel with the cancel that reached
         the handle; dropped once the scheduler is gone."""
         if self._sent < level:
             self._sent = level
-            policy = self.cancel_to_send() if level == TOLD_CANCEL else None
+            ctx = self.cancel_to_send() if level == TOLD_CANCEL else None
             with contextlib.suppress(ClosedError):
-                self._events.send((STOP, self._job.id, level, policy), timeout=0)
+                self._events.send((STOP, self._job.id, level, ctx), timeout=0)
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the handle to end; False if it has not."""
