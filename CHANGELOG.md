@@ -53,8 +53,8 @@ For API stability guarantees and deprecation policy, see
   (`Reduced`, by default 0.7) or the same (`Flat`), in other processes too; `Shutdown` is the
   protocol of either, and of a `Runtime`.
 - A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `Reduced` gives a
-  level down its share for timeout and `kill_timeout` together: a task that overruns is lost
-  within that share, which leaves its owner the rest of its timeout to end.
+  level down its share for timeout and `kill_timeout` together: they fit within that share,
+  which leaves its owner the rest of its timeout.
 - Runtime config `stop_share` (0.7): the share a cancel given seconds, or nothing, hands each
   level down.
 - `Task.state`, a `TaskState`: whether a task is pending, running or stopping, or how it
