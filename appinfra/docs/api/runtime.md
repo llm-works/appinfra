@@ -328,11 +328,12 @@ A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined 
 that it pickles to the processes a cancel reaches; a cancel given one that does not pickle raises
 `TypeError`, before it reaches any task. Its `give(ctx)` returns the seconds one task has in all,
 its timeout and its `kill_timeout` together, which the runtime splits in the proportion of the
-policy's own. It is asked for each task the cancel reaches, an owner before what it owns, on the
-thread that cancels: it must be quick. It may be asked more than once for the same task, so its
-answer is to depend on `ctx` alone. One that raises, or answers no number of seconds, stops no
-cancel: the task gets the cancel's own time, within its owner's timeout, and a warning is logged.
-Fields beyond `timeout` are kept as a cancel crosses processes.
+policy's own. They count from `ctx.since`, also for a task that joins late: the time that has
+passed is not to be subtracted. It is asked for each task the cancel reaches, an owner before what
+it owns, on the thread that cancels: it must be quick. It may be asked more than once for the same
+task, so its answer is to depend on `ctx` alone. One that raises, or answers no number of seconds,
+stops no cancel: the task gets the cancel's own time, within its owner's timeout, and a warning is
+logged. Fields beyond `timeout` are kept as a cancel crosses processes.
 
 `ctx` is a `TimeoutContext`, the task as the cancel finds it:
 
@@ -346,8 +347,8 @@ Fields beyond `timeout` are kept as a cancel crosses processes.
 | `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope; empty at level 0 |
 | `began`, `elapsed` | when the cancel came, in `time.monotonic()` seconds, and the seconds since |
 | `since` | from when the task's seconds count, on the same clock: when the cancel came, or was sent to the task's process, also for a task that joins the scope later |
-| `requested` | the cancel's own time, its timeout and `kill_timeout` together, as asked for: the same in every process, however much of it has passed. Below level 0, `limit` tells what is left |
-| `limit` | the seconds until its owner is killed; `math.inf` with none |
+| `requested` | the cancel's own time, its timeout and `kill_timeout` together, as asked for: the same in every process, however much of it has passed. Below level 0, `limit` tells what the owner has |
+| `limit` | the seconds until its owner is killed, counted from `since`; `math.inf` with none |
 | `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: set on each of `owners`, `math.nan` on the task asked for |
 
 ```python

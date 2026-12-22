@@ -30,7 +30,6 @@ import logging
 import pickle
 import socket
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, get_args
@@ -48,7 +47,6 @@ from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
 from ...timeout import TimeoutContext
-from ..reach import left
 from .frames import (
     Receivers,
     TaskAccepted,
@@ -347,10 +345,11 @@ class _ChildControls:
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
         # What cancels the child's tasks once the stop is set, with the
-        # Stop's cancel: the child's main sets it (at_stop()); _kept, the
-        # first Stop to come before then, and when, for it
+        # Stop's cancel: the child's main sets it (at_stop()); _kept, for it,
+        # that of the first Stop to come before then, in a tuple as it may
+        # be None
         self._on_stop: Callable[[TimeoutContext | None], None] | None = None
-        self._kept: tuple[float, TimeoutContext | None] | None = None
+        self._kept: tuple[TimeoutContext | None] | None = None
         self._lock = threading.Lock()  # guards the above, _asks and _ended
         self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
@@ -397,21 +396,18 @@ class _ChildControls:
         with self._lock:
             on_stop = self._on_stop
             if on_stop is None and self._kept is None:
-                self._kept = (time.monotonic(), ctx)
+                self._kept = (ctx,)
         if on_stop is not None:
             on_stop(ctx)
 
     def at_stop(self, fn: Callable[[TimeoutContext | None], None]) -> None:
         """Have *fn* cancel the child's tasks at each stop from now on, and
-        at once for one that came before, with what is left of its time:
-        on this thread, so that call may overlap or follow one of rt-io's."""
+        at once for one that came before: on this thread, so that call may
+        overlap or follow one of rt-io's."""
         with self._lock:
             self._on_stop, kept = fn, self._kept
         if kept is not None:
-            at, ctx = kept
-            if ctx is not None:
-                ctx = left(ctx, ctx.timeout - (time.monotonic() - at))
-            fn(ctx)
+            fn(*kept)
 
     def ask(
         self, endpoint: Endpoint, op: str, value: Any, then: Then, handing: Handing

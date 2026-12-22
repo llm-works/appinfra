@@ -9,7 +9,6 @@ import contextlib
 import contextvars
 import functools
 import threading
-import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -23,21 +22,18 @@ from ..errors import NotRunningError
 from ..timeout import Reduced, TimeoutContext, TimeoutPolicy
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
-from .base import Marked, _Runtime, run_each, stop_policy
+from .base import Marked, _Runtime, stop_policy
 from .callables import _check_has_result, _makes_coroutine
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .kind import TaskKind
 from .node import Found, find, find_from, without
-from .reach import Reach, left
+from .reach import Reach
 from .sent import InScope
 from .task import Binding, H, Target, Task, TaskDone, _spawned_as, _Task
 
 if TYPE_CHECKING:  # A cycle: a Scope is made on a child's runtime too
     from ..scope import Scope
-
-# A Stop's cancel, with when it came (monotonic seconds)
-Told = tuple[float, TimeoutContext]
 
 
 class Asker(NamedTuple):
@@ -117,11 +113,11 @@ class _InChildRuntime(_Runtime):
         self._call = call
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
-        # (cancel_tasks()); no task that runs here outlives it. _told: when
-        # the first Stop with a cancel came, and that cancel, for the tasks
-        # spawned after it (_cancel_late())
+        # (cancel_tasks()); no task that runs here outlives it. _told: the
+        # cancel of the first Stop with one, for the tasks spawned after it
+        # (_cancel_late())
         self._root = stop
-        self._told: Told | None = None
+        self._told: TimeoutContext | None = None
         self._io = io
         self._ids = ids
         self._started_runtime = True
@@ -304,7 +300,7 @@ class _InChildRuntime(_Runtime):
         *ctx*, the cancel that reached it, each is marked and given its
         deadline first (_beneath_call()), and one spawned later is too."""
         if ctx is not None and self._told is None:  # the first is kept
-            self._told = (time.monotonic(), ctx)  # before the walk: none missed
+            self._told = ctx  # before the walk: none missed
         if ctx is None:
             with self._lock:
                 marked = Marked(self._walk(), None)
@@ -314,17 +310,10 @@ class _InChildRuntime(_Runtime):
 
     def _cancel_late(self, t: _Task) -> None:
         """*t* was spawned once the process task was told to stop: cancel it
-        as that cancel would have reached it (_beneath_call()), with what is
-        left of its time by now."""
-        if (told := self._told) is None:  # the link's end: it starts stopped
+        as that cancel would have reached it (_beneath_call())."""
+        if (ctx := self._told) is None:  # the link's end: it starts stopped
             return
-        at, ctx = told
-        interrupt = None
-        if t.id != self._call:
-            ctx = Reach.beneath(ctx).context(t)
-            interrupt = self._give_times((ctx,))
-        cancel = left(ctx, at + ctx.timeout - time.monotonic())
-        run_each((functools.partial(self._cancel_below, t, cancel),), interrupt)
+        self._cancel_below(t, ctx if t.id == self._call else Reach.beneath(ctx))
 
     def _beneath_call(self, ctx: TimeoutContext) -> Found[_Task]:
         """Under the lock: each task here as the process task's cancel reaches
@@ -354,7 +343,8 @@ class _ChildRuntime:
         self._parts: tuple[Logger, IO, StopSignal, InScope, int] | None = None
         self._runtime: _InChildRuntime | None = None  # made by the first spawn
         self._stopped = False
-        self._told: Told | None = None  # a Stop's, before the runtime was made
+        # A Stop's cancel, before the runtime was made
+        self._told: TimeoutContext | None = None
 
     @functools.cached_property
     def _stop_policy(self) -> Reduced:
@@ -435,7 +425,7 @@ class _ChildRuntime:
         with self._lock:
             runtime = self._runtime
             if runtime is None and ctx is not None and self._told is None:
-                self._told = (time.monotonic(), ctx)  # for the runtime made later
+                self._told = ctx  # for the runtime made later
         if runtime is not None:
             runtime.cancel_tasks(ctx)
 

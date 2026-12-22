@@ -17,8 +17,7 @@ from appinfra.runtime.core.cross.frames import (
     TaskUnspawned,
 )
 from appinfra.runtime.timeout import Flat, Reduced, TimeoutContext
-from appinfra.testing import FakeClock
-from tests.helpers.reach import context, seconds
+from tests.helpers.reach import context
 
 
 class Kept:
@@ -47,16 +46,22 @@ class TestChildControls:
         with pytest.raises(TypeError, match="unknown control frame: TaskUnspawned"):
             _ChildControls(StopSignal()).control(TaskUnspawned(1))
 
-    def test_a_stop_before_the_handler_is_replayed_with_the_time_left(self) -> None:
+    def test_a_stop_before_the_handler_is_replayed_as_it_came(self) -> None:
         """As the child starts, a Stop may come before its main registers
-        what cancels its tasks: that gets it then, its deadline kept."""
+        what cancels its tasks: that gets it then, its time counted from
+        when it was sent."""
         stop, got = StopSignal(), []
-        controls = _ChildControls(stop)
-        with FakeClock(modules=["appinfra.runtime.core.cross.controls"]) as clock:
-            controls.control(Stop(context(Reduced(10.0, kill_timeout=1.0))))
-            clock.sleep(2.0)
-            controls.at_stop(got.append)
-        assert stop.is_set() and [seconds(ctx) for ctx in got] == [(8.0, 1.0)]
+        controls, ctx = _ChildControls(stop), context(Reduced(10.0, kill_timeout=1.0))
+        controls.control(Stop(ctx))
+        controls.at_stop(got.append)
+        assert stop.is_set() and len(got) == 1 and got[0] is ctx
+
+    def test_the_links_end_before_the_handler_is_replayed(self) -> None:
+        got: list[TimeoutContext | None] = []
+        controls = _ChildControls(StopSignal())
+        controls.link_ended()
+        controls.at_stop(got.append)
+        assert got == [None]
 
     def test_a_stop_after_the_handler_reaches_it_once(self) -> None:
         got: list[TimeoutContext | None] = []

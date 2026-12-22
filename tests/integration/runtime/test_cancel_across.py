@@ -273,12 +273,14 @@ def test_what_a_cancel_overrides_crosses_with_it(rt: Runtime) -> None:
 def test_a_task_spawned_after_the_stop_gets_the_cancels_policy(
     rt: Runtime, early: bool
 ) -> None:
-    """A level down, as one there when the Stop came: whether the child had
-    a runtime by then or not."""
+    """A level down, its time counted from the cancel, as one there when the
+    Stop came: whether the child had a runtime by then or not."""
     up: Chan[None] = Chan(None)
     task = rt.spawn(a_late_tasks_cancel, up, early, target=Target.ISOLATED)
     up.recv(DUE)
-    assert a_level_down(task.cancel(Reduced(GIVEN)).wait(DUE), Reduced(GIVEN))
+    got = task.cancel(Reduced(GIVEN)).wait(DUE)
+    assert a_level_down(got, Reduced(GIVEN))
+    assert got.since == got.owners[0].since
 
 
 def test_a_child_told_to_stop_ends_a_pending_task_at_once(rt: Runtime) -> None:

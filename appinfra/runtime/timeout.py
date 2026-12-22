@@ -92,7 +92,8 @@ class TimeoutContext:
 
     @property
     def limit(self) -> float:
-        """Seconds until the first of its owners is killed; math.inf with none."""
+        """Seconds, counted from since, until the first of its owners is
+        killed; math.inf with none."""
         return min((o.timeout for o in self.owners), default=math.inf)
 
 
@@ -120,11 +121,12 @@ class TimeoutPolicy(ABC):
 
     @abstractmethod
     def give(self, ctx: TimeoutContext) -> float:
-        """Seconds the task of *ctx* has in all, to end and, once killed, to
-        be lost: split between the two as this policy's own are, or for the
-        same total as its owner's, as the owner's is. Asked for an owner
-        before what it owns, on the cancelling thread: it must be quick. A
-        task may be asked for again: the answer is to depend on *ctx* alone."""
+        """Seconds the task of *ctx* has in all, counted from ctx.since, to end
+        and, once killed, to be lost: split between the two as this policy's
+        own are, or for the same total as its owner's, as the owner's is.
+        Asked for an owner before what it owns, on the cancelling thread: it
+        must be quick. A task may be asked for again: the answer is to depend
+        on *ctx* alone."""
 
 
 @dataclass(frozen=True)

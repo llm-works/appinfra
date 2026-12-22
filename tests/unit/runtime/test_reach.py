@@ -14,7 +14,7 @@ from decimal import Decimal
 import pytest
 
 from appinfra.runtime import Flat, Reduced, TaskKind, TimeoutContext, TimeoutPolicy
-from appinfra.runtime.core.reach import Reach, give_times, left, set_heights
+from appinfra.runtime.core.reach import Reach, due_at, give_times, left, set_heights
 from appinfra.testing import FakeClock
 from tests.helpers.reach import Named, a_chain, cancel_with, context, seconds
 
@@ -154,6 +154,17 @@ def test_what_is_left_keeps_the_kill_timeout() -> None:
     assert seconds(left(ctx, 2.5)) == (2.5, 2.0)
     assert seconds(left(ctx, -1.0)) == (0.0, 2.0)
     assert ctx.total == 11.0 and left(ctx, 2.5).total == 4.5
+
+
+def test_what_is_left_counts_from_when_it_is_sent() -> None:
+    """Not from the cancel: the time that has passed would count twice."""
+    with FakeClock(modules=["appinfra.runtime.core.reach"]) as clock:
+        ctx = context(Flat(5.0))
+        clock.sleep(2.0)
+        sent = left(ctx, 3.0)
+    assert sent.since - ctx.since == pytest.approx(2.0)
+    assert sent.began == ctx.began
+    assert due_at(sent, sent.since) == pytest.approx(due_at(ctx, ctx.since))
 
 
 def test_what_the_cancel_was_given_stays_as_time_runs_down() -> None:
