@@ -190,6 +190,16 @@ def test_a_scope_made_in_a_child_has_its_name_without_making_a_runtime() -> None
     assert child._runtime is None
 
 
+def test_a_scope_made_in_a_child_names_its_tasks_itself() -> None:
+    """Whatever spawns them: no spawner there has to know the name."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope("outer", PLAIN)
+    spawn = MagicMock()
+    Scope(Scope(child))._hold(spawn, None)
+    Scope(Scope(child))._hold(spawn, "own")
+    assert [call.args for call in spawn.call_args_list] == [("outer",), ("own",)]
+
+
 def test_a_spawn_in_a_child_leaves_the_spawning_tasks_context_as_it_is(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

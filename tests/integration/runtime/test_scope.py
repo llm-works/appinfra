@@ -1247,16 +1247,22 @@ def holds_one_in_a_local_scope(pooled: bool, ids: Chan[tuple[int, str | None]]) 
     return this_task().stop.wait(DUE)
 
 
+def names_a_spawn() -> str | None:
+    """The name of a task spawned here without one."""
+    return this_task().spawn(int, target=Target.LOCAL).name
+
+
 def named_past_a_sibling(target: Target, done: Chan[TaskDone]) -> list[str | None]:
     """In a task of a scope: the names of tasks in two unnamed scopes of this
     task, one made here and one in a task of a named scope beside them, each
-    spawned into by that task and by this one."""
+    spawned into by that task and by this one, and of what each spawns."""
     me = this_task()
     x, scopes = Scope(me, name="x"), [Scope(me)]
 
     def spawned() -> list[str | None]:
-        call = functools.partial(me.spawn, int, target=target, done=done)
-        return [call(scope=scope).name for scope in scopes]
+        call = functools.partial(me.spawn, names_a_spawn, target=target, done=done)
+        tasks = [call(scope=scope) for scope in scopes]
+        return [name for task in tasks for name in (task.name, task.wait(DUE))]
 
     def in_x() -> list[str | None]:
         scopes.append(Scope(me))
@@ -1482,7 +1488,7 @@ class TestTaskType:
             for of in (Target.LOCAL, Target.ISOLATED):
                 done: Chan[TaskDone] = Chan(None)
                 task = scope.spawn(named_past_a_sibling, of, done, target=target)
-                assert task.wait(DUE) == [name] * 4
+                assert task.wait(DUE) == [name] * 8
                 assert [done.recv(DUE).name for _ in range(4)] == [name] * 4
 
     @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])

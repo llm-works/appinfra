@@ -491,7 +491,11 @@ def _mirror(owner: Runtime | Scope, view: InScope) -> Scope:
     """A Scope made in a child, *view* of it, here: *owner*'s, the Scope its
     task is in or this runtime. What a task spawned in it there is held in.
     TypeError if its class cannot be imported here."""
-    return Scope(owner, name=view.name, task_type=view.task_type.get())
+    scope = Scope(owner, name=view.name, task_type=view.task_type.get())
+    # As the child has it: with no name, none of the scopes around it here has
+    # one for it either, as *owner* may be a scope it is not in there
+    scope._view = view
+    return scope
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

@@ -85,7 +85,8 @@ class Scope(Branch[T], Generic[T]):
         self._on, self._outer_scope = _place_of(owner)
         self._owner = owner if isinstance(owner, TaskContext) else None
         self._task_type = _checked(task_type)
-        self._sent: SentClass | None = None  # _in_scope()'s, once made
+        # _in_scope()'s, once made; for one made in a child, what that one sent
+        self._view: InScope | None = None
         self._name = name
         # Nested in none, in a child: the name of the main process's Scope that
         # its owner, not the task making it, is in
@@ -130,10 +131,11 @@ class Scope(Branch[T], Generic[T]):
         """The scope as a task of it that runs in another process has it: the
         default name and the task_type, whose handles that process makes.
         TypeError if that class does not pickle."""
-        if self._sent is None:
+        if self._view is None:
             plain = self._task_type is Task
-            self._sent = PLAIN if plain else SentClass(self._task_type)
-        return InScope(self._default_name(), self._sent)
+            sent = PLAIN if plain else SentClass(self._task_type)
+            self._view = InScope(self._default_name(), sent)
+        return self._view
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -231,7 +233,7 @@ class Scope(Branch[T], Generic[T]):
             if self._outer_scope is not None:
                 task = self._outer_scope._hold_as_is(spawn, name, running=running)
             else:
-                task = spawn(name)
+                task = spawn(name or self._name_there)
             with self._lock:
                 self._live[task.id] = task
         # Dropped once marked ended, not as it ends: a join in between still
