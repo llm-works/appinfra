@@ -5,7 +5,9 @@
 exists, and the errors a process task ends with."""
 
 import pickle
+import signal
 from collections.abc import AsyncIterator
+from multiprocessing.process import BaseProcess
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -96,20 +98,45 @@ def test_a_child_killed_before_its_publication_is_signalled_under_the_lock() -> 
 
 
 @pytest.mark.parametrize(
-    "pid", [MagicMock(), 0, 1, 4321], ids=["mock", "zero", "one", "unrelated"]
+    ("real", "pid", "group"),
+    [
+        (False, 4321, 4321),  # not a process started here
+        (True, MagicMock(), 1),  # a mock's pid is 1 as an int
+        (True, 0, 0),
+        (True, 1, 1),
+        (True, 4321, 4320),  # not leading a group of its own
+    ],
+    ids=["mock_process", "mock_pid", "zero", "one", "not_leading"],
 )
 def test_a_group_is_killed_only_for_a_real_child_leading_one(
-    monkeypatch: pytest.MonkeyPatch, pid: Any
+    monkeypatch: pytest.MonkeyPatch, real: bool, pid: Any, group: int
 ) -> None:
-    """A mock's pid is 1 as an int: killpg(1) would reach every process the
-    user may signal. A process not started here is sent its own kill()."""
+    """killpg(1) or killpg(0) would reach every process the user may signal,
+    or this one's group: anything but a leading child is sent its own kill()."""
     killpg = MagicMock()
     monkeypatch.setattr(process_module.os, "killpg", killpg)
-    child = MagicMock(pid=pid)
+    monkeypatch.setattr(process_module.os, "getpgid", MagicMock(return_value=group))
+    child = MagicMock(spec=BaseProcess if real else None, pid=pid)
     child.is_alive.return_value = True
     process_module._kill(child, own_group=True)
     killpg.assert_not_called()
     child.kill.assert_called_once()
+
+
+@pytest.mark.parametrize("no_group", [False, True], ids=["group", "no_group"])
+def test_a_child_leading_its_group_is_killed_by_it(
+    monkeypatch: pytest.MonkeyPatch, no_group: bool
+) -> None:
+    """A child leading its group is killed by it; its own kill() follows if
+    the group is gone."""
+    killpg = MagicMock(side_effect=ProcessLookupError if no_group else None)
+    monkeypatch.setattr(process_module.os, "killpg", killpg)
+    monkeypatch.setattr(process_module.os, "getpgid", MagicMock(return_value=4321))
+    child = MagicMock(spec=BaseProcess, pid=4321)
+    child.is_alive.return_value = True
+    process_module._kill(child, own_group=True)
+    killpg.assert_called_once_with(4321, signal.SIGKILL)
+    assert child.kill.call_count == (1 if no_group else 0)
 
 
 def test_an_interrupt_as_its_stop_is_set_still_kills_the_child(

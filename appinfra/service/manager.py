@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The manager of a Services, its supervisor: the one owner of its services'
-names, dependencies, start deadlines, restarts and stop."""
+names, dependencies, restarts and stop."""
 
 from __future__ import annotations
 
