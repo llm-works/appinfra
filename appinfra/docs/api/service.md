@@ -74,11 +74,12 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, config)` starts the manager task on `spawner`, a `Runtime` as a rule,
-and returns it once it runs: a `Services`, which is a `Task`. With a `Runtime` that is at once;
-a `Pool` with no free slot, or an `After` whose promise is not settled yet, holds the task back,
-and `start()` with it, without a bound. It waits, so it is not for an event loop's thread: there
-it raises `RuntimeError`, as it does if the task ended before it ran.
+`Services.start(spawner, config, *, timeout=None, stop=None)` starts the manager task on
+`spawner`, a `Runtime` as a rule, and returns it once it runs: a `Services`, which is a `Task`.
+With a `Runtime` that is at once; a `Pool` with no free slot, or an `After` whose promise is not
+settled yet, holds the task back, and `start()` with it: `timeout` and `stop` bound the wait, with
+`TimeoutError` or `StoppedError`, and the task is then cancelled. It waits, so it is not for an
+event loop's thread: there it raises `RuntimeError`, as it does if the task ended before it ran.
 The manager runs in the caller's process; its
 services run where `spawn()` or `config.target` says (see
 [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager one of its

@@ -21,6 +21,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     StoppedError,
+    StopSignal,
     Target,
     TaskKind,
     TaskState,
@@ -303,7 +304,7 @@ def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
         started: Chan[Services] = Chan(1)
         starter = threading.Thread(
             target=lambda: started.send(
-                Services.start(pool, Config(target=Target.LOCAL))
+                Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
             )
         )
         starter.start()
@@ -315,9 +316,33 @@ def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
             held.set()
         services = started.recv(timeout=DUE)
         starter.join(DUE)
+        assert not starter.is_alive()
         assert all(holder.join(DUE) for holder in holders)
         services.spawn(Tier(lg, "svc", steps)).wait_ready(DUE)
         assert services.cancel().join(DUE)
+
+
+@pytest.mark.parametrize("given_up", ["timeout", "stop"])
+def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> None:
+    """Its manager is cancelled, not left pending for the slot."""
+    held = threading.Event()
+    with Runtime(lg) as rt:
+        pool = Pool(rt, 1)
+        holder = pool.spawn(held.wait, DUE)
+        try:
+            if given_up == "timeout":
+                # The slot is held, so the manager cannot run: no wait needed
+                with pytest.raises(TimeoutError):
+                    Services.start(pool, Config(target=Target.LOCAL), timeout=0)
+            else:
+                stop = StopSignal()
+                stop.set()
+                with pytest.raises(StoppedError):
+                    Services.start(pool, Config(target=Target.LOCAL), stop=stop)
+        finally:
+            held.set()
+        assert holder.join(DUE)
+        assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
 
 
 def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
@@ -326,7 +351,7 @@ def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
 
     def start(pool: Pool) -> None:
         try:
-            Services.start(pool, Config(target=Target.LOCAL))
+            Services.start(pool, Config(target=Target.LOCAL), timeout=DUE)
         except BaseException as e:
             raised.send(e)
         else:
@@ -344,6 +369,7 @@ def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
         finally:
             held.set()
             starter.join(DUE)
+        assert not starter.is_alive()
         assert holder.join(DUE)
     assert isinstance(error, RuntimeError)
     assert "the Services ended before it started" in str(error)

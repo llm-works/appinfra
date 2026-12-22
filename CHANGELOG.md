@@ -144,7 +144,7 @@ For API stability guarantees and deprecation policy, see
   `services.cancel(timeout)` does: all told at once, each finalizing after the services depending
   on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
   the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
-  `Services.start()` returns once its task runs, without a bound; not for an event loop's thread.
+  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
 - `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
   the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
   running then is logged.

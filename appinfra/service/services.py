@@ -62,14 +62,23 @@ class Services(Task):
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
-    def start(cls, spawner: Spawner, config: Config) -> Services:
+    def start(
+        cls,
+        spawner: Spawner,
+        config: Config,
+        *,
+        timeout: float | None = None,
+        stop: StopSignal | None = None,
+    ) -> Services:
         """Start the manager task on *spawner*, a Runtime as a rule; returns
         once it runs, which a full Pool or an unsettled After holds back.
-        Not for an event loop's thread.
+        Not for an event loop's thread. Given up on, the task is cancelled.
 
         Raises:
             RuntimeError: On an event loop's thread, or if the task ended
                 before it ran.
+            TimeoutError: If it has not run within *timeout* seconds.
+            StoppedError: If *stop* is set meanwhile.
         """
         if asyncio._get_running_loop() is not None:  # before a manager is left
             raise RuntimeError(
@@ -92,7 +101,7 @@ class Services(Task):
             target=Target.LOCAL,
             done=done,
         )
-        services = _scope_of(up, done)
+        services = _scope_of(manager, up, done, timeout, stop)
         if services is None:
             raise RuntimeError("the Services ended before it started")
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
@@ -260,11 +269,20 @@ def _left(deadline: float | None) -> float | None:
 
 
 def _scope_of(
-    up: Promise[Scope[ServiceTask] | None], done: Chan[TaskDone]
+    manager: Task,
+    up: Promise[Scope[ServiceTask] | None],
+    done: Chan[TaskDone],
+    timeout: float | None,
+    stop: StopSignal | None,
 ) -> Scope[ServiceTask] | None:
-    """The services' scope, which the manager settles *up* with as it runs;
-    None if *done* tells it ended first."""
-    select(ChanRecv(up), ChanRecv(done))
+    """The services' scope, which *manager* settles *up* with as it runs;
+    None if *done* tells it ended first. TimeoutError, StoppedError as
+    select(), *manager* then cancelled."""
+    try:
+        select(ChanRecv(up), ChanRecv(done), timeout=timeout, stop=stop)
+    except BaseException:
+        manager.cancel()  # given up on: not left to take a slot later
+        raise
     # A no-op if it ran: then its scope, though it may have ended since
     up.settle(None)
     return up.wait(0)
