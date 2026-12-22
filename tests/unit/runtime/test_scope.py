@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import contextvars
 from abc import ABCMeta, abstractmethod
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from appinfra.runtime import Config, Runtime, Scheduler, Scope, Task
-from appinfra.runtime.core.child import _ChildRuntime
+from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.child import Asker, _asker, _ChildRuntime, _InChildRuntime
 from appinfra.runtime.core.sent import PLAIN, InScope
 
 
@@ -185,3 +188,20 @@ def test_a_scope_made_in_a_child_has_its_name_without_making_a_runtime() -> None
     child._parts = (MagicMock(), MagicMock(), MagicMock(), InScope("outer", PLAIN), 1)
     assert Scope(Scope(child))._default_name() == "outer"
     assert child._runtime is None
+
+
+def test_a_spawn_in_a_child_leaves_the_spawning_tasks_context_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another task may read there, meanwhile, which scope that task is in."""
+    asker = Asker(1, InScope("its own", PLAIN))
+    caller = contextvars.copy_context()
+    seen: list[Asker | None] = []
+
+    def spawn_as(*_: Any, **__: Any) -> None:
+        seen.extend((_asker.get(), caller.get(_asker)))
+
+    monkeypatch.setattr(_Runtime, "_spawn_as", spawn_as)
+    runtime = object.__new__(_InChildRuntime)
+    caller.run(runtime._spawn_known, asker)
+    assert seen == [asker, None]

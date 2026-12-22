@@ -7,6 +7,7 @@ join() waits for each; a failure stays with its task; ended tasks are dropped.""
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import os
 import sys
@@ -1246,17 +1247,23 @@ def holds_one_in_a_local_scope(pooled: bool, ids: Chan[tuple[int, str | None]]) 
     return this_task().stop.wait(DUE)
 
 
-def named_past_a_sibling() -> str | None:
-    """In a task of a scope: the name of a LOCAL task in an unnamed scope made
-    here, spawned by a task of a named one beside it."""
+def named_past_a_sibling(target: Target, done: Chan[TaskDone]) -> list[str | None]:
+    """In a task of a scope: the names of tasks in two unnamed scopes of this
+    task, one made here and one in a task of a named scope beside them, each
+    spawned into by that task and by this one."""
     me = this_task()
-    x, y = Scope(me, name="x"), Scope(me)
+    x, scopes = Scope(me, name="x"), [Scope(me)]
 
-    def in_x() -> str | None:
-        return me.spawn(int, target=Target.LOCAL, scope=y).name
+    def spawned() -> list[str | None]:
+        call = functools.partial(me.spawn, int, target=target, done=done)
+        return [call(scope=scope).name for scope in scopes]
 
-    name: str | None = x.spawn(in_x, target=Target.LOCAL).wait(DUE)
-    return name
+    def in_x() -> list[str | None]:
+        scopes.append(Scope(me))
+        return spawned()
+
+    names: list[str | None] = x.spawn(in_x, target=Target.LOCAL).wait(DUE)
+    return names + spawned()
 
 
 def made_in_a_grandchild(target: Target) -> str:
@@ -1465,14 +1472,18 @@ class TestTaskType:
             assert type(held) is Task
             assert name == held.name == "outer"
 
+    @pytest.mark.parametrize("name", ["outer", None])
     @pytest.mark.parametrize("target", list(Target))
     def test_an_unnamed_scope_names_its_tasks_as_the_one_it_is_in(
-        self, spawning_rt: Runtime, target: Target
+        self, spawning_rt: Runtime, target: Target, name: str | None
     ) -> None:
-        """Not as the scope of the task that spawns them, in any process."""
-        with Scope(spawning_rt, name="outer") as scope:
-            task = scope.spawn(named_past_a_sibling, target=target)
-            assert task.wait(DUE) == "outer"
+        """Not as that of the task that makes it or spawns them, in any process."""
+        with Scope(spawning_rt, name=name) as scope:
+            for of in (Target.LOCAL, Target.ISOLATED):
+                done: Chan[TaskDone] = Chan(None)
+                task = scope.spawn(named_past_a_sibling, of, done, target=target)
+                assert task.wait(DUE) == [name] * 4
+                assert [done.recv(DUE).name for _ in range(4)] == [name] * 4
 
     @pytest.mark.parametrize("target", [Target.SCHED, Target.ISOLATED])
     def test_a_scope_made_in_a_child_is_the_scope_of_its_other_processes(

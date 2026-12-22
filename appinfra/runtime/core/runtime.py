@@ -309,7 +309,8 @@ class Runtime(_Runtime):
             scope = _mirror(self if scope is None else scope, view)
         nested = self._is_nested(process)
 
-        def spawn(name: str | None) -> Task:
+        def spawn(_: str | None) -> Task:
+            # Not a default of *scope*'s: the child gave it its scopes' name
             by = on if scope is None else scope
             call = (by, fn, args, name, done, target, derive_lg, task_id)
             if _is_scheduler(on):

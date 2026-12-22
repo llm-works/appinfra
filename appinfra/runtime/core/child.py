@@ -61,6 +61,11 @@ def _asking_as(asker: Asker | None) -> Iterator[None]:
         _asker.reset(token)
 
 
+def _asker_of(task: _Task | None) -> Asker | None:
+    """What *task*, or if None the running one, asks the main runtime as."""
+    return _asker.get() if task is None else task._context.get(_asker)
+
+
 def _view_of(binding: Binding) -> InScope | None:
     """*binding*, a Scope made here, as the main process holds its tasks;
     None for any other. TypeError for a task_type that does not pickle."""
@@ -147,7 +152,7 @@ class _InChildRuntime(_Runtime):
         # The Scope the main process holds it in: the one made here that it is
         # in, or the main process's own
         view = _view_of(binding)
-        held = self._main_scope() if view is None else view
+        held = self._main_scope(None) if view is None else view
         here = (binding, fn, args, name or held.name, done, target, derive_lg)
         # Got before the spawn: a class that cannot be had here spawns nothing
         made = held.task_type.get()
@@ -155,10 +160,10 @@ class _InChildRuntime(_Runtime):
             return _spawned_as(made, lambda: self._spawn_joined(asker, view, *here))
         return _spawned_as(made, lambda: self._spawn_asked(asker, view, *here, task_id))
 
-    def _main_scope(self) -> InScope:
-        """The main process's Scope that a task spawned here is in, as this
-        process has it: that of the task that spawns it."""
-        asker = _asker.get()
+    def _main_scope(self, task: _Task | None) -> InScope:
+        """The main process's Scope that *task*, or if None the running one,
+        is in, as this process has it; what it spawns here is in it too."""
+        asker = _asker_of(task)
         return self._scope if asker is None else asker.scope
 
     def _spawn_asked(
@@ -214,8 +219,15 @@ class _InChildRuntime(_Runtime):
     ) -> Task:
         """_Runtime._spawn_as(), for a task that runs here and asks the main
         runtime as *asker*."""
-        with _asking_as(asker):
-            return super()._spawn_as(*call, context_id=context_id)
+        spawn_as = super()._spawn_as
+
+        def spawn() -> Task:
+            _asker.set(asker)
+            return spawn_as(*call, context_id=context_id)
+
+        # In a copy: the caller's own context, read by _main_scope() from any
+        # thread, says throughout which Scope the caller is in
+        return contextvars.copy_context().run(spawn)
 
     def _spawn_joined(
         self,
@@ -384,10 +396,10 @@ class _ChildRuntime:
         """_Runtime._spawn_for() on the child's runtime."""
         return self._running()._spawn_for(binding, *call)
 
-    def _main_scope(self) -> InScope:
+    def _main_scope(self, task: _Task | None) -> InScope:
         """As _InChildRuntime._main_scope(), without making the runtime."""
         assert self._parts is not None  # open() comes before the call
-        asker = _asker.get()
+        asker = _asker_of(task)
         return self._parts[3] if asker is None else asker.scope
 
     def spawn_own(

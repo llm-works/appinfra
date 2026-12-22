@@ -87,10 +87,12 @@ class Scope(Branch[T], Generic[T]):
         self._task_type = _checked(task_type)
         self._sent: SentClass | None = None  # _in_scope()'s, once made
         self._name = name
-        # Nested in none, in a child: the name of the main process's Scope there
+        # Nested in none, in a child: the name of the main process's Scope that
+        # its owner, not the task making it, is in
         in_child = isinstance(self._on, _ChildRuntime | _InChildRuntime)
         asks = in_child and self._outer_scope is None
-        self._name_there = self._on._main_scope().name if asks else None
+        there = self._on._main_scope(self._owner_task()) if asks else None
+        self._name_there = None if there is None else there.name
         # Held across a spawn, and taken as a cancel begins: no spawn straddles
         # it, so the cancel sees every task. The spawner must not wait
         self._spawn_lock = threading.Lock()
