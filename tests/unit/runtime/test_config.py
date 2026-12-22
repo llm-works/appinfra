@@ -54,7 +54,7 @@ class TestConfig:
         """A task its hard stop did not end at once is lost then."""
         assert Config(kill_timeout=0).kill_timeout == 0
 
-    @pytest.mark.parametrize("bad", [-1.0, float("inf"), True])
+    @pytest.mark.parametrize("bad", [-1.0, float("inf"), True, Decimal("1e1000")])
     def test_a_kill_timeout_must_be_finite_and_not_negative(self, bad: float) -> None:
         with pytest.raises(ValueError, match="kill_timeout"):
             Config(kill_timeout=bad)
@@ -78,9 +78,18 @@ class TestConfig:
             ProcessConfig(own_process_group=bad)  # type: ignore[arg-type]
 
     @pytest.mark.parametrize(
-        "bad", [0, -1.0, float("inf"), pytest.param(10**400, id="too-large")]
+        "bad",
+        [
+            0,
+            -1.0,
+            float("inf"),
+            pytest.param(10**400, id="too-large"),
+            Decimal("1e1000"),
+            Decimal("1e-1000"),
+        ],
     )
     def test_seconds_must_be_positive_and_finite(self, bad: float) -> None:
+        """Also as the float they are kept as."""
         with pytest.raises(ValueError, match="stop_timeout"):
             Config(stop_timeout=bad)
 

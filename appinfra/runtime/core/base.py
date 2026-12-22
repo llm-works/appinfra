@@ -499,10 +499,10 @@ class _Runtime:
     def _cancel_one(self, t: _Task, cancel: Reach | TimeoutContext) -> None:
         """_cancel_with() for a task that owns no scope, allocating nothing
         under the lock: a collection an allocation sets off would hold it."""
-        now = time.monotonic()
         ctx = cancel if isinstance(cancel, TimeoutContext) else cancel.context(t)
         interrupt = self._give_times((ctx,))
-        entry = (due_at(ctx, now), t.id)
+        # The time read once the policy has answered, however long it took
+        entry = (due_at(ctx, time.monotonic()), t.id)
         ends = arm = False
         with self._lock:
             # Under the lock hold() takes: a scope held after this sees the
@@ -576,7 +576,6 @@ class _Runtime:
         cancel: each marked, and to be killed if it still runs at its deadline.
         Marked once their policy has given them their time, asked off the lock
         as it is anyone's code; then so is what joined meanwhile."""
-        now = time.monotonic()
         marked: list[_Task] = []
         with self._lock:
             found = walk()
@@ -586,7 +585,7 @@ class _Runtime:
             interrupt = self._give_times(contexts, interrupt)
             with self._lock:
                 marked += self._mark(found)
-                arm = self._set_deadlines(found.tasks, now)
+                arm = self._set_deadlines(found.tasks)
                 # Only those: a spawn after this finds the cancel, as marked
                 found = find_joined(found)
             self._arm(arm)
@@ -617,12 +616,12 @@ class _Runtime:
         return [task for task, _ in found.tasks if not task.ended]
 
     def _set_deadlines(
-        self, reached: list[tuple[_Task, TimeoutContext]], now: float
+        self, reached: list[tuple[_Task, TimeoutContext]]
     ) -> float | None:
         """Under the lock: give each task *reached* the deadline of its context,
-        *now* at the earliest, unless it has an earlier one; the deadline to
-        arm a timer for, None if the one armed comes first."""
-        arm = None
+        now at the earliest, unless it has an earlier one; the deadline to arm
+        a timer for, None if the one armed comes first."""
+        now, arm = time.monotonic(), None
         for task, ctx in reached:
             if task.ended:
                 continue

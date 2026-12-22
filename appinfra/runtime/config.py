@@ -135,10 +135,12 @@ class Config:
 
 
 def _check_positive(name: str, value: float) -> float:
-    """*value* as a float; ValueError unless a positive, finite number."""
+    """*value* as a float; ValueError unless a positive, finite number, also
+    as that float."""
     try:
-        if not isinstance(value, bool) and 0 < value < math.inf:
-            return float(value)
+        valid = not isinstance(value, bool) and 0 < value < math.inf
+        if valid and 0 < (number := float(value)) < math.inf:
+            return number
     except OverflowError:  # an int too large for one
         pass
     raise ValueError(

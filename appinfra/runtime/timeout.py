@@ -16,10 +16,12 @@ from .core.kind import TaskKind
 
 
 def check_kill_timeout(seconds: float) -> float:
-    """*seconds* as a float; ValueError unless a finite number, 0 or more."""
+    """*seconds* as a float; ValueError unless a finite number, 0 or more, also
+    as that float."""
     try:
-        if not isinstance(seconds, bool) and 0 <= seconds < math.inf:
-            return float(seconds)
+        valid = not isinstance(seconds, bool) and 0 <= seconds < math.inf
+        if valid and (number := float(seconds)) < math.inf:
+            return number
     except OverflowError:  # an int too large for one
         pass
     raise ValueError(
@@ -153,9 +155,11 @@ class Reduced(TimeoutPolicy):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if isinstance(self.share, bool) or not 0 < self.share <= 1:
-            raise ValueError(f"share must be in (0, 1], not {self.share!r}")
-        object.__setattr__(self, "share", float(self.share))
+        given = self.share
+        # Above 0 also as the float it is kept as
+        if isinstance(given, bool) or not 0 < given <= 1 or not float(given):
+            raise ValueError(f"share must be in (0, 1], not {given!r}")
+        object.__setattr__(self, "share", float(given))
 
     def give(self, ctx: TimeoutContext) -> float:
         """*share* of its owner's timeout; the cancel's own total with none."""

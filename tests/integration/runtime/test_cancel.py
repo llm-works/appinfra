@@ -255,6 +255,20 @@ def test_a_task_that_joins_past_the_deadline_is_due_at_once(rt: Runtime) -> None
     assert joined <= late._t.deadline <= time.monotonic()  # Private
 
 
+@pytest.mark.parametrize("scoped", [False, True], ids=["task", "scope"])
+def test_a_deadline_past_once_the_policy_answers_is_now(
+    rt: Runtime, asked: type[Asked], scoped: bool
+) -> None:
+    """Not before the policy was asked, however long it took."""
+    scope: Scope = Scope(rt)
+    task = scope.spawn(nest, Chan(None), 1)
+    at: list[float] = []
+    asked.first.append(lambda: at.append(time.monotonic()))
+    (scope if scoped else task).cancel(asked(0.0, kill_timeout=0.0))
+    assert task.join(DUE)
+    assert at[0] <= task._t.deadline <= time.monotonic()  # Private
+
+
 def test_leaving_a_cancelled_scope_goes_on_with_its_cancel(
     rt: Runtime, asked: type[Asked]
 ) -> None:

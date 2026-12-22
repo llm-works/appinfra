@@ -64,7 +64,9 @@ def test_a_policys_numbers_are_kept_as_floats() -> None:
 TOO_LARGE = pytest.param(10**400, id="too-large")  # for a float
 
 
-@pytest.mark.parametrize("kill", [-1.0, math.nan, math.inf, True, TOO_LARGE])
+@pytest.mark.parametrize(
+    "kill", [-1.0, math.nan, math.inf, True, TOO_LARGE, Decimal("1e1000")]
+)
 def test_a_kill_timeout_is_finite_seconds_zero_or_more(kill: float) -> None:
     with pytest.raises(ValueError, match="kill_timeout"):
         Flat(1.0, kill_timeout=kill)
@@ -80,7 +82,7 @@ def test_a_timeout_is_seconds_zero_or_more(timeout: float) -> None:
         Reduced(timeout)
 
 
-@pytest.mark.parametrize("share", [0.0, 1.5, -0.1, math.nan, False])
+@pytest.mark.parametrize("share", [0.0, 1.5, -0.1, math.nan, False, Decimal("1e-1000")])
 def test_a_share_is_in_zero_to_one(share: float) -> None:
     with pytest.raises(ValueError, match="share"):
         Reduced(1.0, share=share)
