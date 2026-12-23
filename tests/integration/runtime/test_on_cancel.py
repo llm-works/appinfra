@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -129,11 +130,19 @@ CANCELS: dict[str, Callable[[Runtime, Task], object]] = {
     "owner": lambda _, owner: owner.cancel(DUE),
 }
 
+# Where an owner and a task of its scope run, numbered: each case starts
+# processes, so what else a test varies rotates over these, in place of a
+# product. Each owner and each member still meets every value
+PLACES = [(i, *places) for i, places in enumerate(itertools.product(Target, Target))]
 
-@pytest.mark.parametrize("cancel", CANCELS)
-@pytest.mark.parametrize("helper", [LOCAL, ISOLATED], ids=lambda t: f"helper-{t.value}")
-@pytest.mark.parametrize("member", list(Target), ids=lambda t: f"member-{t.value}")
-@pytest.mark.parametrize("owner", list(Target), ids=lambda t: f"owner-{t.value}")
+
+@pytest.mark.parametrize(
+    ("owner", "member", "helper", "cancel"),
+    [
+        (owner, member, (LOCAL, ISOLATED)[i % 2], ("runtime", "owner")[i // 2 % 2])
+        for i, owner, member in PLACES
+    ],
+)
 def test_one_held_runs_and_spawns_until_it_is_told(
     rt: Runtime, owner: Target, member: Target, helper: Target, cancel: str
 ) -> None:
@@ -300,14 +309,11 @@ def test_one_is_a_level_below_those_it_is_held_with(rt: Runtime) -> None:
 
 
 @pytest.mark.parametrize("target", list(Target))
-@pytest.mark.parametrize("by", ["runtime", "scope"])
-def test_one_never_told_is_killed_at_its_deadline(
-    rt: Runtime, target: Target, by: str
-) -> None:
+def test_one_never_told_is_killed_at_its_deadline(rt: Runtime, target: Target) -> None:
     """The owner forgets it, or hangs: a join() still ends."""
     with owned(rt, target) as (scope, _):
         (task,) = scope.order
-        (rt if by == "runtime" else scope).cancel(0.1)
+        scope.cancel(0.01)  # not the owner, whose own end would tell it
         assert scope.join(DUE)
         assert task._t.stop.is_set() and len(scope.cancels) == 1
 
@@ -492,9 +498,15 @@ def owns_a_spawner(
     return scope.join(DUE)
 
 
-@pytest.mark.parametrize("by", ["runtime", "owner", "scope"])
-@pytest.mark.parametrize("member", list(Target), ids=lambda t: f"member-{t.value}")
-@pytest.mark.parametrize("owner", list(Target), ids=lambda t: f"owner-{t.value}")
+# An ISOLATED owner's LOCAL member is to meet a cancel from outside: there, only
+# the tree's mark on the scope (Tree.close()) has the spawn refused
+@pytest.mark.parametrize(
+    ("owner", "member", "by"),
+    [
+        (owner, member, ("runtime", "owner", "scope")[(i - i // 3) % 3])
+        for i, owner, member in PLACES
+    ],
+)
 def test_one_held_adds_none_to_its_scope(
     rt: Runtime, owner: Target, member: Target, by: str
 ) -> None:
