@@ -240,6 +240,8 @@ For API stability guarantees and deprecation policy, see
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
 - `make deps` shows the newest release in green when CI already installs it.
+- `cq dup`, part of `make check`, takes about half the time: pylint no longer builds the modules
+  that the checked classes inherit from.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python

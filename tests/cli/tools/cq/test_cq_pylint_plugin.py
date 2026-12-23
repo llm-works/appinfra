@@ -13,43 +13,55 @@ from astroid.manager import AstroidManager
 
 from appinfra.cli.tools.cq.pylint_plugin import register
 
-_SOURCE = "import {mod}\n\nobj = {mod}.C()\nobj.x = 1\n"
+# What astroid infers with, and code that makes it do so on something from {mod}
+HOOKS = {
+    "delayed_assattr": (AstroidBuilder, "obj = {mod}.C()\nobj.x = 1\n"),
+    "visit_transforms": (AstroidManager, "class D({mod}.C):\n    pass\n"),
+}
 
 
 def _built_after_parse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mod: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mod: str, code: str
 ) -> bool:
-    """Parse code that sets an attribute on an object from mod; report whether mod got built."""
+    """Parse code that uses mod; report whether mod got built."""
     (tmp_path / f"{mod}.py").write_text("class C:\n    pass\n")
     monkeypatch.syspath_prepend(tmp_path)
     cache = AstroidManager().astroid_cache
     try:
-        astroid.parse(_SOURCE.format(mod=mod))
+        astroid.parse(f"import {mod}\n\n{code.format(mod=mod)}")
         return mod in cache
     finally:
         cache.pop(mod, None)
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("hook", HOOKS)
 class TestPylintPlugin:
-    """register() turns off astroid's attribute inference."""
+    """register() turns off astroid's inference."""
 
-    def test_attribute_assignment_builds_its_module_without_plugin(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_inference_builds_the_module_without_plugin(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str
     ):
-        assert _built_after_parse(tmp_path, monkeypatch, "cq_plugin_dep_plain")
+        code = HOOKS[hook][1]
+        assert _built_after_parse(tmp_path, monkeypatch, f"cq_plain_{hook}", code)
 
-    def test_attribute_assignment_leaves_its_module_unbuilt(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_the_plugin_leaves_the_module_unbuilt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str
     ):
-        monkeypatch.setattr(
-            AstroidBuilder, "delayed_assattr", AstroidBuilder.delayed_assattr
-        )
+        for name, (owner, _) in HOOKS.items():
+            monkeypatch.setattr(owner, name, getattr(owner, name))  # undone at the end
         register(MagicMock())
-        assert not _built_after_parse(tmp_path, monkeypatch, "cq_plugin_dep_patched")
+        code = HOOKS[hook][1]
+        assert not _built_after_parse(tmp_path, monkeypatch, f"cq_skip_{hook}", code)
 
     @pytest.mark.unit
-    def test_fails_when_astroid_lacks_the_method(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.delattr(AstroidBuilder, "delayed_assattr")
-        with pytest.raises(RuntimeError, match="delayed_assattr"):
+    def test_fails_when_astroid_lacks_the_method(
+        self, monkeypatch: pytest.MonkeyPatch, hook: str
+    ):
+        """And replaces nothing."""
+        monkeypatch.delattr(HOOKS[hook][0], hook)
+        before = [getattr(owner, name, None) for name, (owner, _) in HOOKS.items()]
+        with pytest.raises(RuntimeError, match=hook):
             register(MagicMock())
+        after = [getattr(owner, name, None) for name, (owner, _) in HOOKS.items()]
+        assert after == before
