@@ -246,6 +246,8 @@ For API stability guarantees and deprecation policy, see
   that the checked classes inherit from.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
+- The `check` extra requires `coverage>=7.10.7` (was `>=7.4.0`) and `pytest-cov>=6.1.0` (was
+  `>=4.0.0`), the oldest releases that `make check`'s coverage plugins and their tests support.
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.

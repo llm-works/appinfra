@@ -34,9 +34,7 @@ def _analyze_once(session: pytest.Session) -> None:
     analyses: dict[tuple[object, int], object] = {}
 
     def once(morf: object, *args: object, **kwargs: object) -> object:
-        # A report can have a precision of its own; coverage 7.4 passes the file as an object
-        # that cannot be a key
-        key = (getattr(morf, "filename", morf), cov.config.precision)
+        key = (morf, cov.config.precision)  # a report can have a precision of its own
         if key not in analyses:
             analyses[key] = analyze(morf, *args, **kwargs)
         return analyses[key]
