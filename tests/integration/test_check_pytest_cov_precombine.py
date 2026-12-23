@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """check_pytest/pytest_cov_precombine.py combines a run's coverage data files in several
-processes, losing none of what they hold."""
+processes, losing none of what they hold, and has the reports share a file's analysis."""
 
 import contextlib
 import importlib.util
+import os
 import signal
 import sqlite3
 import subprocess
@@ -336,3 +337,42 @@ def test_a_missing_controller_is_reported_unless_coverage_is_off(no_cov: bool) -
     else:
         with pytest.raises(RuntimeError, match="controller not found"):
             _load()._precombine_run(session)
+
+
+_COUNTS_ANALYSES = """
+import coverage
+
+precisions = []
+analyze = coverage.Coverage._analyze
+
+def counting(self, *args, **kwargs):
+    precisions.append(self.config.precision)
+    return analyze(self, *args, **kwargs)
+
+coverage.Coverage._analyze = counting
+
+def pytest_terminal_summary(terminalreporter):
+    terminalreporter.line(f"analyzed at precision {precisions}")
+"""
+
+
+def test_reports_of_one_precision_share_a_files_analysis(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pytest-cov's total and table take --cov-precision, its JSON report the configured one."""
+    pythonpath = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", f"{_PLUGIN.parent}{os.pathsep}{pythonpath}")
+    # Not measured by the coverage run these tests are in too
+    monkeypatch.delenv("COVERAGE_PROCESS_CONFIG", raising=False)
+    pytester.makepyfile(mod="a = 1\nif not a:\n    a = 2\nb = a")
+    pytester.makepyfile("import mod\n\ndef test_mod():\n    assert mod.b == 1")
+    pytester.makeconftest(_COUNTS_ANALYSES)
+    reports = ("--cov-report=term", "--cov-report=json", "--cov-precision=1")
+
+    result = pytester.runpytest_subprocess(
+        "-p", "pytest_cov_precombine", "--cov=mod", *reports
+    )
+
+    result.stdout.fnmatch_lines(
+        ["analyzed at precision [[]1, 0[]]", "mod.py *75.0%", "TOTAL *75.0%"]
+    )

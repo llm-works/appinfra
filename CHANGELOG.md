@@ -141,7 +141,8 @@ For API stability guarantees and deprecation policy, see
   collector's reach, which cuts the 2–3s their pytest-xdist workers spent exiting and halves the
   time of the coverage report.
 - `make check`'s coverage run combines its coverage data files in parallel before pytest-cov
-  reads them: about 1.5s less for a run whose tests start many measured subprocesses.
+  reads them: about 1.5s less for a run whose tests start many measured subprocesses. The
+  report then analyzes each source file once, where pytest-cov 7.1 does it twice.
 - **Breaking:** `Services.remove(name, timeout=None)` cancels the run as `Task.cancel(timeout)`
   does: the runtime kills one not ended in time (its `stop_timeout` by default; 0: at once).
   `timeout` no longer bounds the wait for the manager's answer.
