@@ -172,10 +172,10 @@ rich        13.0.0  14.0.0  13.9.4     ✓         15.0.0     capped (2 majors)
 ```
 
 `ci` is the version a fresh install (as in CI) gets, `✓` when it matches the installed one;
-`available` is the newest release, if newer than the installed one. Releases come from
-`pip index versions`, so from the indexes pip is configured with. Both targets query the index, so
-they are not part of `make check`. Flags such as `--include-pre` or `--no-color` go in
-`APPINFRA_DEV_DEPS_ARGS`.
+`available` is the newest release, if newer than the installed one, in green when CI already gets
+it. Releases come from `pip index versions`, so from the indexes pip is configured with. Both
+targets query the index, so they are not part of `make check`. Flags such as `--include-pre` or
+`--no-color` go in `APPINFRA_DEV_DEPS_ARGS`.
 
 `ci` assumes CI installs every optional-dependency group, as `make setup` does. A project whose CI
 installs fewer names them, and the packages only the other groups need show `-`:

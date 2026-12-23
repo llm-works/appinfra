@@ -19,6 +19,7 @@ from tests.helpers.deps_report import V, load_deps_report, v
 # Distance colors: within a major, one major behind, two or more
 GAP0, GAP1, GAP2, RESET = "\033[0;93m", "\033[1;93m", "\033[1;91m", "\033[0m"
 CI = "\033[1;95m"  # the ci column: CI installs another version
+GREEN = "\033[0;32m"  # the available column: CI installs that version
 
 
 @pytest.fixture
@@ -255,9 +256,14 @@ class TestAvailable:
         row = dr.Row(v(installed), v(in_range), v(newest), "", "")
         assert dr._plain(dr.available(row)) == expected
 
-    def test_colored_by_its_distance(self, dr: ModuleType) -> None:
-        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), "", "")
-        assert dr._paint(dr.available(row), color=True) == f"{GAP2}3.0{RESET}"
+    @pytest.mark.parametrize(
+        ("ci", "color"), [("3.0", GREEN), ("1.9", GAP2), ("✓", GAP2), ("-", GAP2)]
+    )
+    def test_green_when_ci_installs_it_else_by_its_distance(
+        self, dr: ModuleType, ci: str, color: str
+    ) -> None:
+        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), "", ci)
+        assert dr._paint(dr.available(row), color=True) == f"{color}3.0{RESET}"
 
 
 class TestCiVersion:

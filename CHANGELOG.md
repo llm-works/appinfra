@@ -239,6 +239,7 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
+- `make deps` shows the newest release in green when CI already installs it.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
