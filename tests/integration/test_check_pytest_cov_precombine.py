@@ -255,6 +255,43 @@ def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
     assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
 
 
+def _damage(path: Path, page: int) -> None:
+    """Overwrite *page* of the data file *path*, counted from 1 as sqlite does."""
+    data = path.read_bytes()
+    at = (page - 1) * 4096
+    path.write_bytes(data[:at] + b"\xff" * 4096 + data[at + 4096 :])
+
+
+def test_a_file_damaged_only_where_coverage_does_not_read_keeps_its_data(
+    tmp_path: Path,
+) -> None:
+    """A long command line in its meta table has pages of its own."""
+    data_file, source, files = _data_files(tmp_path, 2)
+    damaged = Path(files[0])
+    with contextlib.closing(sqlite3.connect(damaged)) as db, db:
+        argv = ("sys_argv", "Q" * 40_000)
+        db.execute("insert or replace into meta values (?, ?)", argv)
+    _damage(damaged, damaged.read_bytes().index(b"Q" * 4092) // 4096 + 1)
+
+    _load()._precombine_run(_session(data_file, None))
+
+    assert _lines(tmp_path, source) == {1, 2}
+
+
+def test_a_file_whose_lines_are_malformed_is_removed(tmp_path: Path) -> None:
+    """Coverage opens it, and fails as it combines it."""
+    data_file, source, files = _data_files(tmp_path, 2)
+    with contextlib.closing(sqlite3.connect(files[0])) as db:
+        query = "select rootpage from sqlite_master where name = 'line_bits'"
+        (page,) = db.execute(query).fetchone()
+    _damage(Path(files[0]), page)
+    CoverageData(files[0]).read()
+
+    _load()._precombine_run(_session(data_file, None))
+
+    assert _lines(tmp_path, source) == {2}
+
+
 def test_the_controllers_own_file_stays_for_pytest_cov(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -139,7 +139,9 @@ def _is_cut_short(path: str) -> bool:
                 return True
             if db.execute("select 1 from coverage_schema").fetchone() is None:
                 return True
-            for table in ("meta", "file"):  # what coverage reads as it opens one
+            # What coverage reads to combine it, no more: it can use one damaged elsewhere
+            db.execute("select value from meta where key = 'has_arcs'").fetchall()
+            for table in ("file", "context", "line_bits", "arc", "tracer"):
                 db.execute(f"select * from {table}").fetchall()
     except sqlite3.DatabaseError as e:
         # On any other error it is gone, combined by now, or no database at all
