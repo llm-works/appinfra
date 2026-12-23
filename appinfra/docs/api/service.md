@@ -395,11 +395,11 @@ process with its attributes, and with its cause if that can be pickled. `SetupEr
 ## Cost
 
 An idle `AsyncService` on the event loop adds about 3.3 KiB over a plain asyncio task, over 5,000
-of them on CPython 3.12. A test holds it under 4 KiB at 200, where it reads about 3.4 KiB.
-`scripts/runtime_bench.py` prints, for this machine, the memory and the start, stop and
-request/reply rates of async services on the loop, sync services on threads and async services on
-`Scheduler` workers, beside the runtime's task kinds; `-s` sets the number of async services, `-t`
-of sync ones.
+of them on CPython 3.12. A test holds it under 4 KiB at 200, where it reads about 3.4 KiB on 3.12
+and 3.7 KiB on 3.14. `scripts/runtime_bench.py` prints, for this machine, the memory and the start,
+stop and request/reply rates of async services on the loop, sync services on threads and async
+services on `Scheduler` workers, beside the runtime's task kinds; `-s` sets the number of async
+services, `-t` of sync ones.
 
 ## See Also
 
