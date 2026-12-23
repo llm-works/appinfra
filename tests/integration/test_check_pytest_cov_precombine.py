@@ -225,6 +225,12 @@ def _session(data_file: str, own: CoverageData | None) -> SimpleNamespace:
     return SimpleNamespace(config=config)
 
 
+def _page_size(path: Path) -> int:
+    """The size of the pages of the data file *path*, which sqlite's build decides."""
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        return int(db.execute("pragma page_size").fetchone()[0])
+
+
 @pytest.mark.parametrize("cpus", [1, 4])
 def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int
@@ -238,7 +244,8 @@ def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
     empty.touch()
     with contextlib.closing(sqlite3.connect(no_version)) as db:
         db.executescript(SCHEMA)  # the version comes after, in a write of its own
-    malformed.write_bytes(Path(files[0]).read_bytes()[:-4096])  # its last page
+    whole = Path(files[0])
+    malformed.write_bytes(whole.read_bytes()[: -_page_size(whole)])  # its last page
     with pytest.raises(CoverageException, match="malformed"):
         CoverageData(str(malformed)).read()
     junk.write_bytes(b"not coverage data")
@@ -257,9 +264,9 @@ def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
 
 def _damage(path: Path, page: int) -> None:
     """Overwrite *page* of the data file *path*, counted from 1 as sqlite does."""
-    data = path.read_bytes()
-    at = (page - 1) * 4096
-    path.write_bytes(data[:at] + b"\xff" * 4096 + data[at + 4096 :])
+    data, size = path.read_bytes(), _page_size(path)
+    at = (page - 1) * size
+    path.write_bytes(data[:at] + b"\xff" * size + data[at + size :])
 
 
 def test_a_file_damaged_only_where_coverage_does_not_read_keeps_its_data(
@@ -268,10 +275,12 @@ def test_a_file_damaged_only_where_coverage_does_not_read_keeps_its_data(
     """A long command line in its meta table has pages of its own."""
     data_file, source, files = _data_files(tmp_path, 2)
     damaged = Path(files[0])
+    size = _page_size(damaged)
     with contextlib.closing(sqlite3.connect(damaged)) as db, db:
-        argv = ("sys_argv", "Q" * 40_000)
+        argv = ("sys_argv", "Q" * (10 * size))
         db.execute("insert or replace into meta values (?, ?)", argv)
-    _damage(damaged, damaged.read_bytes().index(b"Q" * 4092) // 4096 + 1)
+    last = damaged.read_bytes().rindex(b"Q") // size + 1
+    _damage(damaged, last - 1)  # it names the last, so a read of the row fails
 
     _load()._precombine_run(_session(data_file, None))
 
