@@ -68,7 +68,7 @@ class Expected:
     ends_at: int  # the index of the event that ends it
     reported: bool  # its outcome is the Report's
     stopped: bool  # else: stopped, or failed with ProcessExitError
-    closed: bool  # the child was reaped and closed
+    let_go: bool  # the child was reaped, and is held no more
     stop_sent: bool  # the child was sent its Stop
     killed: bool  # the child was sent SIGKILL
 
@@ -88,7 +88,7 @@ def expected(order: str, alive_at_io_end: bool) -> Expected:
         ends_at=ends_at,
         reported=reported,
         stopped=not reported and stopped_first,
-        closed=reaped,
+        let_go=reaped,
         stop_sent=stopped_first,
         killed=killed,
     )
@@ -163,7 +163,8 @@ def test_the_task_ends_once_as_the_order_gives(
         assert (task.exception, task.stopped) == (None, True)
     else:
         assert isinstance(task.exception, ProcessExitError) and not task.stopped
-    assert run.child.close.call_count == int(want.closed)
+    assert (task._process is None) == want.let_go
+    assert run.child.close.mock_calls == []  # another thread may be polling it
     assert run.crossing.stop_child.call_count == int(want.stop_sent)
     assert run.child.kill.call_count == int(want.killed)
 
