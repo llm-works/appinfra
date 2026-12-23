@@ -9,8 +9,8 @@ first combines them in several processes, each into one file, so pytest-cov find
 With few data files it leaves that to pytest-cov, and in a run without pytest-cov it does
 nothing. A process that fails leaves its files for pytest-cov.
 
-A measured process killed as it began to save leaves a file without data, of which pytest-cov
-would warn: those are removed.
+A measured process killed as it saves may leave a file that cannot be read, of which
+pytest-cov could only warn: those are removed.
 """
 
 from __future__ import annotations
@@ -130,16 +130,21 @@ def precombine(data_file: str, config_file: str, files: list[str], count: int) -
 
 
 def _is_cut_short(path: str) -> bool:
-    """True if the process that wrote *path* died before the schema's version was in it,
-    which coverage writes after the tables and before any data."""
+    """True if coverage cannot read *path* as the process that saved it was killed: before
+    the schema's version was in it, or amid a write, as coverage keeps no journal."""
     uri = f"{Path(path).as_uri()}?mode=ro"
     try:
         with contextlib.closing(sqlite3.connect(uri, timeout=0, uri=True)) as db:
             if db.execute("select 1 from sqlite_master").fetchone() is None:
                 return True
-            return db.execute("select 1 from coverage_schema").fetchone() is None
-    except sqlite3.Error:  # gone, combined by now, or not known to hold no data
-        return False
+            if db.execute("select 1 from coverage_schema").fetchone() is None:
+                return True
+            for table in ("meta", "file"):  # what coverage reads as it opens one
+                db.execute(f"select * from {table}").fetchall()
+    except sqlite3.DatabaseError as e:
+        # On any other error it is gone, combined by now, or no database at all
+        return getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT
+    return False
 
 
 def _precombine_run(session: pytest.Session) -> None:

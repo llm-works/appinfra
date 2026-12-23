@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from coverage import CoverageData
+from coverage.exceptions import CoverageException
 from coverage.sqldata import SCHEMA
 
 _PLUGIN = (
@@ -225,16 +226,21 @@ def _session(data_file: str, own: CoverageData | None) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize("cpus", [1, 4])
-def test_what_a_process_killed_as_it_began_to_save_left_is_removed(
+def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int
 ) -> None:
-    """It holds no data, and pytest-cov would warn of it, failing a strict run;
-    with too few files to combine here too."""
+    """pytest-cov could only warn of it, failing a strict run; with too few files
+    to combine here too."""
     data_file, source, files = _data_files(tmp_path, 6)
-    empty, no_version, junk = (Path(f"{data_file}.{n}") for n in ("e", "n", "junk"))
+    names = ("empty", "no_version", "malformed", "junk")
+    left = [Path(f"{data_file}.{name}") for name in names]
+    empty, no_version, malformed, junk = left
     empty.touch()
     with contextlib.closing(sqlite3.connect(no_version)) as db:
         db.executescript(SCHEMA)  # the version comes after, in a write of its own
+    malformed.write_bytes(Path(files[0]).read_bytes()[:-4096])  # its last page
+    with pytest.raises(CoverageException, match="malformed"):
+        CoverageData(str(malformed)).read()
     junk.write_bytes(b"not coverage data")
     plugin = _load()
     monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
@@ -243,8 +249,8 @@ def test_what_a_process_killed_as_it_began_to_save_left_is_removed(
     plugin._precombine_run(_session(data_file, None))
 
     assert len(_outputs(tmp_path)) == (2 if cpus == 4 else 0)
-    assert not empty.exists() and not no_version.exists()
-    assert junk.exists()  # not known to hold nothing: pytest-cov warns of it
+    # Not one that no kill leaves: pytest-cov warns of it
+    assert [path for path in left if path.exists()] == [junk]
     junk.unlink()
     assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
 
