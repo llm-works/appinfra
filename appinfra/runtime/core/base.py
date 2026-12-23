@@ -98,10 +98,20 @@ class _Runtime:
         self._ending = Ending(lg, self._lock, self._delivery, self._drop)
         # The tasks still running, and every cancel and kill of them. Kept for
         # the last there: the runtime's spawner and its workers (_ends_last())
-        hooks = (self._call_at, self._end_pending)
-        self._tree = Tree(lg, self._lock, config, self._ending, *hooks)
+        self._tree = self._new_tree()
         # One bound method every task reports its end to, not one per task
         self._end_hook = self._ending.on_end
+
+    def _new_tree(self) -> Tree:
+        """An empty tree on the runtime's lock, its ends and its rt-io."""
+        return Tree(
+            self._lg,
+            self._lock,
+            self._config,
+            self._ending,
+            call_at=self._call_at,
+            end_pending=self._end_pending,
+        )
 
     def _init_end(self) -> None:
         """The state of the runtime's end, which the lock guards: cancel(),
@@ -692,6 +702,8 @@ class _Runtime:
         policy = Flat(timeout * (1 - KILL_SHARE), kill_timeout=timeout * KILL_SHARE)
         self._tree.stop_last(policy)
         late = [t for t in system if not _joined(t, end_by, self._ends_within)]
+        # Not give_up(): lost even if its call has not begun, as nothing waits
+        # again for one whose end is still under way
         for t in late:
             t.hard_stop()
             self._tree.lose(t)

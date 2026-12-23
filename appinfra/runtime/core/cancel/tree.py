@@ -36,7 +36,8 @@ from .reach import Reach, due_at, give_times, set_heights
 from .steps import Marked, Step, run_each
 from .timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
 
-# rt-io's call_at(); None once the runtime has no rt-io
+# rt-io's call_at(): None before the runtime has an rt-io; once that has
+# ended, a Timer that never fires
 CallAt = Callable[[float, Callable[[], None]], Timer | None]
 
 # The steps for a scope's tasks the tree does not hold, given the ids of
@@ -57,8 +58,9 @@ class Tree:
     their stops: a cancel reaches what a task owns a level down, each task
     with the time its policy gives it, and kills what overruns that.
 
-    The runtime's lock guards it. What says so is called with it held; the
-    rest takes it, and runs no caller's policy and no task's stop under it.
+    The runtime's lock guards it. What says so is called with it held, the
+    rest without it: check() and lost_by() read without it, all others take
+    it, and run no caller's policy and no task's stop under it.
     """
 
     # Set, under the lock, by a walk that found the tree and the table apart
@@ -71,12 +73,12 @@ class Tree:
         config: Config,
         ending: Ending,
         call_at: CallAt,
-        discard: Callable[[_Task], bool],
+        end_pending: Callable[[_Task], bool],
     ) -> None:
-        """*lock* is the runtime's; *discard* ends a task still pending,
+        """*lock* is the runtime's; *end_pending* ends a task still pending,
         without its call, and returns False for any other."""
         self._lg, self._lock, self._ending = lg, lock, ending
-        self._call_at, self._discard = call_at, discard
+        self._call_at, self._end_pending = call_at, end_pending
         self._kill_timeout = config.kill_timeout
         # What a cancel() without a timeout is given
         self.default = stop_policy(config)
@@ -273,7 +275,7 @@ class Tree:
     def _cancel(self, t: _Task) -> None:
         """Set *t*'s stop and cancel its call. One still pending is
         discarded, without waiting for a slot."""
-        if not self._discard(t):
+        if not self._end_pending(t):
             t.cancel()
 
     def _stop_each(self, marked: Marked, first: Iterable[Step] = ()) -> None:
@@ -289,7 +291,7 @@ class Tree:
     def _stop_with_runtime(self, t: _Task) -> None:
         """Cancel *t* as the runtime ends; one still pending ends now, not when
         its gate lets it."""
-        if not self._discard(t):
+        if not self._end_pending(t):
             t.stop_with_runtime()
 
     # -- kill ----------------------------------------------------------------
@@ -357,7 +359,7 @@ class Tree:
         later is lost; a thread, which nothing ends, at once; one of another
         process, there. One still pending is discarded, without waiting for a
         slot; one whose call has not begun ends as stopped."""
-        if self._discard(t):
+        if self._end_pending(t):
             return
         t.hard_stop()
         if t.lost_elsewhere or t.call_off():
@@ -466,8 +468,8 @@ class Tree:
         return self._deadlines.add(entry)
 
     def _arm(self, at: float | None) -> None:
-        """Arm rt-io's timer for the deadline *at*, unless None or the runtime
-        has stopped (join() kills)."""
+        """Arm rt-io's timer for the deadline *at*, unless None. Once rt-io has
+        ended it never fires: join() kills."""
         if at is not None:
             self._call_at(at, self._overran)
 
