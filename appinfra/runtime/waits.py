@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What watches a task: its waits, and the tasks it has the main runtime
-spawn. The runtime tells it of each; what it does with that is its own."""
+"""What watches a task: its waits, the tasks it has the main runtime spawn, and
+those others spawn in a Scope it made. The runtime tells it of each; what it
+does with that is its own."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ class TaskWatcher(Watcher, Protocol):
     must neither wait nor raise."""
 
     def task_spawned(self) -> None:
-        """A task was spawned by the main runtime."""
+        """The main runtime spawned a task for it, or one is in its Scope."""
         ...
 
     def task_ended(self) -> None:

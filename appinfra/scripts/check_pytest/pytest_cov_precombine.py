@@ -6,8 +6,11 @@
 A run that measures subprocesses leaves a data file per process, which pytest-cov combines
 one by one once the tests are done. Loaded with ``-p pytest_cov_precombine``, this plugin
 first combines them in several processes, each into one file, so pytest-cov finds those few.
-It does nothing in a run without pytest-cov or with few data files. A process that fails
-leaves its files for pytest-cov.
+With few data files it leaves that to pytest-cov, and in a run without pytest-cov it does
+nothing. A process that fails leaves its files for pytest-cov.
+
+A measured process killed as it saves may leave a file that cannot be read, of which
+pytest-cov could only warn: those are removed.
 """
 
 from __future__ import annotations
@@ -16,10 +19,12 @@ import contextlib
 import glob
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
 
@@ -124,8 +129,29 @@ def precombine(data_file: str, config_file: str, files: list[str], count: int) -
         _remove([output, output + "-journal"] if combined is None else combined)
 
 
+def _is_cut_short(path: str) -> bool:
+    """True if coverage cannot read *path* as the process that saved it was killed: before
+    the schema's version was in it, or amid a write, as coverage keeps no journal."""
+    uri = f"{Path(path).as_uri()}?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, timeout=0, uri=True)) as db:
+            if db.execute("select 1 from sqlite_master").fetchone() is None:
+                return True
+            if db.execute("select 1 from coverage_schema").fetchone() is None:
+                return True
+            # What coverage reads to combine it, no more: it can use one damaged elsewhere
+            db.execute("select value from meta where key = 'has_arcs'").fetchall()
+            for table in ("file", "context", "line_bits", "arc", "tracer"):
+                db.execute(f"select * from {table}").fetchall()
+    except sqlite3.DatabaseError as e:
+        # On any other error it is gone, combined by now, or no database at all
+        return getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT
+    return False
+
+
 def _precombine_run(session: pytest.Session) -> None:
-    """Pre-combine the run's data files, if pytest-cov measures it and they are many."""
+    """Pre-combine the run's data files, if pytest-cov measures it and they are many, and
+    remove those cut short."""
     if hasattr(session.config, "workerinput"):
         return
     plugin = session.config.pluginmanager.getplugin("_cov")
@@ -154,6 +180,7 @@ def _precombine_run(session: pytest.Session) -> None:
     if count > 1:
         config_file = config.config_file if isinstance(config.config_file, str) else ""
         precombine(data_file, config_file, files, count)
+    _remove([path for path in files if _is_cut_short(path)])
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)

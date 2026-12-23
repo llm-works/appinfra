@@ -7,7 +7,7 @@ on that side (Receivers).
 
     TaskStop       either way      stop the task the other side runs
     TaskEnd        either way      how the task this side runs ended, or its loss
-    TaskAccepted   parent -> child the parent placed a task the child asked for
+    TaskAccepted   parent -> child the parent placed a task the child has a handle of
     TaskUnspawned  child -> parent the child never spawned a task it joined"""
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class TaskEnd(TaskFrame):
 
 @dataclass(frozen=True, slots=True)
 class TaskAccepted(TaskFrame):
-    """Parent -> child: task *key*, which the child asked for, is placed."""
+    """Parent -> child: task *key*, which the child has a handle of, is placed."""
 
 
 @dataclass(frozen=True, slots=True)

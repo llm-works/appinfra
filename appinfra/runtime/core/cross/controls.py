@@ -10,10 +10,11 @@ Control frames:
     Report   child -> parent how the task ended, the child's last frame
     Ask      child -> parent a request to the parent's runtime
     Answer   parent -> child the answer to the Ask of the same seq
+    Added    parent -> child a task spawned elsewhere is in a Scope made there
 
 and the Task frames (frames.py), each about one task the run's two sides
-share: one the child spawns itself, held by the parent (joined.py), or one
-the child asks the parent to spawn (remote.py).
+share: one the child spawns itself, held by the parent (joined.py), one the
+child asks the parent to spawn (remote.py), or one Added (added.py).
 
 The records the child logs do not cross the link: they go on a log socket of
 the run's own, in the link's frames (chan/io.py), read by the parent's relay
@@ -47,6 +48,8 @@ from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
 from ..cancel.timeout import TimeoutContext
+from ..kind import TaskKind
+from ..sent import SentClass
 from .frames import (
     Receivers,
     TaskAccepted,
@@ -92,9 +95,22 @@ class Answer:
     error: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Added:
+    """Parent -> child: task *key*, which task *by* spawned in another
+    process, is in the Scope of the child's that *by* is in, as an object of
+    *task_type*. Sent before the task is launched."""
+
+    key: int
+    by: int
+    name: str | None
+    kind: TaskKind
+    task_type: SentClass
+
+
 # The frames each way: the parent sends only ToChild (Crossing.send), the
 # child only ToParent (_to_parent)
-ToChild = Stop | Answer | TaskStop | TaskEnd | TaskAccepted
+ToChild = Stop | Answer | Added | TaskStop | TaskEnd | TaskAccepted
 ToParent = Report | Ask | TaskStop | TaskEnd | TaskUnspawned
 
 
@@ -339,8 +355,8 @@ Then = Callable[[Answer | None], None]
 
 class _ChildControls:
     """The child's controls: a Stop, or the link ending, stops its task; an
-    Answer goes to the function of the Ask of its seq; a Task frame to the
-    receiver of the task it names (receivers)."""
+    Answer goes to the function of the Ask of its seq; an Added to the child's
+    runtime; a Task frame to the receiver of the task it names (receivers)."""
 
     def __init__(self, stop: StopSignal) -> None:
         self._stop = stop
@@ -354,14 +370,17 @@ class _ChildControls:
         self._asks: dict[int, Then] = {}
         self._seqs = itertools.count(1)
         self._ended = False
+        # What holds an Added: set as the child's runtime is made, which comes
+        # before any, as each names a task of that runtime
+        self.on_added: Callable[[Added], None] | None = None
         # The child's tasks the parent holds handles of, and the handles of
         # those the parent runs for it, which the parent's frames reach
         self.receivers = Receivers(_task_frames(ToChild))
 
     def control(self, frame: object) -> None:
-        """Stop the task on a Stop; hand an Answer to its Ask's function, a
-        Task frame to its task's receiver; TypeError, which rt-io logs, for
-        any other frame."""
+        """Stop the task on a Stop; hand an Answer to its Ask's function, an
+        Added to on_added, a Task frame to its task's receiver; TypeError,
+        which rt-io logs, for any other frame."""
         if isinstance(frame, Stop):
             self._stop_task(frame.ctx)
         elif isinstance(frame, Answer):
@@ -369,6 +388,8 @@ class _ChildControls:
                 then = self._asks.pop(frame.seq, None)
             if then is not None:
                 then(frame)
+        elif isinstance(frame, Added) and self.on_added is not None:
+            self.on_added(frame)
         elif not self.receivers.control(frame):
             raise unknown(frame)
 
@@ -480,6 +501,13 @@ def at_child_stop(fn: Callable[[TimeoutContext | None], None]) -> None:
     controls = _Child.controls
     assert controls is not None  # open_child() made it
     controls.at_stop(fn)
+
+
+def at_child_added(fn: Callable[[Added], None]) -> None:
+    """In the child, its link open: have rt-io call *fn* with each Added."""
+    controls = _Child.controls
+    assert controls is not None  # open_child() made it
+    controls.on_added = fn
 
 
 def ask(op: str, value: Any, then: Then, handing: Handing = Handing()) -> None:

@@ -1075,7 +1075,8 @@ for another that needs one. Once every slot is held by such a task, none frees.
   of which the first two keep the slot, need more slots than there are tasks in them at once:
   - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send, while no task
     it spawned there is running: with one running, that wait gives the slot back too. A task
-    spawned by a spawned task counts as elsewhere once the one between has ended
+    spawned by a spawned task counts as elsewhere once the one between has ended, unless it is in
+    a [`Scope`](#scope) that the waiting task made
   - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
     that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
   - a wait for a spawned task that itself waits for one that may not take a slot given back, for
@@ -1600,9 +1601,10 @@ import, such as one defined under `if __name__ == "__main__":`, is refused there
 on. A scope made in a task of a scope that runs in another process, such as `Scope(this_task())`,
 is nested in that scope: the main process holds its tasks as objects of its class too, so its
 class is defined at module level, whatever its tasks' target. So is the class of a scope made in a
-`Scheduler`'s task, whether that task is in a scope or not. The scope does not have to be
-cancelled: one left open holds its tasks as they run, and they stop with its owner's cancel or the
-runtime.
+`Scheduler`'s task, whether that task is in a scope or not. A process where a scope around it was
+made holds its tasks too: a task whose class that process cannot import is cancelled, with a
+warning in the log. The scope does not have to be cancelled: one left open holds its tasks as they
+run, and they stop with its owner's cancel or the runtime.
 
 No `__init__` is called, so the class's fields are class attributes with defaults. A task is in
 `tasks` as it is spawned, and one its scope's tasks spawn is held without any caller to set its
@@ -1635,8 +1637,11 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   timeout counts from the cancel, not from the spawn: once it has passed, the task is killed at
   once. A `Scheduler` made in a scope is in it as one task: what its own process and workers spawn
   for themselves is not
-- a scope made in a process task's child, or in a worker, holds the tasks spawned in it there,
-  those the main runtime spawns for it included
+- a scope made in a process task's child, or in a worker, holds its tasks as one made in the main
+  process does: those spawned in it there, with any target, and what they spawn, in whichever
+  process they run. The main process tells the scope's process of each task spawned in another
+  one, before it is launched; as above, its outcome is not told. All of them are cancelled once
+  the scope's process ends. A job in its scope's `join()` gives its slot back for them
 - the tasks of one scope may be spawned through a `Pool`, and one pool may bound the tasks of
   several scopes. A task past the limit is in its scope as it is spawned, pending; a cancel
   reaches it with the rest, the latest first, and it ends without waiting for a slot, whoever
@@ -1826,7 +1831,8 @@ spawns what is given no target on it, as `rt.spawner`.
   wait for them so need only one slot, however deep they nest. A wait by other means
   (`time.sleep()`, a lock, a request over the network) keeps the slot. The task resumes at once as
   its wait ends, with no wait for a slot: a worker may then run more tasks than it has slots, and
-  is given none until it does not
+  is given none until it does not. What other tasks spawn in a [`Scope`](#scope) the task made
+  counts as what it spawned, and in another process with any target, `LOCAL` too
 - two plain functions can therefore run at once in one worker, even with `sync_slots=1`: what they
   share there, such as a module's globals or a library that is not thread-safe, needs a lock
 - only a task spawned in a worker, or in the process of an `ISOLATED` task spawned there or by

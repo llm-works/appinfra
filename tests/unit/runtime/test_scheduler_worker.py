@@ -428,6 +428,58 @@ class TestSyncJobs:
         assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
 
 
+class TestJobsNotTold:
+    """A job the main runtime may still be telling this worker of."""
+
+    def waiting(self, sync: _SyncJobs, fn: MagicMock) -> tuple[Any, Any]:
+        """Start a job of *fn*, 7, on *sync*: what tells it can be spawned, and
+        the call of the task that waits for that, which returns its stop."""
+        told, spawner = MagicMock(), MagicMock()
+        with (
+            patch.object(worker, "_not_told", return_value=told),
+            patch.object(worker, "this_task", return_value=spawner),
+        ):
+            sync.start(job_of(fn))
+        assert told.recv.mock_calls == []  # the control thread waits for none
+        fn, *args = spawner.spawn.call_args.args
+
+        def wait() -> Any:
+            with patch.object(worker, "this_task") as this_task:
+                fn(*args)
+            return this_task.return_value.stop
+
+        return told, wait
+
+    def test_is_spawned_once_told_off_the_control_thread(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        fn = MagicMock(return_value=2)
+        told, wait = self.waiting(sync, fn)
+        assert running.spawn.mock_calls == []
+        stop = wait()
+        told.recv.assert_called_once_with(stop=stop)
+        call_of(running)
+        assert reported(events) == [(7, 2, type(None))]
+
+    def test_whose_wait_is_stopped_ends_with_that_unspawned(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        told, wait = self.waiting(sync, MagicMock())
+        told.recv.side_effect = StoppedError("the worker stops")
+        wait()
+        assert running.spawn.mock_calls == []
+        assert messages(events) == ["the worker stops"]
+
+    def test_dropped_meanwhile_never_runs_nor_stays_among_the_running(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        fn = MagicMock()
+        _, wait = self.waiting(sync, fn)
+        assert sync.drop(7)
+        wait()
+        call_of(running)
+        assert not fn.called
+        assert reported(events) == [(7, None, StoppedError)]
+        assert running.mock_calls[-1] == call.finish(7)  # after its spawn
+
+
 async def acoroutine() -> None:
     """A coroutine function, for a job a policy put on the sync lane."""
 

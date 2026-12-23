@@ -16,6 +16,7 @@ import pytest
 
 from appinfra.runtime import (
     ProcessConfig,
+    ProcessDetail,
     ProcessExitError,
     Runtime,
     StopSignal,
@@ -39,7 +40,7 @@ def test_an_async_generator_function_is_refused_a_process() -> None:
 
 class LockChecking:
     """A child's Process that records, per call, whether its task's lock was
-    held: a close and a signal must not interleave."""
+    held: its publication and a signal must not interleave."""
 
     def __init__(self, task: Any) -> None:
         self._task = task
@@ -56,9 +57,6 @@ class LockChecking:
 
     def kill(self) -> None:
         self._note("kill")
-
-    def close(self) -> None:
-        self._note("close")
 
 
 def process_task() -> Any:
@@ -152,13 +150,14 @@ def test_an_interrupt_as_its_stop_is_set_still_kills_the_child(
     assert "kill" in child.held
 
 
-def test_a_reaped_child_is_released_under_the_lock() -> None:
+def test_a_reaped_child_is_let_go_and_no_longer_signalled() -> None:
     task = process_task()
     child = LockChecking(task)
     task._process = child
     task._release(child)
-    assert child.held == {"close": True}
-    assert task._process is None
+    task.hard_stop()
+    assert child.held == {}
+    assert task.process_detail() == ProcessDetail(4321, 0, alive=False)
 
 
 def test_the_fork_server_preloads_the_main_module_and_appinfras_imports() -> None:

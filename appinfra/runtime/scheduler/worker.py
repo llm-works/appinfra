@@ -66,8 +66,8 @@ DONE = "done"  # (DONE, job id, result, error)
 # (LOST, job id): the job was lost, and its call runs on. Also sent in the
 # scheduling process, as the job's Task there is lost
 LOST = "lost"
-# (WAITS, job id, True): the job waits for a task it spawned, and needs no slot
-# meanwhile; False: it no longer does
+# (WAITS, job id, True): the job waits for a task it spawned, or one in a Scope
+# it made, and needs no slot meanwhile; False: it no longer does
 WAITS = "waits"
 
 # What the scheduling process sends a worker on its control Chan, each with
@@ -85,6 +85,20 @@ CLOSE = "close"  # (CLOSE, None): no sync job comes after
 # The task id the sync jobs' end carries among the runners' ends: no task's,
 # as task ids start at 1
 _SYNC_END_ID = 0
+
+
+def _runtime() -> _InChildRuntime:
+    """The worker's runtime, from a task of the worker's own."""
+    on = this_task()._binding
+    assert isinstance(on, _InChildRuntime)
+    return on
+
+
+def _not_told(job: Job) -> Chan[None] | None:
+    """What to wait on before *job* is spawned, if anything: it may outrun
+    what the main runtime tells this worker of it, on another link."""
+    scope = job.scope
+    return None if scope is None else _runtime().not_told(job.task_id, scope)
 
 
 class _Running:
@@ -110,9 +124,11 @@ class _Running:
         it was cancelled before."""
         own, suffix = job.lg_suffix, self._lg_suffix
         suffix = suffix if own is None else f"{suffix}/{own}"
-        on = this_task()._binding  # the worker's runtime
-        assert isinstance(on, _InChildRuntime)
-        call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
+        on = _runtime()
+        # A job in a Scope made in this worker is in it here too: so is what it
+        # spawns, which the main runtime does not tell this worker of
+        through = on.binding_of(job.task_id)
+        call = (through, fn, args, job.name, None, Target.LOCAL, suffix)
         in_none = on.job_asker()  # also for the threads of a job in a Scope
         # The spawn under the lock: a cancel landing between the check and the
         # record would miss the job. A LOCAL spawn waits for nothing
@@ -143,7 +159,8 @@ class _Running:
 
     def _waits(self, jid: int, waits: bool) -> None:
         """Tell the scheduler that job *jid* waits for a task it spawned, or
-        no longer does; from any thread, without waiting."""
+        one in a Scope it made, or no longer does; from any thread, without
+        waiting."""
         with contextlib.suppress(ClosedError):  # the scheduler has gone
             self._events.post((WAITS, jid, waits))
 
@@ -195,10 +212,11 @@ class _Running:
 
 
 class _SyncJobs:
-    """A worker's sync jobs: each a task started on the control thread, which
-    reports its own outcome from its thread; a coroutine function's is spawned
-    on the loop by a follower, which awaits it and reports. No thread waits
-    for one."""
+    """A worker's sync jobs: each a task started on the control thread, or, if
+    the worker may not have been told of it yet, by a task that waits for that;
+    it reports its own outcome from its thread. A coroutine function's is
+    spawned on the loop by a follower, which awaits it and reports. No thread
+    waits for one to end."""
 
     def __init__(
         self, running: _Running, events: Chan[Any], ended: Chan[TaskDone]
@@ -207,8 +225,9 @@ class _SyncJobs:
         self._events = events
         self._ended = ended  # gets one end, once closed with no job left
         self._lock = threading.Lock()  # guards everything below
-        # Started, the call not begun yet, a coroutine function's not spawned:
-        # a cancel or the worker's stop then ends the job here
+        # Started, the call not begun yet; not spawned either, if a coroutine
+        # function's or one the worker is not told of yet: a cancel or the
+        # worker's stop then ends the job here
         self._unbegun: set[int] = set()
         self._left = 0  # started, not reported yet
         self._closed = False
@@ -225,12 +244,25 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            task = self._running.spawn(job, self._call, (job,))
+            if (told := _not_told(job)) is None:
+                self._spawn(job)
+            else:  # not waited for here: the other jobs' cancels come here too
+                this_task().spawn(self._spawn_told, job, told, target=Target.LOCAL)
         except Exception as e:
             self._drop(jid, e)
-            return
-        if task is None:
-            self._drop(jid, StoppedError("the task was cancelled"))
+
+    def _spawn_told(self, job: Job, told: Chan[None]) -> None:
+        """A task of the worker's: spawn *job* once *told* has a value."""
+        try:
+            told.recv(stop=this_task().stop)
+            self._spawn(job)
+        except Exception as e:
+            self._drop(job.id, e)
+
+    def _spawn(self, job: Job) -> None:
+        """Spawn *job*'s task, or report the job as cancelled before."""
+        if self._running.spawn(job, self._call, (job,)) is None:
+            self._drop(job.id, StoppedError("the task was cancelled"))
 
     def drop(self, jid: int) -> bool:
         """End job *jid*, cancelled or killed, as cancelled if its call has not
@@ -284,6 +316,7 @@ class _SyncJobs:
         the outcome, unless it was dropped before."""
         jid = job.id
         if not self._claim(jid):
+            self._running.finish(jid)  # dropped, maybe before its spawn kept it
             return
         if this_task().stop.is_set():  # Stopped before its call began
             self._done(jid, None, StoppedError("the task was stopped"))
@@ -411,7 +444,8 @@ def _is_stop(error: BaseException, stop: StopSignal) -> bool:
 class _Runners:
     """A worker's async runners, on its loop: each runs the jobs it takes from
     the lane, one at a time. One is added whenever none is left to take a job:
-    a job that waits for a task it spawned has a runner, and no slot."""
+    a job that waits for a task it spawned, or one in a Scope it made, has a
+    runner, and no slot."""
 
     def __init__(
         self,
@@ -471,6 +505,8 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
         await _areport(events, jid, None, cancelled if running.take_cancel(jid) else e)
         return
     try:
+        if (told := _not_told(job)) is not None:
+            await told.arecv()
         task = running.spawn(job, fn, args)
     except Exception as e:  # The runtime refused it
         await _areport(events, jid, None, e)

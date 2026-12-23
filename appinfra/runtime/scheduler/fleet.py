@@ -68,7 +68,7 @@ class _Worker:
         # Its jobs that are not nested, those that wait included
         self.outside = dict.fromkeys(Lane, 0)
         self.jobs: set[int] = set()
-        # Those of its jobs that wait for a job they spawned: they take no slot
+        # Those of its jobs that wait as WAITS (worker.py) says: they take no slot
         self.waiting: set[int] = set()
         # Those of its jobs that were lost and run on: they keep their slots
         self.lost: set[int] = set()

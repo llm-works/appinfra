@@ -162,12 +162,11 @@ class _ProcessTask(_Task):
         self._derive_lg = derive_lg
         # The child, once started. Under _lock: hard_stop() records itself in
         # _killed and signals the child, so a kill between the child's start
-        # and its publication is not lost; and _release() closes it, never in
-        # the middle of a signal
+        # and its publication is not lost; None again once reaped (_release())
         self._process: BaseProcess | None = None
         self._lock = threading.Lock()
         self._killed = False
-        # The reaped child, as it ended: a closed Process answers nothing
+        # The reaped child, as it ended: its Process is let go
         self._ended: ProcessDetail | None = None
         # The child's Report, pickled, once its frame arrived; set on rt-io,
         # read once the link has ended
@@ -443,13 +442,13 @@ class _ProcessTask(_Task):
                 _kill(process, self._config.own_process_group)
 
     def _release(self, process: BaseProcess) -> None:
-        """Forget the reaped *process* and close it, keeping its detail as it ended."""
+        """Forget the reaped *process*, keeping its detail as it ended."""
         with self._lock:
             self._ended = ProcessDetail(process.pid, process.exitcode, alive=False)
+            # Not closed: any thread's Process.start() polls every child, and
+            # would read the exit code from what reused a closed descriptor.
+            # Its descriptors close as the last reference to it goes
             self._process = None
-            # Under the lock signals take: a close clears the handle before it
-            # marks itself closed, so a signal across it raises AttributeError
-            process.close()
 
     def process_detail(self) -> ProcessDetail:
         """The child as it is now, or as it ended; no pid before it has started."""
@@ -470,15 +469,14 @@ def _kill(process: BaseProcess | None, own_group: bool) -> None:
     process group: what it started too; nothing for no process."""
     if process is None:
         return
-    with contextlib.suppress(ValueError):
-        if not process.is_alive():
+    if not process.is_alive():
+        return
+    if own_group and _leads_its_group(process):
+        # Its group's id is its pid, not reused while it is unreaped
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)  # type: ignore[arg-type]
             return
-        if own_group and _leads_its_group(process):
-            # Its group's id is its pid, not reused while it is unreaped
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)  # type: ignore[arg-type]
-                return
-        process.kill()
+    process.kill()
 
 
 def _leads_its_group(process: BaseProcess) -> bool:

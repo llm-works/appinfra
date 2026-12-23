@@ -335,11 +335,12 @@ class TestOutcome:
         assert len(made) == 2
         assert all(end._sock is None for end in made)  # Private: released
 
-    def test_a_reaped_child_is_closed_and_signals_after_it_are_harmless(
+    def test_a_reaped_childs_descriptors_close_once_nothing_uses_it(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A finished task holds no Process descriptors, and a late kill(),
-        as a shutdown racing the end sends, does nothing."""
+        """A thread that starts another child polls this one meanwhile, through
+        its Popen: its pipe stays open until then, and not longer. A late
+        kill(), as a shutdown racing the end sends, does nothing."""
         real = mp.get_context("spawn")
         started: list[Any] = []
 
@@ -355,8 +356,12 @@ class TestOutcome:
         monkeypatch.setattr(process_module.mp, "get_context", lambda _: KeepsProcess())
         t = rt.spawn(double, 2, target=Target.ISOLATED)
         assert t.wait(timeout=30.0) == 4
-        with pytest.raises(ValueError, match="closed"):
-            started[0].is_alive()
+        polled = started.pop()._popen  # Private: as multiprocessing's poll has it
+        assert polled is not None
+        closes = polled.finalizer
+        assert closes.still_active()
+        del polled
+        assert wait_until(lambda: not closes.still_active())
         assert t.kill().wait(0) == 4
 
     def test_its_end_is_sent_on_done(self, rt: Runtime) -> None:

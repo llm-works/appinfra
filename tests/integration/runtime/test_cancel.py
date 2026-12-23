@@ -164,7 +164,7 @@ def joins(rt: Runtime, task: Task) -> Task:
     def spawn(name: str | None) -> Task:
         return rt._spawn_for(scope, nest, (Chan(None), 1), name, None, None, None)
 
-    return scope._hold(spawn, None, running=True)
+    return scope._hold(spawn, None, spawned=True)
 
 
 def test_an_owner_is_asked_with_its_height_whatever_joins_it(
@@ -687,7 +687,7 @@ def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None
     def running(name: str | None) -> Task:
         return rt.spawn(nest, Chan(None), 1, name=name)
 
-    late = scope._hold(running, None, running=True)  # Private: held running
+    late = scope._hold(running, None, spawned=True)  # Private: runs already
     assert ended_on_its_stop(late)
     assert given_by(late) == Flat(2.0, kill_timeout=KILL)
 

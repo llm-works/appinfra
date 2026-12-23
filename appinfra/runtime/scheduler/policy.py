@@ -58,11 +58,12 @@ class WorkerLoad:
     ready: bool  # its process has started and takes tasks
     slots: Mapping[Lane, int]  # tasks it runs at once, per lane
     # Tasks that hold a slot now, per lane: each it runs, but for one that waits
-    # for a task it spawned. More than *slots* when such a wait has just ended
+    # for a task it spawned, or one in a Scope it made. More than *slots* when
+    # such a wait has just ended
     running: Mapping[Lane, int]
-    # Tasks that wait for one they spawned, their slots given back, per lane. In
-    # the load place() is given for a task that may not take a slot given
-    # back, *running* is at least the tasks of that kind, these included
+    # Tasks that wait so, their slots given back, per lane. In the load place()
+    # is given for a task that may not take a slot given back, *running* is at
+    # least the tasks of that kind, these included
     waiting: Mapping[Lane, int]
     # When it last ran no task; None while it runs one, or has one that waits
     idle_since: float | None

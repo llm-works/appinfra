@@ -136,15 +136,71 @@ def _not_pickled(fn: Callable[..., Any], error: Exception) -> TypeError:
     )
 
 
-class RemoteTask(Handle):
+def kind_for(target: Target, is_async: bool) -> TaskKind:
+    """What a task with *target* runs as, its function async if *is_async*."""
+    if target is Target.ISOLATED:
+        return TaskKind.PROCESS
+    return TaskKind.LOOP if is_async else TaskKind.THREAD
+
+
+class ChildHandle(Handle):
+    """In a process task's child: the handle of a task the main runtime has,
+    whose frames come and go on the child's link."""
+
+    __slots__ = ()
+
+    # Placed once the main runtime says so
+    accepted_at_spawn = False
+
+    def _send_stop(self, frame: TaskStop) -> None:
+        """Send the main runtime *frame*; dropped once the link has ended."""
+        with contextlib.suppress(ClosedError):
+            tell(frame)
+
+    @on_io
+    def control(self, frame: TaskFrame) -> None:
+        """rt-io: the main runtime placed the task, or told how it ended or
+        that it lost it."""
+        if isinstance(frame, TaskAccepted):
+            self._told(ACCEPTED)
+        elif isinstance(frame, TaskEnd):
+            self._told(self._decoded(frame, child_endpoint()))
+        else:
+            raise unknown(frame)
+
+    def link_ended(self) -> None:
+        """Nothing: the child's runtime stops, and lets the handle go."""
+
+    def _complete(self) -> None:
+        child_receivers().remove(self.id)
+        super()._complete()
+
+    def stop_with_runtime(self) -> None:
+        """The child's runtime stops: cancel the task. Once the link has ended
+        no end can come: the main runtime cancels it, and it is let go."""
+        self.cancel()
+        if child_link_ended():
+            self._leave()
+
+    def _leave(self) -> None:
+        """Let the task go, sending it no stop any more."""
+        self._sent = LET_GO
+        self.stop.set()
+        self._shared.io.call_soon(self._let_go)
+
+    def process_detail(self) -> ProcessDetail:
+        """Of an ISOLATED task: its child is the main runtime's, with no pid here."""
+        if self.kind is not TaskKind.PROCESS:
+            return super().process_detail()
+        return ProcessDetail(pid=None, exitcode=None, alive=self.is_running())
+
+
+class RemoteTask(ChildHandle):
     """In a process task's child: the handle of a task the main runtime spawns.
     One not owned is let go as its process stops: it ends here as stopped, and
     the task runs on."""
 
     __slots__ = ("_request", "_call", "_asked", "_answer")
-
-    # Placed once the main runtime says so
-    accepted_at_spawn = False
 
     @classmethod
     def of(
@@ -160,11 +216,7 @@ class RemoteTask(Handle):
         """The handle of the task that makes *call*."""
         options = (name, target, derive_lg, call.owned, call.asker, call.view)
         request = Spawn(task_id, call.call, *options, call.done)
-        if target is Target.ISOLATED:
-            kind = TaskKind.PROCESS
-        else:
-            kind = TaskKind.LOOP if call.is_async else TaskKind.THREAD
-        return cls(shared, stop, request, kind, call)
+        return cls(shared, stop, request, kind_for(target, call.is_async), call)
 
     def __init__(
         self,
@@ -181,11 +233,6 @@ class RemoteTask(Handle):
         self._call: Packed | None = call  # until launch() takes it
         self._asked = False  # the request is sent: an answer comes
         self._answer = threading.Event()
-
-    def _send_stop(self, frame: TaskStop) -> None:
-        """Send the main runtime *frame*; dropped once the link has ended."""
-        with contextlib.suppress(ClosedError):
-            tell(frame)
 
     def launch(self) -> None:
         """Send the request, unless the stop is set. Under the runtime's lock,
@@ -238,24 +285,6 @@ class RemoteTask(Handle):
         if self._asked and not self._shared.io.on_thread():
             self._answer.wait()
 
-    @on_io
-    def control(self, frame: TaskFrame) -> None:
-        """rt-io: the main runtime placed the task, or told how it ended or
-        that it lost it."""
-        if isinstance(frame, TaskAccepted):
-            self._told(ACCEPTED)
-        elif isinstance(frame, TaskEnd):
-            self._told(self._decoded(frame, child_endpoint()))
-        else:
-            raise unknown(frame)
-
-    def link_ended(self) -> None:
-        """Nothing: the child's runtime stops, and lets the handle go."""
-
-    def _complete(self) -> None:
-        child_receivers().remove(self.id)
-        super()._complete()
-
     def _hand_done(self, handed: bool) -> None:
         """The main runtime sends the end on the request's done if *handed*,
         this handle if not."""
@@ -265,21 +294,11 @@ class RemoteTask(Handle):
 
     def stop_with_runtime(self) -> None:
         """The child's runtime stops: cancel a task something here owns, and
-        let any other go. Once the link has ended, no end can come for an
-        owned one either: the main runtime cancels it, and it is let go."""
+        let any other go."""
         if self._request.owned:
-            self.cancel()
-            if not child_link_ended():
-                return
-        self._sent = LET_GO
-        self.stop.set()
-        self._shared.io.call_soon(self._let_go)
-
-    def process_detail(self) -> ProcessDetail:
-        """Of an ISOLATED task: its child is the main runtime's, with no pid here."""
-        if self.kind is not TaskKind.PROCESS:
-            return super().process_detail()
-        return ProcessDetail(pid=None, exitcode=None, alive=self.is_running())
+            super().stop_with_runtime()
+        else:
+            self._leave()
 
     @on_io
     def _answered(self, answer: Answer | None) -> None:
@@ -352,6 +371,12 @@ def serve(
         return
     if not runner.register():  # the child is gone already
         runner.link_ended()
+    follow_placed(runner, crossing, task)
+
+
+def follow_placed(runner: Runner, crossing: Crossing, task: Task) -> None:
+    """Have *runner* run *task* for the child's handle of it (ChildHandle),
+    over *crossing*, told of its placement too."""
     # Told first, at once unless the task waits for a worker of a Scheduler
     task._t.when_accepted(functools.partial(_accepted, crossing, task.id))
     runner.follow(task)

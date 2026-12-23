@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The side of a run's link a task runs on, for its handle on the other side
-(handle.py): a task the main runtime spawns for a child (remote.py), or one a
-child spawns in a Scope of the main process (joined.py)."""
+(handle.py): a task the main runtime spawns for a child (remote.py), one a
+child spawns in a Scope of the main process (joined.py), or one spawned
+elsewhere in a Scope made in a child (added.py)."""
 
 from __future__ import annotations
 
@@ -101,6 +102,11 @@ class Runner:
     def refused(self, error: BaseException) -> None:
         """The task was never spawned, as *error* says: tell its handle."""
         self._tell((None, error, False), None)
+
+    def unspawned(self) -> None:
+        """The task was never spawned: end its handle, which tells no outcome."""
+        self.unregister()
+        self._tell((None, None, False), None)
 
     def _ended(self, task: Task, end: TaskDone) -> None:
         """The task ended, or is lost, on any thread: no stop reaches it any

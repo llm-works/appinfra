@@ -249,3 +249,7 @@ test.coverage.rank:: ## shows files ranked by missed lines (descending)
 test.profile:: ## profiles make check's test runs one at a time: phases, load, slowest tests
 	@bash $(APPINFRA_SCRIPTS)/test_profile.sh $(APPINFRA_DEV_TEST_PROFILE_ARGS)
 .PHONY: test.profile
+
+test.profile.cov:: ## profiles make check's coverage run alone
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh coverage
+.PHONY: test.profile.cov

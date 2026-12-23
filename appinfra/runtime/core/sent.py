@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scope as another process has it: its name and its task_type."""
+"""A Scope as another process has it: its name, its task_type and where it was
+made."""
 
 from __future__ import annotations
 
@@ -71,3 +72,6 @@ class InScope(NamedTuple):
 
     name: str | None  # of a task spawned without one
     task_type: SentClass  # the class the Scope makes its tasks objects of
+    # The process tasks in whose children it, and the Scopes around it, were
+    # made, as the main process knows them
+    made_in: tuple[int, ...] = ()

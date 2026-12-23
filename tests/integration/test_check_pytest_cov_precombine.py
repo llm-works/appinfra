@@ -4,8 +4,10 @@
 """check_pytest/pytest_cov_precombine.py combines a run's coverage data files in several
 processes, losing none of what they hold."""
 
+import contextlib
 import importlib.util
 import signal
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Generator
@@ -15,6 +17,8 @@ from typing import Any
 
 import pytest
 from coverage import CoverageData
+from coverage.exceptions import CoverageException
+from coverage.sqldata import SCHEMA
 
 _PLUGIN = (
     Path(__file__).resolve().parents[2]
@@ -209,6 +213,94 @@ def test_a_failed_process_loses_no_other_process_data(
     assert _lines(tmp_path, source) == set(range(1, 13))
 
 
+def _session(data_file: str, own: CoverageData | None) -> SimpleNamespace:
+    """A run measured into *data_file*, *own* the controller's data."""
+    cov = SimpleNamespace(
+        config=SimpleNamespace(data_file=data_file, config_file=""), _data=own
+    )
+    controller = SimpleNamespace(cov_controller=SimpleNamespace(cov=cov))
+    config = SimpleNamespace(
+        pluginmanager=SimpleNamespace(getplugin=lambda name: controller)
+    )
+    return SimpleNamespace(config=config)
+
+
+def _page_size(path: Path) -> int:
+    """The size of the pages of the data file *path*, which sqlite's build decides."""
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        return int(db.execute("pragma page_size").fetchone()[0])
+
+
+@pytest.mark.parametrize("cpus", [1, 4])
+def test_what_a_process_killed_as_it_saved_left_unreadable_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int
+) -> None:
+    """pytest-cov could only warn of it, failing a strict run; with too few files
+    to combine here too."""
+    data_file, source, files = _data_files(tmp_path, 6)
+    names = ("empty", "no_version", "malformed", "junk")
+    left = [Path(f"{data_file}.{name}") for name in names]
+    empty, no_version, malformed, junk = left
+    empty.touch()
+    with contextlib.closing(sqlite3.connect(no_version)) as db:
+        db.executescript(SCHEMA)  # the version comes after, in a write of its own
+    whole = Path(files[0])
+    malformed.write_bytes(whole.read_bytes()[: -_page_size(whole)])  # its last page
+    with pytest.raises(CoverageException, match="malformed"):
+        CoverageData(str(malformed)).read()
+    junk.write_bytes(b"not coverage data")
+    plugin = _load()
+    monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
+    monkeypatch.setattr(plugin.os, "cpu_count", lambda: cpus)
+
+    plugin._precombine_run(_session(data_file, None))
+
+    assert len(_outputs(tmp_path)) == (2 if cpus == 4 else 0)
+    # Not one that no kill leaves: pytest-cov warns of it
+    assert [path for path in left if path.exists()] == [junk]
+    junk.unlink()
+    assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
+
+
+def _damage(path: Path, page: int) -> None:
+    """Overwrite *page* of the data file *path*, counted from 1 as sqlite does."""
+    data, size = path.read_bytes(), _page_size(path)
+    at = (page - 1) * size
+    path.write_bytes(data[:at] + b"\xff" * size + data[at + size :])
+
+
+def test_a_file_damaged_only_where_coverage_does_not_read_keeps_its_data(
+    tmp_path: Path,
+) -> None:
+    """A long command line in its meta table has pages of its own."""
+    data_file, source, files = _data_files(tmp_path, 2)
+    damaged = Path(files[0])
+    size = _page_size(damaged)
+    with contextlib.closing(sqlite3.connect(damaged)) as db, db:
+        argv = ("sys_argv", "Q" * (10 * size))
+        db.execute("insert or replace into meta values (?, ?)", argv)
+    last = damaged.read_bytes().rindex(b"Q") // size + 1
+    _damage(damaged, last - 1)  # it names the last, so a read of the row fails
+
+    _load()._precombine_run(_session(data_file, None))
+
+    assert _lines(tmp_path, source) == {1, 2}
+
+
+def test_a_file_whose_lines_are_malformed_is_removed(tmp_path: Path) -> None:
+    """Coverage opens it, and fails as it combines it."""
+    data_file, source, files = _data_files(tmp_path, 2)
+    with contextlib.closing(sqlite3.connect(files[0])) as db:
+        query = "select rootpage from sqlite_master where name = 'line_bits'"
+        (page,) = db.execute(query).fetchone()
+    _damage(Path(files[0]), page)
+    CoverageData(files[0]).read()
+
+    _load()._precombine_run(_session(data_file, None))
+
+    assert _lines(tmp_path, source) == {2}
+
+
 def test_the_controllers_own_file_stays_for_pytest_cov(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -217,18 +309,11 @@ def test_the_controllers_own_file_stays_for_pytest_cov(
     own = CoverageData(f"{data_file}.host.pid1.Xownx")
     own.add_lines({source: [99]})
     own.write()
-    cov = SimpleNamespace(
-        config=SimpleNamespace(data_file=data_file, config_file=""), _data=own
-    )
     plugin = _load()
     monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
     monkeypatch.setattr(plugin.os, "cpu_count", lambda: 4)  # two processes, anywhere
-    controller = SimpleNamespace(cov_controller=SimpleNamespace(cov=cov))
-    config = SimpleNamespace(
-        pluginmanager=SimpleNamespace(getplugin=lambda name: controller)
-    )
 
-    plugin._precombine_run(SimpleNamespace(config=config))
+    plugin._precombine_run(_session(data_file, own))
 
     assert sorted(_outputs(tmp_path)) == [0, 1]  # the six were combined
     assert Path(own.data_filename()).exists()

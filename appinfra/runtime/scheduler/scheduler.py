@@ -50,7 +50,8 @@ class Scheduler(Task):
     number may: its wait_accepted() returns once a worker has it. In a worker,
     a spawn() with a target other than LOCAL is this scheduler's too (on a
     runtime with a spawner: only if it is that spawner, and not with ISOLATED),
-    and a task that waits for what it spawned so gives its slot back meanwhile.
+    and a task that waits for what it spawned so, or for what is in a Scope it
+    made, gives its slot back meanwhile.
     A Scheduler is a Task: cancel() stops it, as its runtime's shutdown does,
     or the Scope it was given as ``scope=``, and wait() returns once every
     worker has ended, or raises what the scheduler failed with; kill() kills
