@@ -118,7 +118,7 @@ class _Runtime:
         self._end_asked, self._end_asked_at = StopSignal(), 0.0
         self._closed = threading.Event()
         # What the runtime's first cancel gave its tasks, Flat(0) once killed:
-        # join() cancels with it a task no cancel reached (_cancel_strays())
+        # join() cancels with it a task no cancel reached (Tree.cancel_strays())
         self._end_policy: TimeoutPolicy | None = None
         # The thread of its own that died, and what it died of (_fail())
         self._failure: tuple[str, BaseException] | None = None
@@ -602,7 +602,7 @@ class _Runtime:
 
     def _wake_join(self) -> None:
         """Let join() go on, the end asked for: after the tasks are marked or
-        killed, so its _cancel_strays() finds only those the tree misses."""
+        killed, so Tree.cancel_strays() finds only those the tree misses."""
         if not self._end_asked.is_set():
             self._end_asked_at = start()  # the clock of the since() the log takes
             self._end_asked.set()
@@ -610,7 +610,7 @@ class _Runtime:
     def _cancel_tree(self, policy: TimeoutPolicy) -> None:
         """Mark every task with its deadline as *policy* reaches it from the
         top, then stop them all, the runtime's own stop first."""
-        self._tree.stop_all(Reach.of(policy, self._tree.default), self._root.set)
+        self._tree.stop_all(policy, self._root.set)
 
     def _tasks_ended(self, end_by: float) -> bool:
         """Wait until *end_by* for every task, those of the tree a task held
@@ -625,17 +625,10 @@ class _Runtime:
                 running = [t for t in walked if not t.ended and not _in_task(t)]
             if not running:
                 return True
-            self._cancel_strays(running)
+            self._tree.cancel_strays(running, self._end_policy)
             for t in running:
                 if not self._ended_by(t, end_by):
                     return False
-
-    def _cancel_strays(self, running: list[_Task]) -> None:
-        """Cancel those of *running* no cancel reached, as the runtime's own
-        would have (Tree.check() raises once the runtime is closed)."""
-        default = self._tree.default
-        cancel = Reach.of(self._end_policy or default, default)
-        self._tree.cancel_strays(running, cancel)
 
     def _ended_by(self, t: _Task, end_by: float) -> bool:
         """Wait until *end_by* for *t*'s end. One still running STAGE_TIMEOUT
@@ -646,9 +639,7 @@ class _Runtime:
             return True
         if time.monotonic() < backstop:  # end_by came first
             return False
-        t.hard_stop()
-        if not t.call_off():
-            self._tree.lose(t)
+        self._tree.give_up(t)
         return True
 
     def _close_once(self) -> None:
@@ -699,7 +690,7 @@ class _Runtime:
         end_by = time.monotonic() + timeout
         # Killed in time for that to end it within the stage
         policy = Flat(timeout * (1 - KILL_SHARE), kill_timeout=timeout * KILL_SHARE)
-        self._tree.stop_last(Reach.of(policy, self._tree.default))
+        self._tree.stop_last(policy)
         late = [t for t in system if not _joined(t, end_by, self._ends_within)]
         for t in late:
             t.hard_stop()
@@ -792,7 +783,7 @@ class _Runtime:
                     self._cancel_tree(self._tree.default)
                     with self._lock:  # and those a tree that disagrees misses
                         walked = self._tree.others()
-                    self._cancel_strays(walked)
+                    self._tree.cancel_strays(walked, self._end_policy)
             finally:  # also before start() marked the runtime started: no task
                 self._wake_join()
         self._lg.error(

@@ -9,27 +9,72 @@ down each, also once the task has ended."""
 from __future__ import annotations
 
 import itertools
+import math
+import time
 from collections.abc import Callable, Iterable
-from typing import Any, Generic, NamedTuple, Protocol
+from typing import Any, ClassVar, Generic, NamedTuple
 
 from typing_extensions import TypeVar
 
 from ..kind import TaskKind
-from .reach import Reach
+from .reach import Reach, left
 from .timeout import TimeoutContext
 
 
-class Member(Protocol):
-    """A task, as the tree holds it: its id, name and kind, the first cancel to
-    reach it, the scopes it owns, and the node that keeps it once it has ended
-    while they hold something."""
+class Member:
+    """A task, as the tree holds it: where it is held, the scopes it owns, and
+    the cancels that have reached it. What a task is a subclass of; written
+    under the runtime's lock."""
+
+    __slots__ = (
+        "held_by",
+        "scopes",
+        "held_in",
+        "cancelled",
+        "deadline",
+        "deadline_by",
+    )
 
     id: int
     name: str | None
     kind: TaskKind
-    cancelled: TimeoutContext | None
+
+    # Whether the runtime of another process kills it and loses it: a kill
+    # here only has that one told
+    lost_elsewhere: ClassVar[bool] = False
+
+    # The scope that holds it, None for the runtime; the scopes it owns; and
+    # the node that keeps it once it has ended while they hold something
+    held_by: Branch[Any] | None
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
+    # The first cancel to reach it, and when it is killed if it still runs, in
+    # monotonic seconds; deadline_by, the deadline a cancel gave with that
+    # cancel, one value so a reader without the lock sees a matching pair
+    cancelled: TimeoutContext | None
+    deadline: float
+    deadline_by: tuple[float, TimeoutContext] | None
+
+    def __init__(self) -> None:
+        """In no tree yet, and reached by no cancel."""
+        self.held_by = self.scopes = self.held_in = self.cancelled = None
+        self.deadline, self.deadline_by = math.inf, None
+
+    def cancel_to_send(self) -> TimeoutContext | None:
+        """The cancel that reached the task, as cancel() sends it to the
+        process that runs it: the one whose deadline the task has, the first
+        if none gave one, with the seconds left to it; None if no cancel
+        reached it."""
+        # Before deadline_by, which Tree._set_deadline() writes first: read
+        # None there, this deadline is no cancel's
+        deadline = self.deadline
+        if (by := self.deadline_by) is not None:
+            deadline, ctx = by
+        elif (first := self.cancelled) is not None:
+            ctx = first  # its deadline inf, or a kill's now
+        else:
+            return None
+        return left(ctx, deadline - time.monotonic())
 
 
 M = TypeVar("M", bound=Member)

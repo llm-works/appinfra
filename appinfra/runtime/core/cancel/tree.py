@@ -34,7 +34,7 @@ from .node import add as add_under
 from .node import remove as remove_under
 from .reach import Reach, due_at, give_times, set_heights
 from .steps import Marked, Step, run_each
-from .timeout import Flat, Reduced, TimeoutContext
+from .timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
 
 # rt-io's call_at(); None once the runtime has no rt-io
 CallAt = Callable[[float, Callable[[], None]], Timer | None]
@@ -192,19 +192,24 @@ class Tree:
         marked = self._marked(lambda: find([scope._node], cancel))
         self._tell(self._cancel, marked, rest)
 
-    def cancel_strays(self, tasks: Iterable[_Task], cancel: Reach) -> None:
-        """Cancel those of *tasks* no cancel reached: a tree that misses one
-        hides it from every other cancel."""
+    def cancel_strays(
+        self, tasks: Iterable[_Task], policy: TimeoutPolicy | None
+    ) -> None:
+        """Cancel those of *tasks* no cancel reached, with *policy*, None for
+        the default: a tree that misses one hides it from every other cancel."""
+        cancel = Reach.of(policy or self.default, self.default)
         strays = [t for t in tasks if not was_reached(t)]
         run_each(functools.partial(self.cancel, t, cancel) for t in strays)
 
-    def stop_all(self, cancel: Reach, first: Step) -> None:
-        """Cancel every task but those stop_last() stops as *cancel* reaches
+    def stop_all(self, policy: TimeoutPolicy, first: Step) -> None:
+        """Cancel every task but those stop_last() stops as *policy* reaches
         each from the top: all marked, *first* called, then each told."""
+        cancel = Reach.of(policy, self.default)
         self._stop_each(self._marked(lambda: find([self._node], cancel)), (first,))
 
-    def stop_last(self, cancel: Reach) -> None:
-        """Cancel the tasks kept for the last."""
+    def stop_last(self, policy: TimeoutPolicy) -> None:
+        """Cancel the tasks kept for the last, with *policy*."""
+        cancel = Reach.of(policy, self.default)
         self._stop_each(self._marked(lambda: find([self._last], cancel)))
 
     def stop_beneath(self, call: int, ctx: TimeoutContext) -> None:
@@ -306,6 +311,13 @@ class Tree:
         killed, interrupt = self._killed(lambda: find(nodes, reach))
         kills = (functools.partial(self._kill, t) for t in killed)
         run_each(itertools.chain([first], kills), interrupt)
+
+    def give_up(self, t: _Task) -> None:
+        """Hard-stop *t* and lose it now, whatever time it has left; one whose
+        call has not begun ends as stopped."""
+        t.hard_stop()
+        if not t.call_off():
+            self.lose(t)
 
     def lose(self, t: _Task) -> None:
         """Declare *t*, still running after its hard stop, lost (Ending.lose()).

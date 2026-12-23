@@ -11,6 +11,7 @@ from typing import Any
 from appinfra.runtime import Flat, TaskKind
 from appinfra.runtime.core.cancel.node import (
     Branch,
+    Member,
     Node,
     add,
     find,
@@ -24,15 +25,14 @@ from appinfra.runtime.core.cancel.reach import Reach
 from tests.helpers.reach import cancel_with
 
 
-class _T:
+class _T(Member):
     """A task, as the tree needs it."""
 
     def __init__(self, task_id: int) -> None:
+        super().__init__()
         self.id = task_id
         self.name: str | None = str(task_id)
         self.kind = TaskKind.THREAD
-        self.scopes: dict[Branch, None] | None = None
-        self.held_in: Node[Any] | None = None
 
 
 class _S(Branch):

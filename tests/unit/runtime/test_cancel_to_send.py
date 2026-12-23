@@ -9,8 +9,8 @@ from __future__ import annotations
 import math
 from typing import cast
 
+from appinfra.runtime.core.cancel.node import Member
 from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutContext
-from appinfra.runtime.core.task import _Task
 from appinfra.testing import FakeClock
 from tests.helpers.reach import context
 
@@ -37,9 +37,9 @@ class RacedTask:
 def test_a_tighter_cancel_between_the_reads_never_mixes_two_cancels() -> None:
     """The first cancel with its own deadline, or the tighter one with its:
     never one with the other's deadline."""
-    with FakeClock(start=1000.0, modules=["appinfra.runtime.core.task"]):
+    with FakeClock(start=1000.0, modules=["appinfra.runtime.core.cancel.node"]):
         task = RacedTask((1010.0, context(Reduced(10.0))))
-        sent = _Task.cancel_to_send(cast(_Task, task))
+        sent = Member.cancel_to_send(cast(Member, task))
     assert sent is not None
     assert (sent.policy, sent.timeout) in (
         (Flat(math.inf), math.inf),
