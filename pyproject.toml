@@ -50,11 +50,11 @@ Issues = "https://github.com/llm-works/appinfra/issues"
 [project.optional-dependencies]
 # The tools the Makefile framework's checks run; `make setup` installs them in every project
 check = [
-    "coverage>=7.4.0,<8.0.0",
+    "coverage>=7.10.7,<8.0.0",  # adds CoverageConfig.deserialize (tests/helpers/child_coverage.py)
     "ruff>=0.16.0,<1.0.0",  # 0.16 is the first to format-check the Python blocks in .md files
     "mypy>=2.0.0,<3.0.0",
     "pytest>=8.3.0,<10.0.0",  # 8.3 adds MarkMatcher.from_markers, which appinfra.pytest_suites uses
-    "pytest-cov>=4.0.0,<8.0.0",
+    "pytest-cov>=6.1.0,<8.0.0",  # 6.1 is the first whose table follows --cov-precision
     "pytest-xdist>=3.2.0,<4.0.0",
     "interrogate>=1.5.0,<2.0.0",
     # deps_report.py (make deps): requirements, ranges and versions; cq spdx: license
@@ -238,7 +238,7 @@ source = ["appinfra"]
 # each write a file of their own, keeps them out of the repository's root.
 data_file = ".cover/data"
 # Pytest plugins are imported before coverage starts, so their module-level lines never count.
-# service/bench.py runs in the performance tests, which the coverage run leaves out.
+# service/bench.py: the tests run only its memory measure, scripts/runtime_bench.py the rest.
 omit = ["*/test/*", "*/tests/*", "*_test.py", "*/testing.py", "*/scripts/check_pytest/*",
         "*/service/bench.py"]
 # Python subprocesses the tests start count too: the pytest plugins are tested through pytest

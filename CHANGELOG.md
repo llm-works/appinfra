@@ -137,10 +137,12 @@ For API stability guarantees and deprecation policy, see
   `process.own_process_group` is `false`. See `examples/13_runtime/ctrl_c.py`.
 
 ### Changed
-- `make check`'s test runs freeze the collected tests out of the garbage collector's reach,
-  which cuts the 2–3s their pytest-xdist workers spent exiting.
+- `make check`'s test runs freeze the collected tests and their results out of the garbage
+  collector's reach, which cuts the 2–3s their pytest-xdist workers spent exiting and halves the
+  time of the coverage report.
 - `make check`'s coverage run combines its coverage data files in parallel before pytest-cov
-  reads them: about 1.5s less for a run whose tests start many measured subprocesses.
+  reads them: about 1.5s less for a run whose tests start many measured subprocesses. The
+  report then analyzes each source file once, where pytest-cov 7.1 does it twice.
 - **Breaking:** `Services.remove(name, timeout=None)` cancels the run as `Task.cancel(timeout)`
   does: the runtime kills one not ended in time (its `stop_timeout` by default; 0: at once).
   `timeout` no longer bounds the wait for the manager's answer.
@@ -239,8 +241,13 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
+- `make deps` shows the newest release in green when CI already installs it.
+- `cq dup`, part of `make check`, takes about half the time: pylint no longer builds the modules
+  that the checked classes inherit from.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license
   expressions with it.
+- The `check` extra requires `coverage>=7.10.7` (was `>=7.4.0`) and `pytest-cov>=6.1.0` (was
+  `>=4.0.0`), the oldest releases that `make check`'s coverage plugins and their tests support.
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.

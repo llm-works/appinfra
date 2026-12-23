@@ -463,17 +463,20 @@ def _capped(row: Row) -> Version | None:
 
 
 def available(row: Row) -> Cell:
-    """The newest release if newer than the installed one, colored by how far it is."""
+    """The newest release if newer than the installed one: green when CI installs it,
+    else colored by how far it is."""
     if row.installed is None or row.newest is None or row.newest <= row.installed:
         return []
-    return [(str(row.newest), _gap_style(row.installed, row.newest))]
+    newest = str(row.newest)
+    in_ci = row.ci == newest
+    return [(newest, "green" if in_ci else _gap_style(row.installed, row.newest))]
 
 
 def _status_cell(row: Row) -> Cell:
     """The status, each label in the color of the column it refers to.
 
     behind is about the ci column, so it is in the ci color; capped is about
-    available, so it is colored by the distance to that release, as available is.
+    available, so it is colored by the distance to that release.
     """
     capped = _capped(row)
     cell: Cell = []

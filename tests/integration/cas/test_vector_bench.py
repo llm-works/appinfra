@@ -8,7 +8,7 @@ Two parts. Each edit shape on its own (append, prefix drop, prefix replace, scat
 point edits) against a long vector, one commit per edit. Then the conversation profile:
 an agent loop committed at every step, with tool-result trimming, summaries and window
 drops along the way, against the bytes one blob per step would store. Each part prints
-its numbers; run with ``make test.perf.v`` to see them.
+its numbers, the times of the commits among them; run this file with ``-s`` to see them.
 
 By default the benchmark runs small, as a regression check that fits ``make check``.
 ``APPINFRA_CAS_BENCH=full`` runs it at full size: a 20,000-element vector, 100 commits
@@ -52,7 +52,7 @@ from tests.helpers.cas_conversation import (
     window,
 )
 
-LG = Logger("perf-cas")
+LG = Logger("test-cas")
 
 
 @dataclass(frozen=True)

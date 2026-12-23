@@ -45,7 +45,8 @@ _MARKER_HELP = {
     "timers; default under tests/integration/",
     "e2e": "runs an entry point as its own process; default under tests/e2e/",
     "security": "security behaviour (injection, validation); default under tests/security/",
-    "performance": "benchmarks; default under tests/performance/",
+    "performance": "benchmarks of time: rates, latencies, CPU use; default under "
+    "tests/performance/",
 }
 
 

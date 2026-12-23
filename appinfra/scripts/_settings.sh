@@ -115,10 +115,11 @@ appinfra_pytest_args() {
 # into make check's pytest run of SUITE (check.sh's suite names: cov, unit, perf, ...); make
 # test.profile (test_profile.sh) loads the same ones. The performance run does without
 # pytest_gc_freeze: it collects few tests, its conftest freezes around each one, and its
-# measurements are the ones a changed heap would disturb. pytest_cov_precombine acts only in a
-# run with coverage.
+# measurements are the ones a changed heap would disturb. The pytest_cov_* plugins act only in
+# a run with coverage.
 appinfra_check_pytest_plugins() {
-    local plugins="-p pytest_hang -p pytest_exit_warnings -p pytest_cov_precombine"
+    local plugins="-p pytest_hang -p pytest_exit_warnings"
+    plugins+=" -p pytest_cov_precombine -p pytest_cov_analyze_once"
     [ "${1:-}" = perf ] || plugins+=" -p pytest_gc_freeze"
     printf '%s' "$plugins"
 }

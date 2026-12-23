@@ -248,10 +248,10 @@ how often it repeated:
   test check they do, from the main process and every pytest-xdist worker. A resource still
   open at exit (a file, socket or database connection held by a module global or a cache) shows
   up here. Python 3.14 drops a warning that a finalizer raises late in shutdown. Test checks
-  other than the performance tests freeze the objects pytest collected
-  (`check_pytest/pytest_gc_freeze.py`), so the garbage collector no longer walks them; one of
-  those objects kept alive only by a reference cycle is not finalized at exit, and gives no
-  warning.
+  other than the performance tests freeze the objects pytest collected and the results its
+  workers sent (`check_pytest/pytest_gc_freeze.py`), so the garbage collector no longer walks
+  them; one of those objects kept alive only by a reference cycle is not finalized at exit, and
+  gives no warning.
 - **Examples:** a warning in a passing example's stderr; examples run with every warning shown,
   except those the project's pytest `filterwarnings` ignores (its plain-text `ignore:` entries
   without a comma).
@@ -272,6 +272,14 @@ pytest run that loads the plugin (the `make test.*` targets do not), until the l
 ```bash
 PYTHONPATH=<appinfra scripts>/check_pytest python -m pytest tests/ -p pytest_exit_warnings -k <expression>
 ```
+
+After the last test of its coverage run, `make check` shortens pytest-cov's work without changing
+its report: several processes combine the data files (`check_pytest/pytest_cov_precombine.py`),
+and each source file is analyzed once for all reports
+(`check_pytest/pytest_cov_analyze_once.py`). The second is a workaround for pytest-cov 7.1, which
+makes a report for the total alone before the one it prints. It wraps a private method of
+coverage, `Coverage._analyze`, and can go once pytest-cov makes only one report
+([pytest-cov#778](https://github.com/pytest-dev/pytest-cov/pull/778)).
 
 Interrupting `make check` (Ctrl-C, `TERM`, a closed terminal), or a fail-fast stop, kills every
 process it started at once: pytest and its workers, the tools and the examples runner.

@@ -11,7 +11,6 @@ see the numbers.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -26,9 +25,8 @@ from appinfra.runtime import (
     Target,
     this_task,
 )
-from tests.helpers.perf import RATE_SHARE, rates_over
+from tests.helpers.perf import FULL, RATE_SHARE, rates_over
 
-FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
 WORKERS = 8 if FULL else 2
 JOBS = 20_000 if FULL else 2_000
 RECORDS = 20_000 if FULL else 5_000

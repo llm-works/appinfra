@@ -11,8 +11,8 @@ blocks that differ only in those still count as duplicates. A group is kept,
 not reported, when one of its reported copies has ``# cq: keep`` on a line
 within the reported range, followed by the reason. pylint may report only two
 copies of a block found in three or more places, so the directive goes on every
-copy. pylint runs with ``pylint_plugin``, which turns off attribute inference the
-check does not use. pylint must be installed; it is part of the ``check`` extra.
+copy. pylint runs with ``pylint_plugin``, which turns off inference the check does
+not use. pylint must be installed; it is part of the ``check`` extra.
 
 Exit Codes:
     0: No duplicates
@@ -52,7 +52,7 @@ _LOCATION = re.compile(r"^==(?P<module>[^:\s]+):\[(?P<start>\d+):(?P<end>\d+)\]$
 # pylint exit status bits that mean it did not complete (fatal, usage error)
 _PYLINT_FAILED = 1 | 32
 
-# Skips astroid's attribute inference, which can import large dependencies whole
+# Skips astroid's inference, which can import large dependencies whole
 _PLUGIN = f"{__package__}.pylint_plugin"
 
 # Directory holding the appinfra package this module belongs to: a checkout's root or

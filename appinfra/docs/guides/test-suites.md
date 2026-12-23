@@ -12,7 +12,7 @@ integration test.
 | `integration` | one machine | processes, threads, files, localhost services, databases, signals, timers | `tests/integration/` |
 | `e2e` | one machine | an entry point started as its own process | `tests/e2e/` |
 | `security` | by purpose | security behaviour (injection, validation) | `tests/security/` |
-| `performance` | by purpose | benchmarks | `tests/performance/` |
+| `performance` | by purpose | benchmarks of time (rates, latencies, CPU use) | `tests/performance/` |
 
 ### Unit
 
@@ -59,6 +59,12 @@ disarms it.
 
 An end-to-end test runs an entry point (a CLI, a script, a server) as its own process and checks
 it from the outside, through its arguments, output, exit code or network interface.
+
+### Performance
+
+A performance test measures time, on CPUs as quiet as they get: `make check` runs these tests
+alone, once every other check is done. A benchmark that checks memory, size or counts does not
+need that: it is an integration test, and [placed](#assigning-a-suite) as any other.
 
 ## Timing
 
