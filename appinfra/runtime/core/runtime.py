@@ -600,7 +600,7 @@ class _Mirror(MadeElsewhere):
         self._process = process
         self._orders = view.orders
         # As the child has it: with no name, none of the scopes around it here
-        # has one for it either, as *owner* may be a scope it is not in there
+        # has one for it either, as *outer* may be a scope it is not in there
         makers = dict.fromkeys(mirror.maker for mirror in _mirrors(self))
         self._view = view._replace(made_in=tuple(makers))
 
