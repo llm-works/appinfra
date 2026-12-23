@@ -13,7 +13,7 @@ import threading
 from ....log import Logger
 from ...chan.codec import MAX_PAYLOAD
 from ...chan.waiter import on_io
-from ...timeout import TimeoutContext
+from ..cancel.timeout import TimeoutContext
 from ..ends import bounded, trace_of
 from ..task import Task, TaskDone
 from .controls import LinkSide

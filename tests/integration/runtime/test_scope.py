@@ -39,7 +39,7 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
-from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.cancel.tree import Tree
 from appinfra.runtime.core.task import _Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -481,16 +481,16 @@ def an_owner(rt: Runtime, scope: Scope | None = None) -> tuple[Task, TaskContext
 
 
 def cancels_seen(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """The ids of the tasks cancelled from now on, in order: as the runtime
-    cancels each, which a cancel through the tree reaches too."""
+    """The ids of the tasks cancelled from now on, in order, as the runtime's
+    tree cancels each."""
     seen: list[int] = []
-    cancel = _Runtime._cancel
+    cancel = Tree._cancel
 
-    def recorded(rt: _Runtime, t: _Task) -> None:
+    def recorded(self: Tree, t: _Task) -> None:
         seen.append(t.id)
-        cancel(rt, t)
+        cancel(self, t)
 
-    monkeypatch.setattr(_Runtime, "_cancel", recorded)  # Private
+    monkeypatch.setattr(Tree, "_cancel", recorded)  # Private
     return seen
 
 

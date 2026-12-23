@@ -33,7 +33,7 @@ from appinfra.runtime import (
     TimeoutPolicy,
     this_task,
 )
-from appinfra.runtime.timeout import policy_of
+from appinfra.runtime.core.cancel.timeout import policy_of
 from tests.helpers.lg import quiet_lg
 from tests.helpers.reach import a_chain, seconds
 from tests.helpers.runtime import local_config

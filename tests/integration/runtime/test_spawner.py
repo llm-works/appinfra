@@ -868,7 +868,7 @@ class _Starting(Scheduler):
 def system_tasks(rt: Runtime) -> list[Any]:
     """The spawner's task and its workers', as the runtime holds them."""
     with rt._lock:  # Private
-        return list(rt._system.tasks.values())
+        return list(rt._tree._last.tasks.values())
 
 
 @pytest.mark.parametrize("kind", list(TaskKind))

@@ -9,8 +9,8 @@ from __future__ import annotations
 import math
 from typing import cast
 
+from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutContext
 from appinfra.runtime.core.task import _Task
-from appinfra.runtime.timeout import Flat, Reduced, TimeoutContext
 from appinfra.testing import FakeClock
 from tests.helpers.reach import context
 

@@ -42,11 +42,11 @@ from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike
 from ..errors import StoppedError
-from ..timeout import TimeoutContext, TimeoutPolicy
 from . import calls
+from .cancel.node import Branch, Node
+from .cancel.reach import Reach, left
+from .cancel.timeout import TimeoutContext, TimeoutPolicy
 from .kind import TaskKind
-from .node import Branch, Node
-from .reach import Reach, left
 
 if TYPE_CHECKING:  # A cycle: a Scope holds tasks
     from ..scope import Scope
@@ -825,6 +825,10 @@ class _Task(ABC):
     # told only that it ended, and whether it was stopped, says not
     tells_outcome: ClassVar[bool] = True
 
+    # Whether the runtime of another process kills it and loses it: a kill
+    # here only has that one told
+    lost_elsewhere: ClassVar[bool] = False
+
     # Whether it is placed where it runs: None while it is not, then True,
     # or the error it ended with before. Under _ACCEPTING
     acceptance: Literal[True] | BaseException | None
@@ -836,7 +840,7 @@ class _Task(ABC):
 
     done_chan: Chan[TaskDone] | None  # spawn()'s done Chan
 
-    # The tree's (node.py): the scope that holds it, None for the runtime; the
+    # The tree's (cancel/): the scope that holds it, None for the runtime; the
     # scopes it owns; and the node that keeps it once it has ended while they
     # hold something
     held_by: Branch[Any] | None

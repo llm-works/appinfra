@@ -33,8 +33,8 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.chan.io import Timer
-from appinfra.runtime.core.base import _Runtime
-from appinfra.runtime.core.reach import set_heights
+from appinfra.runtime.core.cancel.reach import set_heights
+from appinfra.runtime.core.cancel.tree import Tree
 from appinfra.runtime.core.task import TaskContext, _Task
 from tests.helpers.lg import quiet_lg
 from tests.helpers.reach import seconds
@@ -179,7 +179,7 @@ def test_an_owner_is_asked_with_its_height_whatever_joins_it(
             late.append(joins(rt, tasks[1]))
         set_heights(contexts)
 
-    monkeypatch.setattr("appinfra.runtime.core.base.set_heights", heights)
+    monkeypatch.setattr("appinfra.runtime.core.cancel.tree.set_heights", heights)
     tasks[0].cancel(asked(5.0))
     assert all(ended_on_its_stop(task) for task in [*tasks, *late])
     assert [h for ctx, h in zip(asked.asked, asked.heights) if not ctx.level] == [2]
@@ -513,14 +513,14 @@ def test_a_spawn_racing_its_owners_cancel_is_reached(
     owning = rt.spawn(owner)
     context = contexts.recv(DUE)
     spawned: list[Task] = []
-    cancel_one = _Runtime._cancel_one
+    cancel_one = Tree._cancel_one
 
-    def spawn_first(self: _Runtime, t: _Task, cancel: Any) -> bool:
+    def spawn_first(self: Tree, t: _Task, cancel: Any) -> bool:
         if not spawned:  # another thread's spawn, as the cancel begins
             spawned.append(rt.spawn(nest, Chan(None), 1, scope=Scope(context)))
         return cancel_one(self, t, cancel)
 
-    monkeypatch.setattr(_Runtime, "_cancel_one", spawn_first)  # Private
+    monkeypatch.setattr(Tree, "_cancel_one", spawn_first)  # Private
     owning.cancel()
     assert owning.wait(DUE) is True
     assert ended_on_its_stop(spawned[0])
@@ -540,14 +540,14 @@ def test_an_interrupt_in_a_cancel_leaves_none_beneath_uncancelled(
 
     owning = rt.spawn(owner)
     tasks = [spawned.recv(DUE) for _ in range(2)]
-    cancel = _Runtime._cancel
+    cancel = Tree._cancel
 
-    def interrupted(self: _Runtime, t: _Task) -> None:
+    def interrupted(self: Tree, t: _Task) -> None:
         if t is owning._t:  # Private
             raise KeyboardInterrupt
         cancel(self, t)
 
-    monkeypatch.setattr(_Runtime, "_cancel", interrupted)  # Private
+    monkeypatch.setattr(Tree, "_cancel", interrupted)  # Private
     try:
         with pytest.raises(KeyboardInterrupt):
             owning.cancel(math.inf)
@@ -573,14 +573,14 @@ def test_a_pending_task_a_cancel_reached_is_never_called(
 
     owning = pool.spawn(owner)
     pending = spawned.recv(DUE)
-    cancel = _Runtime._cancel
+    cancel = Tree._cancel
 
-    def slot_passed_first(self: _Runtime, t: _Task) -> None:
+    def slot_passed_first(self: Tree, t: _Task) -> None:
         cancel(self, t)
         if t is owning._t:  # Private: before the pending task's own cancel
-            assert wait_until(lambda: pending._t.id not in self._pending, DUE)
+            assert wait_until(lambda: pending._t.id not in rt._pending, DUE)
 
-    monkeypatch.setattr(_Runtime, "_cancel", slot_passed_first)  # Private
+    monkeypatch.setattr(Tree, "_cancel", slot_passed_first)  # Private
     owning.cancel()
     with pytest.raises(StoppedError):
         pending.wait(DUE)
@@ -629,14 +629,14 @@ def test_an_interrupt_in_a_scopes_cancel_of_its_tree_leaves_none_uncancelled(
     scope = Scope(rt)
     in_tree = rt.spawn(nest, Chan(None), 1, scope=scope)
     outside = held_outside_its_tree(rt, scope)
-    cancel = _Runtime._cancel
+    cancel = Tree._cancel
 
-    def interrupted(self: _Runtime, t: Any) -> None:
+    def interrupted(self: Tree, t: Any) -> None:
         if t is in_tree._t:  # Private
             raise KeyboardInterrupt
         cancel(self, t)
 
-    monkeypatch.setattr(_Runtime, "_cancel", interrupted)  # Private
+    monkeypatch.setattr(Tree, "_cancel", interrupted)  # Private
     try:
         with pytest.raises(KeyboardInterrupt):
             scope.cancel()

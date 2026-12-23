@@ -46,7 +46,7 @@ from ...chan.link import Handing, LinkEnd, link
 from ...chan.peers import Peers
 from ...chan.stop import StopSignal
 from ...relay import Relay
-from ...timeout import TimeoutContext
+from ..cancel.timeout import TimeoutContext
 from .frames import (
     Receivers,
     TaskAccepted,

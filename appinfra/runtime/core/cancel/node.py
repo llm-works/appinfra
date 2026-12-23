@@ -14,9 +14,9 @@ from typing import Any, Generic, NamedTuple, Protocol
 
 from typing_extensions import TypeVar
 
-from ..timeout import TimeoutContext
-from .kind import TaskKind
+from ..kind import TaskKind
 from .reach import Reach
+from .timeout import TimeoutContext
 
 
 class Member(Protocol):
@@ -62,20 +62,34 @@ class Branch(Generic[H]):
         """The scope it is nested in, if any."""
         raise NotImplementedError
 
+    def _cancelled_with(self) -> Reach | None:
+        """The first cancel to reach the scope, as its tasks get it: through
+        the tree, or through its owner while it holds no task; None if none."""
+        if self._node.cancelled is not None:
+            return self._node.cancelled
+        return self._owners_cancel()
+
+    def _owners_cancel(self) -> Reach | None:
+        """The owner's cancel, as the scope's tasks get it; None if none came."""
+        owner = self._owner_task()
+        if owner is None or owner.cancelled is None:
+            return None
+        return Reach.beneath(owner.cancelled)
+
 
 class Node(Generic[M]):
     """What a runtime or a scope holds directly: its tasks, by id, and its
     scopes, each while it holds something itself. Plain data: the runtime's
     lock guards it."""
 
-    __slots__ = ("branch", "rt", "tasks", "ended", "scopes", "held_by", "cancelled")
+    __slots__ = ("branch", "tree", "tasks", "ended", "scopes", "held_by", "cancelled")
 
     def __init__(self, branch: Branch | None) -> None:
         """The node of the scope *branch*; the runtime's if None."""
         self.branch = branch
-        # The runtime whose tree it is in, one only: set as the scope is made,
-        # or for one made in a child, by its first spawn
-        self.rt: object | None = None
+        # The Tree (tree.py) it is in, one only: set as the scope is made, or
+        # for one made in a child, by its first spawn
+        self.tree: object | None = None
         self.tasks: dict[int, M] = {}
         # Its tasks that have ended while scopes they own hold something:
         # kept, so that a cancel of one still reaches what it owns
@@ -107,6 +121,11 @@ class Node(Generic[M]):
                 pending.extend(owned(t))
             pending.extend(s._node for s in node.scopes)
         return found
+
+
+def was_reached(t: Member) -> bool:
+    """True once a cancel or kill has reached *t*, its stop set or about to be."""
+    return t.cancelled is not None
 
 
 def add(root: Node[M], t: M, scope: Branch | None, running: Running) -> None:

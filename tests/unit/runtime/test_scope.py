@@ -14,13 +14,14 @@ import pytest
 
 from appinfra.runtime import Config, Runtime, Scheduler, Scope, Task
 from appinfra.runtime.core.base import _Runtime
+from appinfra.runtime.core.cancel.tree import Tree
 from appinfra.runtime.core.child import Asker, _asker, _ChildRuntime, _InChildRuntime
 from appinfra.runtime.core.sent import PLAIN, InScope
 
 
 def a_runtime() -> MagicMock:
     """What owns a scope here."""
-    return MagicMock(spec=Runtime)
+    return MagicMock(spec=Runtime, _tree=MagicMock(spec=Tree))
 
 
 class Job(Task):

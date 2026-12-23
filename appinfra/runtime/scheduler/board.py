@@ -13,8 +13,8 @@ from collections.abc import Iterable
 from typing import Any
 
 from ...log import Logger
+from ..core.cancel.timeout import TimeoutContext
 from ..errors import StoppedError
-from ..timeout import TimeoutContext
 from .fleet import Fleet, _Worker
 from .job import TOLD_KILL, _Job
 from .policy import Lane, Load, Policy

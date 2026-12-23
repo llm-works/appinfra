@@ -1920,7 +1920,8 @@ class TestStop:
         try:
             with pytest.raises(RuntimeError, match="belongs to another runtime"):
                 Scheduler(rt, policy, scope=Scope(other), kind=kind)
-            assert not rt._tasks and not other._tasks  # nothing was started
+            # Private: nothing was started
+            assert not rt._tree._tasks and not other._tree._tasks
         finally:
             other.cancel(DUE).join()
 
@@ -1931,7 +1932,7 @@ class TestStop:
         no_scope: Any = rt
         with pytest.raises(TypeError, match="scope must be a Scope"):
             Scheduler(rt, SchedulerPolicy(min_workers=0), scope=no_scope, kind=kind)
-        assert not rt._tasks
+        assert not rt._tree._tasks
 
     def test_a_scope_nested_in_one_of_its_runtime_takes_it(self, rt: Runtime) -> None:
         with Scope(rt) as outer:

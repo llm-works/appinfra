@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from .core.kind import TaskKind
+from ..kind import TaskKind
 
 
 def check_kill_timeout(seconds: float) -> float:

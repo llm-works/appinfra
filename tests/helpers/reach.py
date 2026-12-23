@@ -9,7 +9,7 @@ import math
 from typing import NamedTuple
 
 from appinfra.runtime import Reduced, TaskKind, TimeoutContext, TimeoutPolicy
-from appinfra.runtime.core.reach import Reach, give_times, set_heights
+from appinfra.runtime.core.cancel.reach import Reach, give_times, set_heights
 
 # What a cancel() given nothing has here
 DEFAULT = Reduced(5.0, kill_timeout=1.0)

@@ -48,6 +48,7 @@ DUE = 5.0
 # What reads the time as a task is lost, and as its call ends after all
 END_CLOCKS = [
     "appinfra.runtime.core.base",
+    "appinfra.runtime.core.cancel.tree",
     "appinfra.runtime.core.ending",
     "appinfra.runtime.core.ends",
 ]

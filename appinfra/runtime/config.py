@@ -12,8 +12,8 @@ from types import MappingProxyType
 from typing import Any
 
 from ..time.delta import delta_to_secs
+from .core.cancel.timeout import Reduced, check_kill_timeout
 from .core.task import Target
-from .timeout import Reduced, check_kill_timeout
 
 # The start methods a process task's child may use. Not fork: a running
 # runtime always has threads, and a forked child can inherit a lock one of
