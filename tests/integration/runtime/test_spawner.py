@@ -838,10 +838,21 @@ def until_stopped(said: Chan[str]) -> None:
         said.send("stopped", timeout=DUE)
 
 
-def leaves(said: Chan[str], waits: bool) -> None:
-    """Spawn until_stopped() here, in no Scope; with *waits*, wait for it."""
-    task = this_task().spawn(until_stopped, said, target=Target.LOCAL)
-    if waits:
+def leaves(said: Chan[str], how: str) -> None:
+    """Spawn until_stopped() here, in no Scope, and wait for it, or return; or
+    from a plain thread, which runs in no task's context."""
+    me = this_task()
+
+    def spawn() -> Task:
+        return me.spawn(until_stopped, said, target=Target.LOCAL)
+
+    if how == "thread":
+        thread = threading.Thread(target=spawn)
+        thread.start()
+        thread.join(DUE)
+        return
+    task = spawn()
+    if how == "waits":
         task.join(DUE)
 
 
@@ -963,16 +974,16 @@ class TestStoppedLast:
             Runtime(quiet_lg(), spawner=make).start()
 
 
-@pytest.mark.parametrize("waits", [True, False])
-def test_a_cancel_reaches_what_a_job_spawned_in_its_worker(waits: bool) -> None:
-    """At once, as any task, whether the job waits for it or has returned: the
-    worker is stopped only once it has ended."""
+@pytest.mark.parametrize("how", ["waits", "returns", "thread"])
+def test_a_cancel_reaches_what_a_job_spawned_in_its_worker(how: str) -> None:
+    """At once, as any task, whether the job waits for it or has returned, and
+    from any thread: the worker is stopped only once it has ended."""
     said: Chan[str] = Chan(None)
     release = threading.Event()
     with Runtime(quiet_lg(), spawner=make_spawner) as rt:
-        job = rt.spawn(leaves, said, waits, target=Target.SCHED)
+        job = rt.spawn(leaves, said, how, target=Target.SCHED)
         assert said.recv(timeout=DUE) == "runs"
-        assert waits or job.join(DUE)
+        assert how == "waits" or job.join(DUE)
         rt.spawn(release.wait, DUE)
         rt.cancel(DUE)
         try:

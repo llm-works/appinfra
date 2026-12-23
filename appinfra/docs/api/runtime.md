@@ -778,11 +778,13 @@ ending.
 A runtime is stopped as a task or a scope is, on the same `Shutdown` protocol:
 
 - `rt.cancel(timeout=None)` takes no more tasks, and cancels every task as `Task.cancel(timeout)`
-  does ([A cancel's timeout](#a-cancels-timeout)). The runtime is no level of its own: a task
-  spawned on it gets `timeout` itself, the tasks of its scopes a level down. A cancel of a
-  started runtime is final: a spawn on it then raises `NotRunningError`, and one in a `Scope` that
-  a task owns raises `StoppedError` once the cancel has reached that task. It returns at once.
-  Before `start()`, `cancel()`, `kill()` and `join()` do nothing, and `join()` returns `True`.
+  does ([A cancel's timeout](#a-cancels-timeout)), but the runtime's
+  [spawner](#the-runtimes-spawner) and its workers, which `join()` ends. The runtime is no level of
+  its own: a task spawned on it gets `timeout` itself, the tasks of its scopes a level down. A
+  cancel of a started runtime is final: a spawn on it then raises `NotRunningError`, and one in a
+  `Scope` that a task owns raises `StoppedError` once the cancel has reached that task. It returns
+  at once. Before `start()`, `cancel()`, `kill()` and `join()` do nothing, and `join()` returns
+  `True`.
 - `rt.kill()` takes no more tasks, and kills every task as `Task.kill()` does; it returns at once.
 - `rt.join(timeout=None)` waits up to `timeout` for the runtime's end, `False` if it has not come:
   for a cancel, a kill or the runtime's failure, then for every task to end or be lost, and then
@@ -801,11 +803,15 @@ before it left unused, one second in all, past `join()`'s timeout if need be: a 
 `timeout` ends within `timeout`, plus `kill_timeout` if a task overran, plus one second.
 
 In the first stage, a worker still starting is killed at once; one that has not ended after three
-quarters of the stage is killed too, with a warning. A thread still running at the end of its stage
-is not waited for, and is logged: as an error for the I/O thread, or as a warning for the loop and
-the log thread, which a lost coroutine or a slow log handler may keep running. Leaving a
-`with Runtime(lg) as rt:` block calls `cancel().join()`, and so does interpreter exit for a runtime
-left running.
+quarters of the stage is killed too, with a warning, whatever the `stop_timeout`. That cuts short
+what a job registered to run as its process exits, and the log records still on their way to a slow
+handler may be lost if the program ends then. Cleanup that has to finish belongs in the task, which
+has the cancel's whole timeout for it.
+
+A thread still running at the end of its stage is not waited for, and is logged: as an error for the
+I/O thread, or as a warning for the loop and the log thread, which a lost coroutine or a slow log
+handler may keep running. Leaving a `with Runtime(lg) as rt:` block calls `cancel().join()`, and so
+does interpreter exit for a runtime left running.
 
 `join()` blocks its caller, so it raises `RuntimeError` in a coroutine, on any event loop. There,
 `await rt.ajoin(timeout)` does the same while the loop runs on, and `async with Runtime(lg) as rt:`
@@ -909,7 +915,7 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
 | `process.own_process_group` | `true` | each process task's child leads a process group of its own, out of the terminal's: its Ctrl-C reaches the main process alone (see [Ctrl-C and SIGTERM](#ctrl-c-and-sigterm)). `false` keeps the children in the caller's group, for a program that handles the terminal's signals in them |
-| `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's |
+| `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's. The runtime's spawner and its workers, which end last, have a fixed time instead (see [Stopping](#stopping)) |
 | `stop_share` | `0.7` | what each level down gets of its owner's timeout, for its own timeout and `kill_timeout` together, when a cancel is given seconds or nothing: the share of its `Reduced`, in (0, 1] |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
@@ -1027,7 +1033,8 @@ One that raises a `BaseException` past it, such as `SystemExit`, or a fault in t
 code, ends the thread. Nothing restarts it: the runtime fails, as a function does on an exception.
 
 - every task is cancelled, as `cancel()` does unless a cancel or a kill came first, from a thread
-  of its own (`appinfra-rt-fail`), and the failure is logged as an error
+  of its own (`appinfra-rt-fail`), and the failure is logged as an error. As after a `cancel()`,
+  the runtime's [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
 - `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
   that ended the thread, and its message names the thread
 - `join()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
@@ -1592,7 +1599,8 @@ import, such as one defined under `if __name__ == "__main__":`, is refused there
 `spawn()` in that child that needs it raises `TypeError`, and the child and its other tasks run
 on. A scope made in a task of a scope that runs in another process, such as `Scope(this_task())`,
 is nested in that scope: the main process holds its tasks as objects of its class too, so its
-class is defined at module level, whatever its tasks' target. The scope does not have to be
+class is defined at module level, whatever its tasks' target. So is the class of a scope made in a
+`Scheduler`'s task, whether that task is in a scope or not. The scope does not have to be
 cancelled: one left open holds its tasks as they run, and they stop with its owner's cancel or the
 runtime.
 

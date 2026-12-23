@@ -53,8 +53,8 @@ _asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
 
 @contextlib.contextmanager
 def _asking_as(asker: Asker | None) -> Iterator[None]:
-    """A task spawned in the block asks the main runtime as *asker*, in a
-    Scope there; as one in no Scope if None."""
+    """A task spawned in the block asks the main runtime as *asker*; if None,
+    that one is not told of the LOCAL tasks it spawns, which are in no Scope."""
     token = _asker.set(asker)
     try:
         yield
@@ -113,6 +113,7 @@ class _InChildRuntime(_Runtime):
         self._scope = scope
         self._sched = sched
         self._call = call
+        self._job_asker: Asker | None = None  # job_asker()'s, once called
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it. _told: the
@@ -144,9 +145,10 @@ class _InChildRuntime(_Runtime):
         if target is Target.SCHED and not self._sched:
             raise sched_refused()
         name = _task_name(name)
-        # In a Scope of the main process: what it spawns is to be too
-        asker = _asker.get()
-        if target is Target.LOCAL and asker is None:  # in no Scope of it
+        # With one, the main runtime holds what is spawned here too, in the
+        # asker's Scope if it is in one. Unset on a thread a job started
+        asker = _asker.get(self._job_asker)
+        if target is Target.LOCAL and asker is None:  # it is not told
             name = name or self._scope.name
             call = (binding, fn, args, name, done, target, derive_lg, task_id)
             return super()._spawn_for(*call)
@@ -160,6 +162,13 @@ class _InChildRuntime(_Runtime):
         if asker is not None and target is Target.LOCAL:
             return _spawned_as(made, lambda: self._spawn_joined(asker, view, *here))
         return _spawned_as(made, lambda: self._spawn_asked(asker, view, *here, task_id))
+
+    def job_asker(self) -> Asker:
+        """As what a Scheduler's job in no Scope asks the main runtime. From
+        the first call on, so does a thread a job started, in no context."""
+        if self._job_asker is None:
+            self._job_asker = Asker(None, self._scope)
+        return self._job_asker
 
     def _main_scope(self, task: _Task | None) -> InScope:
         """The main process's Scope that *task*, or if None the running one,

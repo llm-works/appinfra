@@ -50,7 +50,7 @@ from .node import (
     remove,
 )
 from .reach import Reach, due_at, give_times, set_heights
-from .shutdown import STAGE_TIMEOUT, _joined, _left
+from .shutdown import KILL_SHARE, STAGE_TIMEOUT, _joined, _left
 from .task import (
     Binding,
     H,
@@ -744,11 +744,11 @@ class _Runtime:
     # -- cancel, kill, join -------------------------------------------------
 
     def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
-        """Take no more tasks, and cancel every task as Task.cancel(*timeout*)
-        does: the runtime is no level of its own, so each task spawned on it
-        gets *timeout* itself. Final once started: a spawn then raises
-        NotRunningError; before start() it does nothing, as kill() and join().
-        Returns at once; join() waits for the end, and then ends the spawner."""
+        """Take no more tasks, and cancel every task but the spawner and its
+        workers, which join() ends, as Task.cancel(*timeout*) does: the runtime
+        is no level of its own, so each task spawned on it gets *timeout*
+        itself. Final once started: a spawn then raises NotRunningError; before
+        start() it does nothing, as kill() and join(). Returns at once."""
         policy = policy_of(timeout, self._stop_policy)
         if self._begin_end(policy):
             try:
@@ -1015,7 +1015,7 @@ class _Runtime:
             return True
         end_by = time.monotonic() + timeout
         # Killed in time for that to end it within the stage
-        policy = Flat(timeout * 0.75, kill_timeout=timeout * 0.25)
+        policy = Flat(timeout * (1 - KILL_SHARE), kill_timeout=timeout * KILL_SHARE)
         cancel = Reach.of(policy, self._stop_policy)
         self._stop_each(self._cancelled_below_node(self._system, cancel))
         late = [t for t in system if not _joined(t, end_by, self._ends_within)]

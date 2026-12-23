@@ -44,10 +44,10 @@ class Job:
     task_id: int  # its Task's, which its call's this_task() has too
     scope: InScope | None  # its Task's, if in one
 
-    @property
-    def asker(self) -> Asker | None:
-        """Its Task, as what its call spawns asks the main runtime; None if in no Scope."""
-        return None if self.scope is None else Asker(self.task_id, self.scope)
+    def asker(self, in_none: Asker) -> Asker:
+        """As what its call asks the main runtime for what it spawns: its Task,
+        or *in_none* if that is in no Scope."""
+        return in_none if self.scope is None else Asker(self.task_id, self.scope)
 
     def take_call(self) -> Pickled:
         """Its call, no longer held here: a Chan in its arguments is released
@@ -113,6 +113,7 @@ class _Running:
         on = this_task()._binding  # the worker's runtime
         assert isinstance(on, _InChildRuntime)
         call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
+        in_none = on.job_asker()  # also for the threads of a job in a Scope
         # The spawn under the lock: a cancel landing between the check and the
         # record would miss the job. A LOCAL spawn waits for nothing
         with self._lock:
@@ -123,9 +124,10 @@ class _Running:
                 # Its this_task() names its Task: a worker-side id would name
                 # none. The runtime here holds it by an id of its own, as the
                 # Task's may be that of a handle held here: a sub-job's.
-                # In no Scope, it still asks: this process outlives the job, and
-                # is stopped only once every task the main runtime holds has ended
-                asker = job.asker or Asker(None, on._scope)
+                # In no Scope, it still asks: a worker of the runtime's spawner
+                # is stopped only once every task the main runtime holds has
+                # ended. Under any other Scheduler too: a job runs alike in all
+                asker = job.asker(in_none)
                 task = on._spawn_known(asker, *call, context_id=job.task_id)
             self._tasks[job.id] = task
             return task

@@ -20,6 +20,8 @@ Ended = Callable[[_Task, float | None], bool]
 # those before it left: its spawner with its workers, the ends still on their
 # way, the loop, rt-io, then the relay. A second in all
 STAGE_TIMEOUT = 0.2
+# The share of the first one's kept for a worker killed in it to end
+KILL_SHARE = 0.25
 
 
 def _joined(t: _Task, deadline: float, ended: Ended) -> bool:

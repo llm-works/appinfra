@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A task a process task's child spawns itself, in a Scope of the main
-process: the child asks the main runtime to hold it (Joined), whose handle
-there stops it and ends with it (JoinedTask).
+"""A task a process task's child spawns itself and the main runtime holds too,
+one in a Scope of the main process or spawned by a Scheduler's job: the child
+asks for it (Joined), and the handle there stops it and ends with it
+(JoinedTask).
 
 The child runs it for that handle (Runner), with Task frames on its link. The
 main runtime holds a handle for every Join it decodes, one its Scope refuses
@@ -48,9 +49,9 @@ class Join:
 
 
 class JoinedTask(Handle):
-    """In the main process: the handle of a task a child spawned itself, in a
-    Scope here (Joined). It ends as that task does, or with the child; its
-    outcome is told only on a done it was given, never by the handle."""
+    """In the main process: the handle of a task a child spawned itself
+    (Joined). It ends as that task does, or with the child; its outcome is
+    told only on a done it was given, never by the handle."""
 
     __slots__ = ("_crossing",)
 
@@ -108,10 +109,10 @@ class JoinedTask(Handle):
 
 
 class Joined:
-    """In the child: a task it spawns itself, in a Scope of the main process,
-    whose handle there stops it and ends with it (JoinedTask). The child runs
-    it for that handle; with no done of another process, it tells only
-    whether the task's stop ended it."""
+    """In the child: a task it spawns itself, whose handle in the main process
+    stops it and ends with it (JoinedTask). The child runs it for that handle;
+    with no done of another process, it tells only whether the task's stop
+    ended it."""
 
     __slots__ = ("_lg", "_key", "_runner", "_io", "_answer")
 
