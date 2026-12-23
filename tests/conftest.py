@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.child_coverage import for_children
 from tests.helpers.pg.probe import (
     PG_SKIP_REASON,
     PG_STATUS_KEY,
@@ -187,6 +188,15 @@ def pytest_configure(config):
             f"PG probe: {host}:{port} unreachable; PG-dependent tests will skip",
             file=sys.stderr,
         )
+
+
+@pytest.hookimpl(trylast=True)  # after pytest-cov's, which starts coverage in a worker
+def pytest_sessionstart() -> None:
+    """Shorten the end of each process the tests start in a run with coverage."""
+    # Set by coverage's subprocess patch (pyproject.toml), for the processes to read
+    settings = os.environ.get("COVERAGE_PROCESS_CONFIG")
+    if settings is not None:
+        os.environ["COVERAGE_PROCESS_CONFIG"] = for_children(settings)
 
 
 # =============================================================================
