@@ -212,10 +212,11 @@ class _Running:
 
 
 class _SyncJobs:
-    """A worker's sync jobs: each a task started on the control thread, which
-    reports its own outcome from its thread; a coroutine function's is spawned
-    on the loop by a follower, which awaits it and reports. No thread waits
-    for one to end."""
+    """A worker's sync jobs: each a task started on the control thread, or, if
+    the worker may not have been told of it yet, by a task that waits for that;
+    it reports its own outcome from its thread. A coroutine function's is
+    spawned on the loop by a follower, which awaits it and reports. No thread
+    waits for one to end."""
 
     def __init__(
         self, running: _Running, events: Chan[Any], ended: Chan[TaskDone]
@@ -224,8 +225,9 @@ class _SyncJobs:
         self._events = events
         self._ended = ended  # gets one end, once closed with no job left
         self._lock = threading.Lock()  # guards everything below
-        # Started, the call not begun yet, a coroutine function's not spawned:
-        # a cancel or the worker's stop then ends the job here
+        # Started, the call not begun yet; not spawned either, if a coroutine
+        # function's or one the worker is not told of yet: a cancel or the
+        # worker's stop then ends the job here
         self._unbegun: set[int] = set()
         self._left = 0  # started, not reported yet
         self._closed = False

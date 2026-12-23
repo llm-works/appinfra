@@ -469,15 +469,14 @@ def _kill(process: BaseProcess | None, own_group: bool) -> None:
     process group: what it started too; nothing for no process."""
     if process is None:
         return
-    with contextlib.suppress(ValueError):
-        if not process.is_alive():
+    if not process.is_alive():
+        return
+    if own_group and _leads_its_group(process):
+        # Its group's id is its pid, not reused while it is unreaped
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)  # type: ignore[arg-type]
             return
-        if own_group and _leads_its_group(process):
-            # Its group's id is its pid, not reused while it is unreaped
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)  # type: ignore[arg-type]
-                return
-        process.kill()
+    process.kill()
 
 
 def _leads_its_group(process: BaseProcess) -> bool:

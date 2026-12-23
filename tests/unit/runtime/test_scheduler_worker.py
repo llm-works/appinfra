@@ -433,7 +433,7 @@ class TestJobsNotTold:
 
     def waiting(self, sync: _SyncJobs, fn: MagicMock) -> tuple[Any, Any]:
         """Start a job of *fn*, 7, on *sync*: what tells it can be spawned, and
-        the function of the task that waits for that."""
+        the call of the task that waits for that, which returns its stop."""
         told, spawner = MagicMock(), MagicMock()
         with (
             patch.object(worker, "_not_told", return_value=told),
@@ -443,9 +443,10 @@ class TestJobsNotTold:
         assert told.recv.mock_calls == []  # the control thread waits for none
         fn, *args = spawner.spawn.call_args.args
 
-        def wait() -> None:
-            with patch.object(worker, "this_task"):
+        def wait() -> Any:
+            with patch.object(worker, "this_task") as this_task:
                 fn(*args)
+            return this_task.return_value.stop
 
         return told, wait
 
@@ -454,10 +455,18 @@ class TestJobsNotTold:
         fn = MagicMock(return_value=2)
         told, wait = self.waiting(sync, fn)
         assert running.spawn.mock_calls == []
-        wait()
-        told.recv.assert_called_once()
+        stop = wait()
+        told.recv.assert_called_once_with(stop=stop)
         call_of(running)
         assert reported(events) == [(7, 2, type(None))]
+
+    def test_whose_wait_is_stopped_ends_with_that_unspawned(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        told, wait = self.waiting(sync, MagicMock())
+        told.recv.side_effect = StoppedError("the worker stops")
+        wait()
+        assert running.spawn.mock_calls == []
+        assert messages(events) == ["the worker stops"]
 
     def test_dropped_meanwhile_never_runs_nor_stays_among_the_running(self) -> None:
         sync, running, events, _ = sync_jobs()
