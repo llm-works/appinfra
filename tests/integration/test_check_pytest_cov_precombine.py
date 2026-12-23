@@ -4,8 +4,10 @@
 """check_pytest/pytest_cov_precombine.py combines a run's coverage data files in several
 processes, losing none of what they hold."""
 
+import contextlib
 import importlib.util
 import signal
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Generator
@@ -15,6 +17,7 @@ from typing import Any
 
 import pytest
 from coverage import CoverageData
+from coverage.sqldata import SCHEMA
 
 _PLUGIN = (
     Path(__file__).resolve().parents[2]
@@ -209,6 +212,43 @@ def test_a_failed_process_loses_no_other_process_data(
     assert _lines(tmp_path, source) == set(range(1, 13))
 
 
+def _session(data_file: str, own: CoverageData | None) -> SimpleNamespace:
+    """A run measured into *data_file*, *own* the controller's data."""
+    cov = SimpleNamespace(
+        config=SimpleNamespace(data_file=data_file, config_file=""), _data=own
+    )
+    controller = SimpleNamespace(cov_controller=SimpleNamespace(cov=cov))
+    config = SimpleNamespace(
+        pluginmanager=SimpleNamespace(getplugin=lambda name: controller)
+    )
+    return SimpleNamespace(config=config)
+
+
+@pytest.mark.parametrize("cpus", [1, 4])
+def test_what_a_process_killed_as_it_began_to_save_left_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int
+) -> None:
+    """It holds no data, and pytest-cov would warn of it, failing a strict run;
+    with too few files to combine here too."""
+    data_file, source, files = _data_files(tmp_path, 6)
+    empty, no_version, junk = (Path(f"{data_file}.{n}") for n in ("e", "n", "junk"))
+    empty.touch()
+    with contextlib.closing(sqlite3.connect(no_version)) as db:
+        db.executescript(SCHEMA)  # the version comes after, in a write of its own
+    junk.write_bytes(b"not coverage data")
+    plugin = _load()
+    monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
+    monkeypatch.setattr(plugin.os, "cpu_count", lambda: cpus)
+
+    plugin._precombine_run(_session(data_file, None))
+
+    assert len(_outputs(tmp_path)) == (2 if cpus == 4 else 0)
+    assert not empty.exists() and not no_version.exists()
+    assert junk.exists()  # not known to hold nothing: pytest-cov warns of it
+    junk.unlink()
+    assert _lines(tmp_path, source) == {1, 2, 3, 4, 5, 6}
+
+
 def test_the_controllers_own_file_stays_for_pytest_cov(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -217,18 +257,11 @@ def test_the_controllers_own_file_stays_for_pytest_cov(
     own = CoverageData(f"{data_file}.host.pid1.Xownx")
     own.add_lines({source: [99]})
     own.write()
-    cov = SimpleNamespace(
-        config=SimpleNamespace(data_file=data_file, config_file=""), _data=own
-    )
     plugin = _load()
     monkeypatch.setattr(plugin, "_FILES_PER_PROCESS", 1)
     monkeypatch.setattr(plugin.os, "cpu_count", lambda: 4)  # two processes, anywhere
-    controller = SimpleNamespace(cov_controller=SimpleNamespace(cov=cov))
-    config = SimpleNamespace(
-        pluginmanager=SimpleNamespace(getplugin=lambda name: controller)
-    )
 
-    plugin._precombine_run(SimpleNamespace(config=config))
+    plugin._precombine_run(_session(data_file, own))
 
     assert sorted(_outputs(tmp_path)) == [0, 1]  # the six were combined
     assert Path(own.data_filename()).exists()

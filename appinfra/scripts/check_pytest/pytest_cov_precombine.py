@@ -6,8 +6,11 @@
 A run that measures subprocesses leaves a data file per process, which pytest-cov combines
 one by one once the tests are done. Loaded with ``-p pytest_cov_precombine``, this plugin
 first combines them in several processes, each into one file, so pytest-cov finds those few.
-It does nothing in a run without pytest-cov or with few data files. A process that fails
-leaves its files for pytest-cov.
+With few data files it leaves that to pytest-cov, and in a run without pytest-cov it does
+nothing. A process that fails leaves its files for pytest-cov.
+
+A measured process killed as it began to save leaves a file without data, of which pytest-cov
+would warn: those are removed.
 """
 
 from __future__ import annotations
@@ -16,10 +19,12 @@ import contextlib
 import glob
 import os
 import secrets
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
 
@@ -124,8 +129,22 @@ def precombine(data_file: str, config_file: str, files: list[str], count: int) -
         _remove([output, output + "-journal"] if combined is None else combined)
 
 
+def _is_cut_short(path: str) -> bool:
+    """True if the process that wrote *path* died before the schema's version was in it,
+    which coverage writes after the tables and before any data."""
+    uri = f"{Path(path).as_uri()}?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, timeout=0, uri=True)) as db:
+            if db.execute("select 1 from sqlite_master").fetchone() is None:
+                return True
+            return db.execute("select 1 from coverage_schema").fetchone() is None
+    except sqlite3.Error:  # gone, combined by now, or not known to hold no data
+        return False
+
+
 def _precombine_run(session: pytest.Session) -> None:
-    """Pre-combine the run's data files, if pytest-cov measures it and they are many."""
+    """Pre-combine the run's data files, if pytest-cov measures it and they are many, and
+    remove those cut short."""
     if hasattr(session.config, "workerinput"):
         return
     plugin = session.config.pluginmanager.getplugin("_cov")
@@ -154,6 +173,7 @@ def _precombine_run(session: pytest.Session) -> None:
     if count > 1:
         config_file = config.config_file if isinstance(config.config_file, str) else ""
         precombine(data_file, config_file, files, count)
+    _remove([path for path in files if _is_cut_short(path)])
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
