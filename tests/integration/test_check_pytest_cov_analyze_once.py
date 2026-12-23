@@ -46,8 +46,10 @@ def test_reports_of_one_precision_share_a_files_analysis(
     """pytest-cov's total and table take --cov-precision, its JSON report the configured one."""
     pythonpath = os.environ.get("PYTHONPATH", "")
     monkeypatch.setenv("PYTHONPATH", f"{_PLUGIN.parent}{os.pathsep}{pythonpath}")
-    # Not measured by the coverage run these tests are in too
+    # Apart from the coverage run these tests are in too: not measured by it, and its data files
+    # left alone, as pytest-cov erases those at COVERAGE_FILE when it starts
     monkeypatch.delenv("COVERAGE_PROCESS_CONFIG", raising=False)
+    monkeypatch.delenv("COVERAGE_FILE", raising=False)
     pytester.makepyfile(mod="a = 1\nif not a:\n    a = 2\nb = a")
     pytester.makepyfile("import mod\n\ndef test_mod():\n    assert mod.b == 1")
     pytester.makeconftest(_COUNTS_ANALYSES)
