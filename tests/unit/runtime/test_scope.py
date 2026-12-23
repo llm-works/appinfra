@@ -217,6 +217,22 @@ def test_one_that_runs_is_held_while_a_spawn_in_the_scope_waits() -> None:
     assert running in scope.tasks
 
 
+def test_tasks_are_in_spawn_order_whichever_is_held_first() -> None:
+    """What a task spawns elsewhere may be held before that task's own spawn
+    has returned, in the scopes around too."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope(None, PLAIN)
+    outer = Scope(child)
+    scope, member, sibling = Scope(outer), MagicMock(), MagicMock()
+
+    def spawn(_: str | None) -> MagicMock:
+        scope._hold_running(lambda: sibling)
+        return member
+
+    scope._hold(spawn, None)
+    assert scope.tasks == outer.tasks == (member, sibling)
+
+
 @pytest.mark.parametrize("stop", ["cancel", "kill"])
 def test_one_that_runs_held_as_a_stop_begins_is_stopped(stop: str) -> None:
     """The stop comes before the scope lists the task, so finds none: the
