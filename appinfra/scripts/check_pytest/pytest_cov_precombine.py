@@ -11,8 +11,6 @@ nothing. A process that fails leaves its files for pytest-cov.
 
 A measured process killed as it saves may leave a file that cannot be read, of which
 pytest-cov could only warn: those are removed.
-
-It also has pytest-cov's reports analyze each file once, not once per report.
 """
 
 from __future__ import annotations
@@ -27,7 +25,6 @@ import sys
 import time
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -186,30 +183,6 @@ def _precombine_run(session: pytest.Session) -> None:
     _remove([path for path in files if _is_cut_short(path)])
 
 
-def _analyze_once(session: pytest.Session) -> None:
-    """Let pytest-cov's reports share their analysis of each file."""
-    # pytest-cov 7.1 makes a report for the total alone before the one it prints, and coverage
-    # analyzes every file for each. This can go once pytest-cov makes only one:
-    # https://github.com/pytest-dev/pytest-cov/pull/778
-    plugin = session.config.pluginmanager.getplugin("_cov")
-    controller = getattr(plugin, "cov_controller", None)
-    cov: Any = getattr(controller, "combining_cov", None)
-    analyze = getattr(cov, "_analyze", None)
-    if analyze is None:  # no coverage run, or a coverage without this private method
-        return
-    analyses: dict[tuple[object, int], object] = {}
-
-    def once(morf: object, *args: object, **kwargs: object) -> object:
-        # A report can have a precision of its own; coverage 7.4 passes the file as an object
-        # that cannot be a key
-        key = (getattr(morf, "filename", morf), cov.config.precision)
-        if key not in analyses:
-            analyses[key] = analyze(morf, *args, **kwargs)
-        return analyses[key]
-
-    cov._analyze = once
-
-
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
     """Combine once the tests have run: trylast, so inside pytest-cov's own wrapper.
@@ -221,5 +194,4 @@ def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, objec
         _precombine_run(session)
     except Exception as e:
         session.config.get_terminal_writer().line(f"coverage precombine skipped: {e!r}")
-    _analyze_once(session)
     return result

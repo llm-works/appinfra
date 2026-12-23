@@ -274,10 +274,11 @@ PYTHONPATH=<appinfra scripts>/check_pytest python -m pytest tests/ -p pytest_exi
 ```
 
 After the last test of its coverage run, `make check` shortens pytest-cov's work without changing
-its report (`check_pytest/pytest_cov_precombine.py`): several processes combine the data files,
-and each source file is analyzed once for all reports. The second is a workaround for pytest-cov
-7.1, which makes a report for the total alone before the one it prints. It wraps a private method
-of coverage, `Coverage._analyze`, and can go once pytest-cov makes only one report
+its report: several processes combine the data files (`check_pytest/pytest_cov_precombine.py`),
+and each source file is analyzed once for all reports
+(`check_pytest/pytest_cov_analyze_once.py`). The second is a workaround for pytest-cov 7.1, which
+makes a report for the total alone before the one it prints. It wraps a private method of
+coverage, `Coverage._analyze`, and can go once pytest-cov makes only one report
 ([pytest-cov#778](https://github.com/pytest-dev/pytest-cov/pull/778)).
 
 Interrupting `make check` (Ctrl-C, `TERM`, a closed terminal), or a fail-fast stop, kills every

@@ -10,14 +10,12 @@ trips over channels, measured with appinfra.runtime.bench; run with
 ``make test.perf.v`` to see the numbers. What they cost in memory:
 ``tests/integration/mem_bench/``.
 
-By default the benchmark runs 1,000 loop tasks, 100 thread tasks and 4 process
-tasks, as a regression check that fits ``make check``.
-``APPINFRA_RUNTIME_BENCH=full`` runs 100,000, 1,000 and 20.
+By default the benchmark runs few tasks, as a regression check that fits
+``make check``; ``APPINFRA_RUNTIME_BENCH=full`` runs many (``tests/helpers/perf.py``).
 """
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from collections.abc import Iterator
@@ -40,13 +38,9 @@ from appinfra.runtime.bench import (
     thread_round_trip_rate,
     thread_runtime_rates,
 )
-from tests.helpers.perf import RATE_SHARE, rates_over
+from tests.helpers.perf import PROCESSES, RATE_SHARE, TASKS, THREADS, rates_over
 from tests.helpers.runtime import local_config
 
-FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
-TASKS = 100_000 if FULL else 1_000
-THREADS = 1_000 if FULL else 100
-PROCESSES = 20 if FULL else 4
 # Seconds of wall time over which idle CPU is measured: long enough to catch two
 # wakeups of a receive that polled every 0.1 s
 IDLE_WINDOW = 0.2

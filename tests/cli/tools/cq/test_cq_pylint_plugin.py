@@ -20,6 +20,13 @@ HOOKS = {
 }
 
 
+@pytest.fixture
+def restored_astroid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo at the end whatever register() replaced, in a test that fails too."""
+    for name, (owner, _) in HOOKS.items():
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+
+
 def _built_after_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mod: str, code: str
 ) -> bool:
@@ -45,16 +52,16 @@ class TestPylintPlugin:
         code = HOOKS[hook][1]
         assert _built_after_parse(tmp_path, monkeypatch, f"cq_plain_{hook}", code)
 
+    @pytest.mark.usefixtures("restored_astroid")
     def test_the_plugin_leaves_the_module_unbuilt(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook: str
     ):
-        for name, (owner, _) in HOOKS.items():
-            monkeypatch.setattr(owner, name, getattr(owner, name))  # undone at the end
         register(MagicMock())
         code = HOOKS[hook][1]
         assert not _built_after_parse(tmp_path, monkeypatch, f"cq_skip_{hook}", code)
 
     @pytest.mark.unit
+    @pytest.mark.usefixtures("restored_astroid")
     def test_fails_when_astroid_lacks_the_method(
         self, monkeypatch: pytest.MonkeyPatch, hook: str
     ):

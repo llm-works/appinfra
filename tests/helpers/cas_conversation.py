@@ -7,8 +7,8 @@ An agent conversation committed at every step: the workload vectors are built fo
 Messages are chat-style dicts stored as blobs; the conversation is a vector of their ids
 in a tree, committed on a ref after every step. Compaction comes in the three shapes
 agent loops use: dropping old messages (sliding window), replacing them with a summary
-message, and trimming large tool results in place. Shared by the unit, integration and
-performance tests.
+message, and trimming large tool results in place. Shared by the unit and integration
+tests.
 """
 
 from __future__ import annotations

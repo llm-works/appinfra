@@ -7,21 +7,15 @@ appinfra.runtime.bench; run with ``-s`` to see the numbers.
 
 A figure per task is the least of a few rounds: within a few bytes, as an allocation
 made once (a table growing, by some 130 B per loop task) adds to one round only.
-``APPINFRA_RUNTIME_BENCH=full`` runs 100,000 loop tasks, 1,000 thread tasks and 20
-process tasks instead of 1,000, 100 and 4.
+``APPINFRA_RUNTIME_BENCH=full`` runs many more tasks (``tests/helpers/perf.py``).
 """
 
 from __future__ import annotations
 
-import os
-
 from appinfra.runtime import Chan, Promise, Runtime
 from appinfra.runtime.bench import bytes_per, loop_cost, process_cost, thread_cost
+from tests.helpers.perf import PROCESSES, TASKS, THREADS
 
-FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
-TASKS = 100_000 if FULL else 1_000
-THREADS = 1_000 if FULL else 100
-PROCESSES = 20 if FULL else 4
 # What the runtime may add per parked task over a plain asyncio task: its task,
 # the handle, the stop signal, the context the call runs in. macOS measures more
 # than Linux

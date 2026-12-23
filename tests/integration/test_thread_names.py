@@ -72,7 +72,9 @@ class TestCas:
         """A call made while the suite holds a lock, and the pruner."""
         names: list[str] = []
         store = MagicMock()  # its lock() a context manager doing nothing
-        conformance._blocked_while(store, True, lambda: names.append(current_name()))
+        conformance._unblocked_while(
+            store, True, call=lambda: names.append(current_name())
+        )
         conformance._finishes_while_shared_held(
             store, lambda: names.append(current_name())
         )

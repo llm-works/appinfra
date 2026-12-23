@@ -52,7 +52,7 @@ from tests.helpers.cas_conversation import (
     window,
 )
 
-LG = Logger("perf-cas")
+LG = Logger("test-cas")
 
 
 @dataclass(frozen=True)

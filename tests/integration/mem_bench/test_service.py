@@ -15,7 +15,7 @@ from appinfra.service.bench import service_cost
 SERVICES = 200
 # What a service may add over a plain asyncio task: its runtime task, the
 # gate it was held at, its readiness, lifecycle and the manager's entry.
-# About 2.8 KiB on Linux with CPython 3.12, 3.1 KiB with 3.14, at this count
+# About 3.4 KiB on Linux with CPython 3.12, at this count
 CEILING = 4096
 
 

@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What the performance tests share."""
+"""What the benchmarks share: the performance tests and integration/mem_bench."""
 
+import os
 import sys
 from collections.abc import Callable
+
+# How many tasks of each kind the runtime's benchmarks run: few, as a check that fits
+# make check, or many with APPINFRA_RUNTIME_BENCH=full
+FULL = os.environ.get("APPINFRA_RUNTIME_BENCH") == "full"
+TASKS = 100_000 if FULL else 1_000  # on the event loop
+THREADS = 1_000 if FULL else 100
+PROCESSES = 20 if FULL else 4
 
 # Share of a wall-clock rate floor enforced on macOS: its CI runners measure rates
 # well under Linux runners on the same code; the full floor applies on Linux

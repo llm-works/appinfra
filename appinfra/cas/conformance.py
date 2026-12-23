@@ -115,8 +115,10 @@ def _pruning(repo: Repo) -> Iterator[None]:
             raise error
 
 
-def _blocked_while(store: Store, exclusive: bool, *calls: Callable[[], object]) -> bool:
-    """Run each call in a thread while holding the lock; True if all waited for the release."""
+def _unblocked_while(
+    store: Store, exclusive: bool, **calls: Callable[[], object]
+) -> list[str]:
+    """Run each call in a thread while holding the lock; the names of those that did not wait."""
     errors: list[BaseException] = []
 
     def run(call: Callable[[], object]) -> None:
@@ -125,23 +127,23 @@ def _blocked_while(store: Store, exclusive: bool, *calls: Callable[[], object]) 
         except BaseException as e:
             errors.append(e)
 
-    threads = [
-        threading.Thread(target=run, args=(call,), name="appinfra-cas-call")
-        for call in calls
-    ]
+    threads = {
+        name: threading.Thread(target=run, args=(call,), name="appinfra-cas-call")
+        for name, call in calls.items()
+    }
     with store.lock("r", exclusive=exclusive):
-        for thread in threads:
+        for thread in threads.values():
             thread.start()
         until = time.monotonic() + _HOLD
-        for thread in threads:
+        for thread in threads.values():
             thread.join(max(0.0, until - time.monotonic()))
-        blocked = all(thread.is_alive() for thread in threads)
-    for thread in threads:
+        passed = [name for name, thread in threads.items() if not thread.is_alive()]
+    for name, thread in threads.items():
         thread.join(5.0)
-        assert not thread.is_alive(), "call did not finish after the lock was released"
+        assert not thread.is_alive(), f"{name} did not finish after the release"
     if errors:
         raise errors[0]
-    return blocked
+    return passed
 
 
 def _finishes_while_shared_held(store: Store, call: Callable[[], object]) -> bool:
@@ -729,13 +731,14 @@ class StoreConcurrencyConformance:
         tree_id = _tree(repo, f=b"x")
         commit_id = repo.put(Commit(tree_id))
         repo.set_ref("old", commit_id, None)
-        assert _blocked_while(
+        passed = _unblocked_while(
             store,
             True,
-            lambda: repo.put(Blob(b"y")),
-            lambda: repo.set_ref("new", commit_id, None),
-            lambda: repo.delete_ref("old", commit_id),
+            put=lambda: repo.put(Blob(b"y")),
+            set_ref=lambda: repo.set_ref("new", commit_id, None),
+            delete_ref=lambda: repo.delete_ref("old", commit_id),
         )
+        assert not passed, f"did not wait for the lock: {', '.join(passed)}"
 
     def test_shared_holders_do_not_wait(self, store: Store) -> None:
         """Writers do not exclude each other."""
@@ -747,8 +750,11 @@ class StoreConcurrencyConformance:
         repo = store.repo("r")
         repo.put(Blob(b"x"))
         # One at a time: a store may have one wait for the other, not for the writer
-        assert _blocked_while(store, False, lambda: repo.prune(expire=0))
-        assert _blocked_while(store, False, lambda: store.delete_repo("r"))
+        passed = _unblocked_while(store, False, prune=lambda: repo.prune(expire=0))
+        passed += _unblocked_while(
+            store, False, delete_repo=lambda: store.delete_repo("r")
+        )
+        assert not passed, f"did not wait for the lock: {', '.join(passed)}"
 
     # -- contention -------------------------------------------------------------
 
