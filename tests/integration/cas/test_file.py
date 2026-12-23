@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import multiprocessing
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -30,6 +32,9 @@ from appinfra.log import Logger
 from tests.helpers.fork import forks_in_xdist_worker
 
 LG = Logger("test-cas")
+
+# Seconds a wait may take: the failure path only
+DUE = 10.0
 
 
 def _object_file(root: Path, repo: str, object_id: str) -> Path:
@@ -73,6 +78,25 @@ class TestFileStoreWithoutFsync(TestFileStore):
 def _set_ref(root: str, head: str, base: str) -> bool:
     """Move ref main from base to head in a separate process."""
     return FileStore(LG, root).repo("r").set_ref("main", head, base)
+
+
+def _flock_telling(blocked: Callable[[], object]) -> mock._patch[Callable[..., None]]:
+    """A patch that has flock() call *blocked* each time it is about to wait."""
+    flock = fcntl.flock
+
+    def telling(fd: int, operation: int) -> None:
+        try:
+            flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            blocked()
+            flock(fd, operation)
+
+    return mock.patch.object(fcntl, "flock", telling)
+
+
+def _tell_blocked(blocked: Callable[[], object]) -> None:
+    """Have this process call *blocked* each time its flock() is about to wait."""
+    _flock_telling(blocked).start()
 
 
 def _put_blob(root: str) -> str:
@@ -255,17 +279,20 @@ class TestFileLayout:
         stale = store.lock("r", exclusive=True)
         stale.__enter__()
         writer = threading.Thread(target=lambda: repo.put(Blob(b"w")))
-        writer.start()
-        writer.join(0.3)
-        assert writer.is_alive()
-        (tmp_path / "r").rename(tmp_path / "r%deleted-test")  # what delete_repo does
-        live = store.lock("r", exclusive=True)
-        live.__enter__()
-        stale.__exit__(None, None, None)
-        writer.join(0.5)
-        assert writer.is_alive(), "writer ran under the renamed-away lock"
-        live.__exit__(None, None, None)
-        writer.join(5.0)
+        blocked = threading.Semaphore(0)
+        with _flock_telling(blocked.release):
+            writer.start()
+            assert blocked.acquire(timeout=DUE), "writer did not wait for the lock"
+            # What delete_repo does
+            (tmp_path / "r").rename(tmp_path / "r%deleted-test")
+            live = store.lock("r", exclusive=True)
+            live.__enter__()
+            stale.__exit__(None, None, None)
+            relocked = blocked.acquire(timeout=DUE)
+            assert relocked, "writer ran under the renamed-away lock"
+            assert Blob(b"w").id not in repo
+            live.__exit__(None, None, None)
+            writer.join(DUE)
         assert not writer.is_alive()
         assert Blob(b"w").id in repo
 
@@ -293,10 +320,11 @@ class TestFileLayout:
         """A put in another process waits for the exclusive lock."""
         store = FileStore(LG, tmp_path)
         store.repo("r").put(Blob(b"x"))
-        with ProcessPoolExecutor(max_workers=1) as pool:
+        blocked = multiprocessing.Event()
+        with ProcessPoolExecutor(1, None, _tell_blocked, (blocked.set,)) as pool:
             pool.submit(time.sleep, 0).result()  # start the worker before locking
             with store.lock("r", exclusive=True):
                 future = pool.submit(_put_blob, str(tmp_path))
-                time.sleep(0.5)
+                assert blocked.wait(DUE), "the put did not wait for the lock"
                 assert not future.done()
-            assert future.result(timeout=5.0) == Blob(b"from another process").id
+            assert future.result(timeout=DUE) == Blob(b"from another process").id

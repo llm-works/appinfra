@@ -115,23 +115,30 @@ def _pruning(repo: Repo) -> Iterator[None]:
             raise error
 
 
-def _blocked_while(store: Store, exclusive: bool, call: Callable[[], object]) -> bool:
-    """Run ``call`` in a thread while holding the lock; True if it waited for the release."""
+def _blocked_while(store: Store, exclusive: bool, *calls: Callable[[], object]) -> bool:
+    """Run each call in a thread while holding the lock; True if all waited for the release."""
     errors: list[BaseException] = []
 
-    def run() -> None:
+    def run(call: Callable[[], object]) -> None:
         try:
             call()
         except BaseException as e:
             errors.append(e)
 
-    thread = threading.Thread(target=run, name="appinfra-cas-call")
+    threads = [
+        threading.Thread(target=run, args=(call,), name="appinfra-cas-call")
+        for call in calls
+    ]
     with store.lock("r", exclusive=exclusive):
-        thread.start()
-        thread.join(_HOLD)
-        blocked = thread.is_alive()
-    thread.join(5.0)
-    assert not thread.is_alive(), "call did not finish after the lock was released"
+        for thread in threads:
+            thread.start()
+        until = time.monotonic() + _HOLD
+        for thread in threads:
+            thread.join(max(0.0, until - time.monotonic()))
+        blocked = all(thread.is_alive() for thread in threads)
+    for thread in threads:
+        thread.join(5.0)
+        assert not thread.is_alive(), "call did not finish after the lock was released"
     if errors:
         raise errors[0]
     return blocked
@@ -721,11 +728,14 @@ class StoreConcurrencyConformance:
         repo = store.repo("r")
         tree_id = _tree(repo, f=b"x")
         commit_id = repo.put(Commit(tree_id))
-        assert _blocked_while(store, True, lambda: repo.put(Blob(b"y")))
+        repo.set_ref("old", commit_id, None)
         assert _blocked_while(
-            store, True, lambda: repo.set_ref("main", commit_id, None)
+            store,
+            True,
+            lambda: repo.put(Blob(b"y")),
+            lambda: repo.set_ref("new", commit_id, None),
+            lambda: repo.delete_ref("old", commit_id),
         )
-        assert _blocked_while(store, True, lambda: repo.delete_ref("main", commit_id))
 
     def test_shared_holders_do_not_wait(self, store: Store) -> None:
         """Writers do not exclude each other."""
@@ -736,6 +746,7 @@ class StoreConcurrencyConformance:
         """prune and delete_repo block while a writer holds the shared lock."""
         repo = store.repo("r")
         repo.put(Blob(b"x"))
+        # One at a time: a store may have one wait for the other, not for the writer
         assert _blocked_while(store, False, lambda: repo.prune(expire=0))
         assert _blocked_while(store, False, lambda: store.delete_repo("r"))
 
