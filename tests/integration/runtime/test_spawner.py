@@ -24,6 +24,7 @@ from appinfra.runtime import (
     NotRunningError,
     Pool,
     Runtime,
+    RuntimeFailedError,
     Scheduler,
     SchedulerLane,
     SchedulerLoad,
@@ -37,6 +38,7 @@ from appinfra.runtime import (
     uninterrupted,
 )
 from appinfra.runtime.core import child
+from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.scheduler.worker import work
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -824,3 +826,158 @@ class TestScope:
     def test_one_on_another_scheduler_places_there(self, rt: Runtime) -> None:
         with Scope(rt) as scope:
             assert other(rt).spawn(where, scope=scope).wait(DUE)[1] == "other"
+
+
+# -- the runtime ends its spawner last -----------------------------------------
+
+
+def until_stopped(said: Chan[str]) -> None:
+    """Say so as it runs, and once it is told to stop."""
+    said.send("runs", timeout=DUE)
+    if this_task().stop.wait(DUE):
+        said.send("stopped", timeout=DUE)
+
+
+def leaves(said: Chan[str], waits: bool) -> None:
+    """Spawn until_stopped() here, in no Scope; with *waits*, wait for it."""
+    task = this_task().spawn(until_stopped, said, target=Target.LOCAL)
+    if waits:
+        task.join(DUE)
+
+
+def _never_ready(*_: Any) -> None:
+    """A worker that is still starting, deaf to its stop, until it is killed."""
+    threading.Event().wait(DUE)
+
+
+class _Starting(Scheduler):
+    _worker = staticmethod(_never_ready)  # Private: what each worker runs
+
+
+def system_tasks(rt: Runtime) -> list[Any]:
+    """The spawner's task and its workers', as the runtime holds them."""
+    with rt._lock:  # Private
+        return list(rt._system.tasks.values())
+
+
+@pytest.mark.parametrize("kind", list(TaskKind))
+class TestStoppedLast:
+    def test_it_is_stopped_once_every_other_task_has_ended(
+        self, kind: TaskKind
+    ) -> None:
+        """Its workers with it: meanwhile it may still start one, though the
+        runtime takes no other task; at the end none of them is lost."""
+        release = threading.Event()
+        make = lambda rt: Scheduler(rt, ONE_WORKER, kind=kind)  # noqa: E731
+        with Runtime(quiet_lg(), spawner=make) as rt:
+            spawner = rt.spawner
+            assert spawner is not None
+            spawner.spawn(where).wait(DUE)
+            rt.spawn(release.wait, DUE)
+            rt.cancel(DUE)
+            system = system_tasks(rt)
+            assert spawner._t in system  # Private
+            assert not any(t.stop.is_set() for t in system)
+            with pytest.raises(NotRunningError):
+                rt.spawn(where)
+            call = (where, (), None, None, Target.ISOLATED, None)
+            assert rt._spawn_for(spawner, *call).wait(DUE)  # Private
+            release.set()
+            assert rt.join(DUE)
+        assert all(t.ended and not t.lost for t in system)
+
+    def test_a_worker_still_starting_is_killed_without_a_warning(
+        self, kind: TaskKind, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        make = lambda rt: _Starting(rt, ONE_WORKER, kind=kind)  # noqa: E731
+        with Runtime(quiet_lg(), spawner=make) as rt:
+
+            def started() -> bool:
+                """Its process is there, and runs until it is killed."""
+                workers = [t for t in system_tasks(rt) if "worker" in t.name]
+                return any(t.process_detail().alive for t in workers)
+
+            assert wait_until(started, DUE)
+            system = system_tasks(rt)
+            assert rt.cancel(DUE).join(DUE)
+        assert all(t.ended and not t.lost for t in system)
+        assert [r.message for r in caplog.records] == []
+
+    def test_a_worker_whose_process_is_not_created_yet_logs_no_warning(
+        self,
+        kind: TaskKind,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """As the first, which waits for the fork server: it is killed once it
+        is there, so the runtime does not wait for that."""
+        starting, create = threading.Event(), threading.Event()
+        start_child = _ProcessTask._start_child
+
+        def held(task: _ProcessTask, *call: Any) -> None:
+            starting.set()
+            create.wait(DUE)
+            start_child(task, *call)
+
+        monkeypatch.setattr(_ProcessTask, "_start_child", held)
+        make = lambda rt: Scheduler(rt, ONE_WORKER, kind=kind)  # noqa: E731
+        try:
+            with Runtime(quiet_lg(), spawner=make) as rt:
+                assert starting.wait(DUE)
+                system = system_tasks(rt)
+                assert rt.cancel(DUE).join(DUE)
+            assert all(t.ended for t in system)
+            assert [r.message for r in caplog.records] == []
+        finally:
+            create.set()
+
+    def test_a_kill_ends_it_with_the_tasks(self, kind: TaskKind) -> None:
+        make = lambda rt: Scheduler(rt, ONE_WORKER, kind=kind)  # noqa: E731
+        with Runtime(quiet_lg(), spawner=make) as rt:
+            rt.spawn(where, target=Target.SCHED).wait(DUE)
+            system = system_tasks(rt)
+            rt.kill()
+            assert all(t.stop.is_set() for t in system)
+            assert rt.join(DUE)
+        assert all(t.ended for t in system)
+
+    def test_it_starts_no_worker_once_the_runtime_has_failed(
+        self, kind: TaskKind
+    ) -> None:
+        make = lambda rt: Scheduler(rt, ONE_WORKER, kind=kind)  # noqa: E731
+        with (
+            pytest.raises(RuntimeFailedError),
+            Runtime(quiet_lg(), spawner=make) as rt,
+        ):
+            rt.spawn(where, target=Target.SCHED).wait(DUE)
+            rt._fail("a thread", ValueError("its end"))  # Private
+            call = (where, (), None, None, Target.ISOLATED, None)
+            with pytest.raises(RuntimeFailedError):
+                rt._spawn_for(rt.spawner, *call)  # Private
+
+    def test_one_in_a_scope_is_refused(self, kind: TaskKind) -> None:
+        def make(rt: Runtime) -> Scheduler:
+            return Scheduler(rt, ONE_WORKER, scope=Scope(rt), kind=kind)
+
+        with pytest.raises(ValueError, match="in a Scope"):
+            Runtime(quiet_lg(), spawner=make).start()
+
+
+@pytest.mark.parametrize("waits", [True, False])
+def test_a_cancel_reaches_what_a_job_spawned_in_its_worker(waits: bool) -> None:
+    """At once, as any task, whether the job waits for it or has returned: the
+    worker is stopped only once it has ended."""
+    said: Chan[str] = Chan(None)
+    release = threading.Event()
+    with Runtime(quiet_lg(), spawner=make_spawner) as rt:
+        job = rt.spawn(leaves, said, waits, target=Target.SCHED)
+        assert said.recv(timeout=DUE) == "runs"
+        assert waits or job.join(DUE)
+        rt.spawn(release.wait, DUE)
+        rt.cancel(DUE)
+        try:
+            assert said.recv(timeout=DUE) == "stopped"
+        finally:
+            release.set()
+        assert rt.join(DUE)
+    assert not job.lost

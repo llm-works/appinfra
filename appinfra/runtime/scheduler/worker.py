@@ -122,8 +122,11 @@ class _Running:
             with watched_by(Slot(functools.partial(self._waits, job.id))):
                 # Its this_task() names its Task: a worker-side id would name
                 # none. The runtime here holds it by an id of its own, as the
-                # Task's may be that of a handle held here: a sub-job's
-                task = on._spawn_known(job.asker, *call, context_id=job.task_id)
+                # Task's may be that of a handle held here: a sub-job's.
+                # In no Scope, it still asks: this process outlives the job, and
+                # is stopped only once every task the main runtime holds has ended
+                asker = job.asker or Asker(None, on._scope)
+                task = on._spawn_known(asker, *call, context_id=job.task_id)
             self._tasks[job.id] = task
             return task
 

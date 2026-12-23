@@ -2225,7 +2225,8 @@ class TestCancelAndJoin:
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock
     ) -> None:
         """The ends still on their way get STAGE_TIMEOUT from the tasks' end,
-        though the tasks overran the cancel's timeout."""
+        though the tasks overran the cancel's timeout, and that of the stage
+        before, which took none: there is no spawner to stop."""
         fake_clock.patch("appinfra.runtime.core.base")
         left: dict[str, float] = {}
 
@@ -2239,7 +2240,7 @@ class TestCancelAndJoin:
         monkeypatch.setattr(rt, "_tasks_ended", tasks_ended)  # Private
         monkeypatch.setattr(rt._delivery, "drain", drain)  # Private
         rt.cancel(0.1).join()
-        assert left == {"ends": pytest.approx(STAGE_TIMEOUT)}
+        assert left == {"ends": pytest.approx(2 * STAGE_TIMEOUT)}
 
     def test_the_loop_and_rt_io_have_ended_once_it_returns(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -2291,7 +2292,7 @@ class TestCancelAndJoin:
                 call("task lost", extra=named),
                 call(
                     "shutdown stage not ended in time",
-                    extra={"stage": "loop", "after": ANY, "timeout": STAGE_TIMEOUT},
+                    extra={"stage": "loop", "after": ANY, "timeout": ANY},
                 ),
             ]
         finally:
@@ -2541,8 +2542,9 @@ class TestStop:
 
     @pytest.mark.parametrize("timeout", [0.0, 5.0], ids=["spent", "left"])
     def test_rt_io_gets_a_stage_of_its_own(self, monkeypatch, timeout):
-        """rt-io's stop waits STAGE_TIMEOUT, however long the loop's stop took
-        and whatever is left of the timeout; not IO.stop()'s own default."""
+        """rt-io's stop waits STAGE_TIMEOUT, though the loop's stop took all
+        the time of the stages, and whatever is left of the timeout; not
+        IO.stop()'s own default."""
         rt = Runtime(MagicMock(), local_config())
         rt.start()
         given: list[float] = []
@@ -2551,7 +2553,7 @@ class TestStop:
         with FakeClock(modules=STOP_CLOCKS) as clock:
 
             def slow_host_stop(host: LoopHost, wait: float = 5.0) -> bool:
-                clock.sleep(0.4)  # the loop's stop takes time before rt-io's
+                clock.sleep(1.0)  # the loop's stop takes time before rt-io's
                 return real_host_stop(host, 5.0)  # real time for the real loop
 
             def recorded(wait: float = 5.0) -> bool:
@@ -2564,7 +2566,7 @@ class TestStop:
                 rt.cancel(timeout).join()
             finally:
                 monkeypatch.undo()
-        assert given == [STAGE_TIMEOUT]
+        assert given == [pytest.approx(STAGE_TIMEOUT)]
 
     def test_stop_ends_the_tasks_still_running(self):
         fn = Parked()

@@ -37,13 +37,15 @@ if TYPE_CHECKING:  # A cycle: a Scope is made on a child's runtime too
 
 
 class Asker(NamedTuple):
-    """A task in a Scope of the main process, as what it spawns here asks."""
+    """A task the main runtime is told of, as what it spawns here asks: one in
+    a Scope of the main process, or a Scheduler's job in none."""
 
-    task_id: int  # the main runtime's: not its own here if a Scheduler's job
-    scope: InScope  # the Scope it is in
+    # The main runtime's, not its own here if a job; None if in no Scope
+    task_id: int | None
+    scope: InScope  # the Scope it is in, or if in none, its process's
 
 
-# In a task in a Scope of the main process: that task
+# In such a task: that task. What it spawns here the main runtime holds too
 _asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
     "appinfra_runtime_asker", default=None
 )
@@ -240,8 +242,9 @@ class _InChildRuntime(_Runtime):
         target: Target,
         derive_lg: str | None,
     ) -> Task:
-        """_Runtime._spawn_for(), for a task in the main process's Scope that
-        *asker* is in, held there as the Scope *view* is, if not None."""
+        """_Runtime._spawn_for(), for a task the main runtime holds too: in
+        the Scope that *asker* is in, if any, as the Scope *view* is, if not
+        None."""
         # Before the Scope is told of it: one refused is never held there
         _check_has_result(fn)
         derive_lg = _lg_suffix(derive_lg)
@@ -254,7 +257,9 @@ class _InChildRuntime(_Runtime):
         joined = Joined(self._lg, task_id, name, kind, *asked)
         options = (name, sent_here, target, derive_lg, task_id)
         try:
-            own = Asker(task_id, asker.scope if view is None else view)
+            in_none = asker.task_id is None and view is None
+            scope = asker.scope if view is None else view
+            own = Asker(None if in_none else task_id, scope)
             task = self._spawn_known(own, binding, fn, args, *options)
         except BaseException:
             joined.unspawned()

@@ -288,8 +288,8 @@ class Fleet:
             w.task.kill()
 
     def kill_unready(self) -> None:
-        """Kill each worker not ready: with the events no longer trusted, one
-        cannot be heard getting ready, and it runs no job yet."""
+        """Kill each worker not ready, as no job is to come: it runs none yet,
+        and its start, its imports among it, hears no stop."""
         for w in self.unready():
             w.task.kill()
 

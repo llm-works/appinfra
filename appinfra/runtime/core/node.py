@@ -20,12 +20,14 @@ from .reach import Reach
 
 
 class Member(Protocol):
-    """A task, as the tree holds it: its id, name and kind, the scopes it owns,
-    and the node that keeps it once it has ended while they hold something."""
+    """A task, as the tree holds it: its id, name and kind, the first cancel to
+    reach it, the scopes it owns, and the node that keeps it once it has ended
+    while they hold something."""
 
     id: int
     name: str | None
     kind: TaskKind
+    cancelled: TimeoutContext | None
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
 

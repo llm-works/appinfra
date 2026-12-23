@@ -450,12 +450,14 @@ class Dispatcher:
         self._shut_down(error)
 
     def _shut_down(self, error: BaseException) -> None:
-        """Once: tell every worker to stop; fail with *error* jobs no worker has."""
+        """Once: tell every worker to stop, and kill those still starting; fail
+        with *error* jobs no worker has."""
         if self.down:
             return
         self._down_error = error
         self._on_down()
         self._board.fail_unplaced(error)
+        self._fleet.kill_unready()
         for w in self._fleet.workers.values():
             w.task.cancel(math.inf)  # a worker drains its jobs: no deadline
         self._publish(self._board.load())

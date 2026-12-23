@@ -16,9 +16,10 @@ from .task import _Task
 # if it has not ended
 Ended = Callable[[_Task, float | None], bool]
 
-# Seconds each of the runtime's own stages has to end after the tasks: the
-# ends still on their way, the loop, rt-io, then the relay
-STAGE_TIMEOUT = 0.25
+# Seconds each stage of a runtime's close has after the tasks, besides what
+# those before it left: its spawner with its workers, the ends still on their
+# way, the loop, rt-io, then the relay. A second in all
+STAGE_TIMEOUT = 0.2
 
 
 def _joined(t: _Task, deadline: float, ended: Ended) -> bool:

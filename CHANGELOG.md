@@ -149,9 +149,10 @@ For API stability guarantees and deprecation policy, see
   on it. `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop,
   the runtime's `stop_timeout` (5 s) if none is given, and the runtime does the kills.
   `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
-- `Runtime.join()` closes the runtime once its tasks have ended: their ends still on their way,
-  the event loop, the I/O thread and the log thread each get 250 ms, in order, and one still
-  running then is logged.
+- `Runtime.join()` closes the runtime once its tasks have ended: its spawner with the workers,
+  which `cancel()` leaves running until then, the ends still on their way, the event loop, the I/O
+  thread and the log thread, in order, each with 200 ms and what those before it left. A spawner
+  made in a `Scope` is a `ValueError` as the runtime starts.
 - A `Chan` made in one child process and used in another goes over a link of the two, which the
   main process sets up and records; it no longer carries their calls, so traffic between
   children grows with their number (16 pairs: ~24k round trips/s before, ~120k now).

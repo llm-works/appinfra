@@ -36,13 +36,13 @@ JOIN = "join"
 @dataclass(frozen=True, slots=True)
 class Join:
     """A child's request that the main runtime hold task *key*, one that runs
-    in the child as *kind*, in the Scope of task *asker*. *view*, *done*: as
-    a Spawn's."""
+    in the child as *kind*, in the Scope of task *asker*, or in none if None.
+    *view*, *done*: as a Spawn's."""
 
     key: int
     name: str | None
     kind: TaskKind
-    asker: int
+    asker: int | None
     view: InScope | None
     done: Chan[TaskDone] | None
 
@@ -121,13 +121,13 @@ class Joined:
         key: int,
         name: str | None,
         kind: TaskKind,
-        asker: int,
+        asker: int | None,
         view: InScope | None,
         done: Chan[TaskDone] | None,
     ) -> None:
-        """Have the main runtime hold task *key*, to be spawned by task *asker*
-        once this returns, in the Scope of that one; *view*, *done*: as
-        Join's. Never waits: held() does."""
+        """Have the main runtime hold task *key*, to be spawned once this
+        returns; *asker*, *view*, *done*: as Join's. Never waits: held()
+        does."""
         self._lg, self._key = lg, key
         side = child_side()
         self._io, self._answer = side.io, threading.Event()
@@ -149,7 +149,7 @@ class Joined:
         try:
             if answer is not None and answer.error is not None:
                 self._lg.warning(
-                    "task stopped: its scope cannot hold it",
+                    "task stopped: the main runtime cannot hold it",
                     extra={"task_id": self._key, "error": answer.error},
                 )
                 self._runner.stop_at(CANCEL, None)
