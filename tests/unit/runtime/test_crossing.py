@@ -9,7 +9,7 @@ import pytest
 
 from appinfra.runtime import StopSignal
 from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutContext
-from appinfra.runtime.core.cross.controls import Stop, _ChildControls
+from appinfra.runtime.core.cross.controls import Added, Stop, _ChildControls
 from appinfra.runtime.core.cross.frames import (
     Receivers,
     TaskEnd,
@@ -17,6 +17,8 @@ from appinfra.runtime.core.cross.frames import (
     TaskStop,
     TaskUnspawned,
 )
+from appinfra.runtime.core.kind import TaskKind
+from appinfra.runtime.core.sent import PLAIN
 from tests.helpers.reach import context
 
 
@@ -45,6 +47,16 @@ class TestChildControls:
         """A TaskUnspawned goes child -> parent: the child takes none."""
         with pytest.raises(TypeError, match="unknown control frame: TaskUnspawned"):
             _ChildControls(StopSignal()).control(TaskUnspawned(1))
+
+    def test_an_added_goes_to_the_runtimes_function(self) -> None:
+        got: list[Added] = []
+        controls = _ChildControls(StopSignal())
+        added = Added(2, 1, None, TaskKind.THREAD, PLAIN)
+        with pytest.raises(TypeError, match="unknown control frame: Added"):
+            controls.control(added)  # no runtime: it names a task of none
+        controls.on_added = got.append
+        controls.control(added)
+        assert got == [added]
 
     def test_a_stop_before_the_handler_is_replayed_as_it_came(self) -> None:
         """As the child starts, a Stop may come before its main registers

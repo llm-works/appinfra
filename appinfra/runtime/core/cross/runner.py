@@ -102,6 +102,11 @@ class Runner:
         """The task was never spawned, as *error* says: tell its handle."""
         self._tell((None, error, False), None)
 
+    def unspawned(self) -> None:
+        """The task was never spawned: end its handle, which tells no outcome."""
+        self.unregister()
+        self._tell((None, None, False), None)
+
     def _ended(self, task: Task, end: TaskDone) -> None:
         """The task ended, or is lost, on any thread: no stop reaches it any
         more, and its handle is told of a loss."""

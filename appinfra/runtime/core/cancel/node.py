@@ -99,6 +99,16 @@ class Branch(Generic[H]):
         and hold the task, which spawns through the scope."""
         raise NotImplementedError
 
+    def _hold_running(self, admit: Callable[[], Any]) -> None:
+        """Hold the task *admit* gives, one spawned elsewhere, as the object it
+        is: never refused as too late, but cancelled. Never waits."""
+        raise NotImplementedError
+
+    def _watchers(self) -> Iterable[Any]:
+        """What watches the tasks that made the scope and those around it,
+        which may wait for its tasks: a TaskWatcher each."""
+        raise NotImplementedError
+
     def _owner_task(self) -> Member | None:
         """The task that owns the scope, if one does and it is still there."""
         raise NotImplementedError

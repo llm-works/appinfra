@@ -7,6 +7,7 @@ for by its join."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import threading
@@ -39,6 +40,7 @@ from .core.task import (
     _Task,
 )
 from .errors import StoppedError
+from .waits import TaskWatcher, _current_watcher
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -97,8 +99,11 @@ class Scope(Branch[T], Generic[T]):
         asks = in_child and self._outer_scope is None
         there = self._on._main_scope(self._owner_task()) if asks else None
         self._name_there = None if there is None else there.name
+        # What watches the task making it, which may wait for its tasks
+        self._watcher = _current_watcher()
         # Held across a spawn, and taken as a cancel begins: no spawn straddles
-        # it, so the cancel sees every task. The spawner must not wait
+        # it, so the cancel sees every task. In a child, that spawn waits for
+        # rt-io: never taken there
         self._spawn_lock = threading.Lock()
         # Under the spawn lock: cancel() or kill() came, and the first cancel,
         # which a task held later is cancelled with
@@ -229,7 +234,10 @@ class Scope(Branch[T], Generic[T]):
     ) -> Task:
         """_hold(), the task held as *spawn* gives it, untyped here: a nested
         scope's object is the one its outer scopes hold."""
-        with self._spawn_lock:
+        # One running is held on rt-io, so without the lock: a cancel sets its
+        # flags, then looks for tasks; this holds the task, then reads them. So
+        # one of the two finds the other
+        with contextlib.nullcontext() if running else self._spawn_lock:
             if not running:
                 self._check_open()
             name = name or self._name
@@ -255,6 +263,20 @@ class Scope(Branch[T], Generic[T]):
         elif not running and self._owner_left():  # let go since the check
             task.cancel()
         return task
+
+    def _hold_running(self, admit: Callable[[], Task]) -> None:
+        """Branch._hold_running()."""
+        self._hold_as_is(lambda _: admit(), None, running=True)
+
+    def _watchers(self) -> list[TaskWatcher]:
+        """Branch._watchers()."""
+        found: list[TaskWatcher] = []
+        scope: Scope[Any] | None = self
+        while scope is not None:
+            if scope._watcher is not None:
+                found.append(scope._watcher)
+            scope = scope._outer_scope
+        return found
 
     def _check_open(self) -> None:
         """Refuse a spawn once a cancel has reached the scope, or its owner

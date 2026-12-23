@@ -38,8 +38,23 @@ from ..errors import NotRunningError, RuntimeFailedError
 from ..scope import Scope
 from .args import _task_target
 from .base import _Runtime
+from .callables import _makes_coroutine
 from .child import _ChildRuntime, sched_refused
-from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
+from .cross import (
+    JOIN,
+    SPAWN,
+    Added,
+    Adding,
+    Answer,
+    Ask,
+    Crossing,
+    Handles,
+    Join,
+    JoinedTask,
+    kind_for,
+    serve,
+)
+from .kind import TaskKind
 from .process import _ProcessTask
 from .sent import InScope
 from .task import Binding, SpawnsFor, Target, Task, TaskDone, _Task
@@ -320,7 +335,7 @@ class Runtime(_Runtime):
         on = self._places(process.binding(), target)
         scope = self._scope_of(asker, process.binding())
         if view is not None:
-            scope = _mirror(self if scope is None else scope, view)
+            scope = _Mirror(self if scope is None else scope, view, process.crossing)
         nested = self._is_nested(process)
 
         def spawn(_: str | None) -> Task:
@@ -331,9 +346,46 @@ class Runtime(_Runtime):
                 return on._spawn_for(*call, nested=nested)
             return on._spawn_for(*call)
 
-        task = spawn(name) if scope is None else scope._hold(spawn, name)
+        if scope is None:
+            task = spawn(name)
+        else:
+            assert task_id is not None  # a child's request has one
+            placed = _task_target(target, self._config.default_target)
+            kind = kind_for(placed, _makes_coroutine(fn))
+            hold = functools.partial(scope._hold, spawn, name)
+            by = process.id if asker is None else asker
+            task = self._hold_added(process, scope, hold, task_id, by, name, kind)
         if isinstance(task._t, _ProcessTask):
             task._t.nested = nested  # its child's asks come on rt-io: after this
+        return task
+
+    @on_io
+    def _hold_added(
+        self,
+        process: _ProcessTask,
+        scope: Scope,
+        hold: Callable[[], Task],
+        task_id: int,
+        by: int,
+        name: str | None,
+        kind: TaskKind,
+    ) -> Task:
+        """rt-io: the task *hold*() gives, *task_id*, one of *scope* that task
+        *by* spawned in *process*'s child. The other children with a Scope
+        that *scope* is, or is in, are told of it first."""
+        crossings = _made_in(scope, but=process.crossing)
+        if not crossings:
+            return hold()
+        # Before its launch: a job placed in the child of such a Scope finds it
+        # held there as it starts, and so does what the task spawns
+        added = Added(task_id, by, name, kind, scope._in_scope().task_type)
+        adding = Adding(self._lg, crossings, added)
+        try:
+            task = hold()
+        except BaseException:
+            adding.unspawned()
+            raise
+        adding.follow(task)
         return task
 
     def _is_nested(self, process: _ProcessTask) -> bool:
@@ -388,7 +440,8 @@ class Runtime(_Runtime):
         try:
             scope = self._scope_of(request.asker, None)
             if request.view is not None:
-                scope = _mirror(self if scope is None else scope, request.view)
+                around = self if scope is None else scope
+                scope = _Mirror(around, request.view, crossing)
 
             def admit(_: str | None) -> Task:
                 by = self if scope is None else scope
@@ -397,7 +450,11 @@ class Runtime(_Runtime):
             if scope is None:
                 admit(None)
             else:
-                scope._hold(admit, request.name, running=True)
+                name = request.name
+                hold = functools.partial(scope._hold, admit, name, running=True)
+                by = process.id if request.asker is None else request.asker
+                joined = (request.key, by, name, request.kind)
+                self._hold_added(process, scope, hold, *joined)
         except Exception:
             if request.done is not None:
                 self._hold_refused(make, request)
@@ -498,15 +555,32 @@ def _check_may_roll_back() -> None:
     check_off_io("Runtime.start() with a spawner")
 
 
-def _mirror(owner: Runtime | Scope, view: InScope) -> Scope:
-    """A Scope made in a child, *view* of it, here: *owner*'s, the Scope its
-    task is in or this runtime. What a task spawned in it there is held in.
-    TypeError if its class cannot be imported here."""
-    scope = Scope(owner, name=view.name, task_type=view.task_type.get())
-    # As the child has it: with no name, none of the scopes around it here has
-    # one for it either, as *owner* may be a scope it is not in there
-    scope._view = view
-    return scope
+class _Mirror(Scope[Any]):
+    """A Scope made in a child, here: what a task spawned in it there is held
+    in, and what that task spawns."""
+
+    def __init__(
+        self, owner: Runtime | Scope, view: InScope, crossing: Crossing
+    ) -> None:
+        """*view* of the Scope, made in the child whose run is *crossing*;
+        *owner*'s, the Scope its task is in or this runtime. TypeError if its
+        class cannot be imported here."""
+        super().__init__(owner, name=view.name, task_type=view.task_type.get())
+        # As the child has it: with no name, none of the scopes around it here
+        # has one for it either, as *owner* may be a scope it is not in there
+        self._view = view
+        self.crossing = crossing
+
+
+def _made_in(scope: Scope | None, but: Crossing) -> list[Crossing]:
+    """The runs of the children that made *scope* or one it is in, each once,
+    innermost first, except *but*'s: that child holds what it asks for itself."""
+    found: dict[Crossing, None] = {}
+    while scope is not None:
+        if isinstance(scope, _Mirror) and scope.crossing is not but:
+            found[scope.crossing] = None
+        scope = scope._outer()
+    return list(found)
 
 
 def _is_scheduler(spawner: object) -> TypeGuard[Scheduler]:

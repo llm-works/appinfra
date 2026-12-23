@@ -112,7 +112,10 @@ class _Running:
         suffix = suffix if own is None else f"{suffix}/{own}"
         on = this_task()._binding  # the worker's runtime
         assert isinstance(on, _InChildRuntime)
-        call = (on, fn, args, job.name, None, Target.LOCAL, suffix)
+        # A job in a Scope made in this worker is in it here too: so is what it
+        # spawns, which the main runtime does not tell this worker of
+        through = on.binding_of(job.task_id)
+        call = (through, fn, args, job.name, None, Target.LOCAL, suffix)
         in_none = on.job_asker()  # also for the threads of a job in a Scope
         # The spawn under the lock: a cancel landing between the check and the
         # record would miss the job. A LOCAL spawn waits for nothing

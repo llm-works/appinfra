@@ -201,6 +201,39 @@ def test_a_scope_made_in_a_child_names_its_tasks_itself() -> None:
     assert [call.args for call in spawn.call_args_list] == [("outer",), ("own",)]
 
 
+def test_one_that_runs_is_held_while_a_spawn_in_the_scope_waits() -> None:
+    """A child's spawn waits for rt-io, which holds what runs elsewhere: it
+    must not wait for that spawn in turn."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope(None, PLAIN)
+    scope, running = Scope(child), MagicMock()
+
+    def spawn(_: str | None) -> MagicMock:
+        assert scope._spawn_lock.locked()
+        scope._hold_running(lambda: running)
+        return MagicMock()
+
+    scope._hold(spawn, None)
+    assert running in scope.tasks
+
+
+@pytest.mark.parametrize("stop", ["cancel", "kill"])
+def test_one_that_runs_held_as_a_stop_begins_is_stopped(stop: str) -> None:
+    """The stop comes before the scope lists the task, so finds none: the
+    hold does it."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope(None, PLAIN)
+    scope, running = Scope(child), MagicMock()
+
+    def admit() -> MagicMock:
+        getattr(scope, stop)()
+        return running
+
+    scope._hold_running(admit)
+    assert running._cancel_as.called is (stop == "cancel")
+    assert running.kill.called is (stop == "kill")
+
+
 def test_a_spawn_in_a_child_leaves_the_spawning_tasks_context_as_it_is(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

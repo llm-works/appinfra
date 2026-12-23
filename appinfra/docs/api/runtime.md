@@ -1635,8 +1635,11 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   timeout counts from the cancel, not from the spawn: once it has passed, the task is killed at
   once. A `Scheduler` made in a scope is in it as one task: what its own process and workers spawn
   for themselves is not
-- a scope made in a process task's child, or in a worker, holds the tasks spawned in it there,
-  those the main runtime spawns for it included
+- a scope made in a process task's child, or in a worker, holds its tasks as one made in the main
+  process does: those spawned in it there, with any target, and what they spawn, in whichever
+  process they run. The main process tells the scope's process of each task spawned in another
+  one, before it is launched; as above, its outcome is not told. All of them are cancelled once
+  the scope's process ends. A job in its scope's `join()` gives its slot back for them
 - the tasks of one scope may be spawned through a `Pool`, and one pool may bound the tasks of
   several scopes. A task past the limit is in its scope as it is spawned, pending; a cancel
   reaches it with the rest, the latest first, and it ends without waiting for a slot, whoever
