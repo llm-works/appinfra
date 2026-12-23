@@ -195,8 +195,9 @@ class Board:
         self.finish(job, result, error)
 
     def waits(self, jid: int, waits: bool) -> None:
-        """Job *jid* waits for a job it spawned, its slot free meanwhile, or
-        no longer does: it has a slot again, if one too many for its worker."""
+        """Job *jid* waits for a task it spawned, or one in a Scope it made, its
+        slot free meanwhile, or no longer does: it has a slot again, if one too
+        many for its worker."""
         job = self.jobs.get(jid)
         w = self._worker_of(job)
         if w is None or waits is (jid in w.waiting):

@@ -66,8 +66,8 @@ DONE = "done"  # (DONE, job id, result, error)
 # (LOST, job id): the job was lost, and its call runs on. Also sent in the
 # scheduling process, as the job's Task there is lost
 LOST = "lost"
-# (WAITS, job id, True): the job waits for a task it spawned, and needs no slot
-# meanwhile; False: it no longer does
+# (WAITS, job id, True): the job waits for a task it spawned, or one in a Scope
+# it made, and needs no slot meanwhile; False: it no longer does
 WAITS = "waits"
 
 # What the scheduling process sends a worker on its control Chan, each with
@@ -159,7 +159,8 @@ class _Running:
 
     def _waits(self, jid: int, waits: bool) -> None:
         """Tell the scheduler that job *jid* waits for a task it spawned, or
-        no longer does; from any thread, without waiting."""
+        one in a Scope it made, or no longer does; from any thread, without
+        waiting."""
         with contextlib.suppress(ClosedError):  # the scheduler has gone
             self._events.post((WAITS, jid, waits))
 
@@ -214,7 +215,7 @@ class _SyncJobs:
     """A worker's sync jobs: each a task started on the control thread, which
     reports its own outcome from its thread; a coroutine function's is spawned
     on the loop by a follower, which awaits it and reports. No thread waits
-    for one."""
+    for one to end."""
 
     def __init__(
         self, running: _Running, events: Chan[Any], ended: Chan[TaskDone]
@@ -241,14 +242,25 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
-            if (told := _not_told(job)) is not None:
-                told.recv()  # holds up the control thread; rare
-            task = self._running.spawn(job, self._call, (job,))
+            if (told := _not_told(job)) is None:
+                self._spawn(job)
+            else:  # not waited for here: the other jobs' cancels come here too
+                this_task().spawn(self._spawn_told, job, told, target=Target.LOCAL)
         except Exception as e:
             self._drop(jid, e)
-            return
-        if task is None:
-            self._drop(jid, StoppedError("the task was cancelled"))
+
+    def _spawn_told(self, job: Job, told: Chan[None]) -> None:
+        """A task of the worker's: spawn *job* once *told* has a value."""
+        try:
+            told.recv(stop=this_task().stop)
+            self._spawn(job)
+        except Exception as e:
+            self._drop(job.id, e)
+
+    def _spawn(self, job: Job) -> None:
+        """Spawn *job*'s task, or report the job as cancelled before."""
+        if self._running.spawn(job, self._call, (job,)) is None:
+            self._drop(job.id, StoppedError("the task was cancelled"))
 
     def drop(self, jid: int) -> bool:
         """End job *jid*, cancelled or killed, as cancelled if its call has not
@@ -302,6 +314,7 @@ class _SyncJobs:
         the outcome, unless it was dropped before."""
         jid = job.id
         if not self._claim(jid):
+            self._running.finish(jid)  # dropped, maybe before its spawn kept it
             return
         if this_task().stop.is_set():  # Stopped before its call began
             self._done(jid, None, StoppedError("the task was stopped"))
@@ -429,7 +442,8 @@ def _is_stop(error: BaseException, stop: StopSignal) -> bool:
 class _Runners:
     """A worker's async runners, on its loop: each runs the jobs it takes from
     the lane, one at a time. One is added whenever none is left to take a job:
-    a job that waits for a task it spawned has a runner, and no slot."""
+    a job that waits for a task it spawned, or one in a Scope it made, has a
+    runner, and no slot."""
 
     def __init__(
         self,

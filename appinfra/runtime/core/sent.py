@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A Scope as another process has it: its name and its task_type."""
+"""A Scope as another process has it: its name, its task_type and where it was
+made."""
 
 from __future__ import annotations
 

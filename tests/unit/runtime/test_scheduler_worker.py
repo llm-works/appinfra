@@ -428,6 +428,49 @@ class TestSyncJobs:
         assert [c.args[0].error for c in ends.send.call_args_list] == [stop]
 
 
+class TestJobsNotTold:
+    """A job the main runtime may still be telling this worker of."""
+
+    def waiting(self, sync: _SyncJobs, fn: MagicMock) -> tuple[Any, Any]:
+        """Start a job of *fn*, 7, on *sync*: what tells it can be spawned, and
+        the function of the task that waits for that."""
+        told, spawner = MagicMock(), MagicMock()
+        with (
+            patch.object(worker, "_not_told", return_value=told),
+            patch.object(worker, "this_task", return_value=spawner),
+        ):
+            sync.start(job_of(fn))
+        assert told.recv.mock_calls == []  # the control thread waits for none
+        fn, *args = spawner.spawn.call_args.args
+
+        def wait() -> None:
+            with patch.object(worker, "this_task"):
+                fn(*args)
+
+        return told, wait
+
+    def test_is_spawned_once_told_off_the_control_thread(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        fn = MagicMock(return_value=2)
+        told, wait = self.waiting(sync, fn)
+        assert running.spawn.mock_calls == []
+        wait()
+        told.recv.assert_called_once()
+        call_of(running)
+        assert reported(events) == [(7, 2, type(None))]
+
+    def test_dropped_meanwhile_never_runs_nor_stays_among_the_running(self) -> None:
+        sync, running, events, _ = sync_jobs()
+        fn = MagicMock()
+        _, wait = self.waiting(sync, fn)
+        assert sync.drop(7)
+        wait()
+        call_of(running)
+        assert not fn.called
+        assert reported(events) == [(7, None, StoppedError)]
+        assert running.mock_calls[-1] == call.finish(7)  # after its spawn
+
+
 async def acoroutine() -> None:
     """A coroutine function, for a job a policy put on the sync lane."""
 
