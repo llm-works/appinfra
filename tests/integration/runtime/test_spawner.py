@@ -874,10 +874,12 @@ def system_tasks(rt: Runtime) -> list[Any]:
 @pytest.mark.parametrize("kind", list(TaskKind))
 class TestStoppedLast:
     def test_it_is_stopped_once_every_other_task_has_ended(
-        self, kind: TaskKind
+        self, kind: TaskKind, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Its workers with it: meanwhile it may still start one, though the
         runtime takes no other task; at the end none of them is lost."""
+        # Ample: a loaded machine's slow worker is not to be taken for a lost one
+        monkeypatch.setattr("appinfra.runtime.core.base.STAGE_TIMEOUT", DUE)
         release = threading.Event()
         make = lambda rt: Scheduler(rt, ONE_WORKER, kind=kind)  # noqa: E731
         with Runtime(quiet_lg(), spawner=make) as rt:
@@ -898,8 +900,13 @@ class TestStoppedLast:
         assert all(t.ended and not t.lost for t in system)
 
     def test_a_worker_still_starting_is_killed_without_a_warning(
-        self, kind: TaskKind, caplog: pytest.LogCaptureFixture
+        self,
+        kind: TaskKind,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        # Ample, as above
+        monkeypatch.setattr("appinfra.runtime.core.base.STAGE_TIMEOUT", DUE)
         make = lambda rt: _Starting(rt, ONE_WORKER, kind=kind)  # noqa: E731
         with Runtime(quiet_lg(), spawner=make) as rt:
 

@@ -44,7 +44,6 @@ from appinfra.runtime import (
     WorkerNotReadyError,
     this_task,
 )
-from appinfra.runtime.scheduler import dispatcher as dispatcher_module
 from appinfra.runtime.scheduler import fleet as fleet_module
 from appinfra.runtime.scheduler import scheduler as scheduler_module
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
@@ -902,63 +901,33 @@ class TestReadyDeadline:
         until(lambda: 2 not in workers or workers[2].ready)
         assert 2 in workers  # not killed as late
 
-    def test_a_stopped_scheduler_kills_one_not_ready_by_then(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_stopped_scheduler_kills_one_not_ready(self, rt: Runtime) -> None:
         """Its drain waits for every worker to end: one hung in its start, deaf
-        to the stop, is killed at its deadline rather than waited for."""
-        clock = a_clock(monkeypatch)
-        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        to the stop, is killed at once, whatever its deadline."""
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=math.inf)
         hung: Chan[None] = Chan(None)
         sched = DeafWorkers(rt, policy, hung)
         sched.spawn(pid)
         hung.recv(timeout=DUE)  # worker 1 is in its start
-        sched.cancel()
-        # Private: it has stopped serving; only the drain can kill it now
-        until(lambda: sched._dispatcher.down)
-        clock[0] += 1.0
+        sched.cancel(math.inf)  # no deadline that would kill it instead
         assert sched.join(DUE / 2)
 
-    def test_a_drain_never_quiet_kills_one_not_ready_all_the_same(
+    def test_a_failed_drain_does_not_wait_for_one_not_ready(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Events from the workers still serving keep its every receive short
-        of a timeout: an event handled is followed by the judging too."""
-        clock = a_clock(monkeypatch)
-        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
+        """One hung in its start is killed, though the drain fails as it hears
+        of its end."""
+        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=math.inf)
         hung: Chan[None] = Chan(None)
         sched = DeafWorkers(rt, policy, hung)
-        dispatcher = sched._dispatcher  # Private: what its task runs
-        # Private: its receive never times out, as if events kept coming
-        monkeypatch.setattr(dispatcher, "_soonest_ready", lambda: None)
-        sched.spawn(pid)
-        hung.recv(timeout=DUE)  # worker 1 is in its start
-        sched.cancel()
-        until(lambda: dispatcher.down)  # stopped serving: the drain is next
-        clock[0] += 1.0
-        dispatcher._events.send((dispatcher_module._WAKE,), timeout=0)  # Private
-        assert sched.join(DUE / 2)
 
-    def test_a_failed_drain_kills_one_not_ready_rather_than_join_it(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Its events no longer trusted, it waits for the workers' Tasks: one
-        hung in its start is not heard getting ready, and is killed."""
-        clock = a_clock(monkeypatch)
-        policy = SchedulerPolicy(max_workers=1, min_workers=0, ready_timeout=0.001)
-        hung: Chan[None] = Chan(None)
-        sched = DeafWorkers(rt, policy, hung)
-        dispatcher = sched._dispatcher  # Private: what its task runs
-
-        def fails(late: list[_Worker]) -> None:
+        def fails(done: TaskDone) -> None:
             raise RuntimeError("drain failed")
 
-        monkeypatch.setattr(dispatcher._fleet, "kill_overdue", fails)  # Private
+        monkeypatch.setattr(sched._dispatcher, "_worker_ended", fails)  # Private
         sched.spawn(pid)
         hung.recv(timeout=DUE)  # worker 1 is in its start
-        sched.cancel()
-        until(lambda: dispatcher.down)  # stopped serving: the drain is next
-        clock[0] += 1.0
+        sched.cancel(math.inf)  # as above
         assert sched.join(DUE / 2)
         with pytest.raises(RuntimeError, match="drain failed"):
             sched.wait(DUE)
