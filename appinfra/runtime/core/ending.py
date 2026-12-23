@@ -232,10 +232,10 @@ class Ending:
         finally:
             self._delivery.finish(t)
 
-    def lose(self, t: _Task) -> None:
+    def lose(self, t: _Task, *, warn: bool) -> None:
         """Declare *t*, still running after its hard stop, lost: it has ended
-        for the runtime, with a TaskLostError, and its call is left running.
-        Not one that ended meanwhile, or is lost already."""
+        for the runtime, with a TaskLostError, and its call is left running,
+        logged if *warn*. Not one that ended meanwhile, or is lost already."""
         with self._lock:
             if not self._drop(t):
                 return
@@ -246,13 +246,15 @@ class Ending:
             # Before the end is reported: a wait it wakes finds this settled,
             # and neither a late end nor a late placement changes it
             t.never_accepted(TaskLostError(t.id))
+            if warn:
+                extra = {"task_id": t.id, "task_name": t.name}
+                self._lg.warning("task lost", extra=extra)
             self._report_loss(t)
         finally:
             self._delivery.finish(t)
 
     def _report_loss(self, t: _Task) -> None:
-        """*t* is lost: log it, and report its end."""
-        self._lg.warning("task lost", extra={"task_id": t.id, "task_name": t.name})
+        """Report the end of *t*, lost."""
         try:
             self._report_end(t)
         finally:  # whatever it raises: an end function's Ctrl-C

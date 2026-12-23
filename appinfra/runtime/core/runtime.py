@@ -40,6 +40,7 @@ from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
+from .node import Node
 from .process import _ProcessTask
 from .sent import InScope
 from .task import Binding, SpawnsFor, Target, Task, TaskDone, _Task
@@ -55,9 +56,10 @@ class Runtime(_Runtime):
     of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
     Inside a task, ``this_task()`` gives its id, name, stop and logger.
-    cancel(timeout) stops every task as Task.cancel() does, kill() hard-stops
-    them, and join() waits for the end and closes the runtime; the ``with``
-    block's end is cancel().join().
+    cancel(timeout) stops every task but the spawner and its workers as
+    Task.cancel() does, kill() hard-stops them all, and join() waits for their
+    end and closes the runtime, the spawner first; the ``with`` block's end is
+    cancel().join().
 
     Example:
         with Runtime(lg) as rt:
@@ -117,7 +119,7 @@ class Runtime(_Runtime):
                 while one ran; with a spawner, on an event loop, where
                 ``async with`` starts it.
             TypeError: If the spawner function made anything but a Scheduler.
-            ValueError: If it made one of another runtime.
+            ValueError: If it made one of another runtime, or in a Scope.
             RuntimeFailedError: If the runtime failed meanwhile; it replaces
                 the error, not an interrupt.
         """
@@ -156,17 +158,33 @@ class Runtime(_Runtime):
             return
         # _making, set by _start(), refuses a SCHED spawn until it is set; on a
         # failure, for good, as the runtime is ended
-        self._spawner = self._checked(self._make_spawner(self))
+        self._take_spawner(self._checked(self._make_spawner(self)))
         self._making = False
+
+    def _take_spawner(self, made: Scheduler) -> None:
+        """Take *made* as the spawner: move its task, and the workers it has
+        started by now, to the tree of those ended last."""
+        with self._lock:  # _root_of() then puts each worker started later there
+            self._spawner = made
+            tasks = self._node.tasks
+            for t in [t for t in tasks.values() if t is made._t or t.binding() is made]:
+                self._system.tasks[t.id] = tasks.pop(t.id)
+
+    def _root_of(self, binding: Binding) -> Node[_Task]:
+        """_Runtime._root_of(): a worker of its spawner is ended last."""
+        is_worker = self._spawner is not None and binding is self._spawner
+        return self._system if is_worker else self._node
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
-        this runtime."""
+        this runtime, in no Scope."""
         # A Scheduler alone places a task: a Pool only passes it on
         if not _is_scheduler(made):
             raise TypeError(f"spawner must return a Scheduler, not {made!r}")
         if made._rt is not self:
             raise ValueError("spawner returned a Scheduler of another runtime")
+        if made._t.held_by is not None:  # the Scope would stop it before its jobs
+            raise ValueError("spawner returned a Scheduler in a Scope")
         return made
 
     @property
@@ -360,8 +378,9 @@ class Runtime(_Runtime):
 
     def _ask_join(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "join": hold the task it spawns itself, as Joined, in
-        the Scope of the task that spawns it. Refused there, one with a done
-        is held outside any Scope still: its handle alone sends on that done."""
+        the Scope of the task that spawns it, or in none. Refused there, one
+        with a done is held outside any Scope still: its handle alone sends on
+        that done."""
         request: Join = process.decoded(data)
         shared = self._handles
         assert shared is not None  # a child asks: started
@@ -372,14 +391,17 @@ class Runtime(_Runtime):
 
         try:
             scope = self._scope_of(request.asker, None)
-            assert scope is not None  # an asker given
             if request.view is not None:
-                scope = _mirror(scope, request.view)
+                scope = _mirror(self if scope is None else scope, request.view)
 
             def admit(_: str | None) -> Task:
-                return self._admit(make, request.key, request.done, scope)
+                by = self if scope is None else scope
+                return self._admit(make, request.key, request.done, by)
 
-            scope._hold(admit, request.name, running=True)
+            if scope is None:
+                admit(None)
+            else:
+                scope._hold(admit, request.name, running=True)
         except Exception:
             if request.done is not None:
                 self._hold_refused(make, request)

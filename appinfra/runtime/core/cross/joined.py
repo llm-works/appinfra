@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A task a process task's child spawns itself, in a Scope of the main
-process: the child asks the main runtime to hold it (Joined), whose handle
-there stops it and ends with it (JoinedTask).
+"""A task a process task's child spawns itself and the main runtime holds too,
+one in a Scope of the main process or spawned by a Scheduler's job: the child
+asks for it (Joined), and the handle there stops it and ends with it
+(JoinedTask).
 
 The child runs it for that handle (Runner), with Task frames on its link. The
 main runtime holds a handle for every Join it decodes, one its Scope refuses
@@ -36,21 +37,21 @@ JOIN = "join"
 @dataclass(frozen=True, slots=True)
 class Join:
     """A child's request that the main runtime hold task *key*, one that runs
-    in the child as *kind*, in the Scope of task *asker*. *view*, *done*: as
-    a Spawn's."""
+    in the child as *kind*, in the Scope of task *asker*, or in none if None.
+    *view*, *done*: as a Spawn's."""
 
     key: int
     name: str | None
     kind: TaskKind
-    asker: int
+    asker: int | None
     view: InScope | None
     done: Chan[TaskDone] | None
 
 
 class JoinedTask(Handle):
-    """In the main process: the handle of a task a child spawned itself, in a
-    Scope here (Joined). It ends as that task does, or with the child; its
-    outcome is told only on a done it was given, never by the handle."""
+    """In the main process: the handle of a task a child spawned itself
+    (Joined). It ends as that task does, or with the child; its outcome is
+    told only on a done it was given, never by the handle."""
 
     __slots__ = ("_crossing",)
 
@@ -108,10 +109,10 @@ class JoinedTask(Handle):
 
 
 class Joined:
-    """In the child: a task it spawns itself, in a Scope of the main process,
-    whose handle there stops it and ends with it (JoinedTask). The child runs
-    it for that handle; with no done of another process, it tells only
-    whether the task's stop ended it."""
+    """In the child: a task it spawns itself, whose handle in the main process
+    stops it and ends with it (JoinedTask). The child runs it for that handle;
+    with no done of another process, it tells only whether the task's stop
+    ended it."""
 
     __slots__ = ("_lg", "_key", "_runner", "_io", "_answer")
 
@@ -121,13 +122,13 @@ class Joined:
         key: int,
         name: str | None,
         kind: TaskKind,
-        asker: int,
+        asker: int | None,
         view: InScope | None,
         done: Chan[TaskDone] | None,
     ) -> None:
-        """Have the main runtime hold task *key*, to be spawned by task *asker*
-        once this returns, in the Scope of that one; *view*, *done*: as
-        Join's. Never waits: held() does."""
+        """Have the main runtime hold task *key*, to be spawned once this
+        returns; *asker*, *view*, *done*: as Join's. Never waits: held()
+        does."""
         self._lg, self._key = lg, key
         side = child_side()
         self._io, self._answer = side.io, threading.Event()
@@ -149,7 +150,7 @@ class Joined:
         try:
             if answer is not None and answer.error is not None:
                 self._lg.warning(
-                    "task stopped: its scope cannot hold it",
+                    "task stopped: the main runtime cannot hold it",
                     extra={"task_id": self._key, "error": answer.error},
                 )
                 self._runner.stop_at(CANCEL, None)

@@ -214,8 +214,9 @@ class Stub:
 
         self.task = spawn(name) if scope is None else scope._hold(spawn, name)
         try:
-            pump = rt.spawn(self._pump, name=f"{name}-stub", target=Target.LOCAL)
-            pump.detach()
+            # Bound to the scheduler, as its workers: stopped when they are
+            call = (self._pump, (), f"{name}-stub", None, Target.LOCAL, None)
+            rt._spawn_for(sched, *call).detach()
         except BaseException:
             self.task.kill()
             raise
@@ -245,12 +246,16 @@ class Stub:
         """The thread's call. In an empty context: this task's stop, the
         runtime's shutdown, must not end its waits before the scheduler's
         process has ended."""
-        contextvars.Context().run(self._pumping)
+        contextvars.Context().run(self._pumping, this_task().stop)
 
-    def _pumping(self) -> None:
+    def _pumping(self, stop: StopSignal) -> None:
         handles: dict[int, Settles] = {}
         try:
-            remote = self._up.recv()
+            try:
+                remote = self._up.recv(stop=stop)
+            except StoppedError:  # its process, still starting, hears no stop
+                self.task.kill()
+                remote = self._up.recv()
             while True:
                 self._pass(remote, handles, self._events.recv())
         except ClosedError:  # ended(): the scheduler's process task has

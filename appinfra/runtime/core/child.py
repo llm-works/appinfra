@@ -37,13 +37,15 @@ if TYPE_CHECKING:  # A cycle: a Scope is made on a child's runtime too
 
 
 class Asker(NamedTuple):
-    """A task in a Scope of the main process, as what it spawns here asks."""
+    """A task the main runtime is told of, as what it spawns here asks: one in
+    a Scope of the main process, or a Scheduler's job in none."""
 
-    task_id: int  # the main runtime's: not its own here if a Scheduler's job
-    scope: InScope  # the Scope it is in
+    # The main runtime's, not its own here if a job; None if in no Scope
+    task_id: int | None
+    scope: InScope  # the Scope it is in, or if in none, its process's
 
 
-# In a task in a Scope of the main process: that task
+# In such a task: that task. What it spawns here the main runtime holds too
 _asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
     "appinfra_runtime_asker", default=None
 )
@@ -51,8 +53,8 @@ _asker: contextvars.ContextVar[Asker | None] = contextvars.ContextVar(
 
 @contextlib.contextmanager
 def _asking_as(asker: Asker | None) -> Iterator[None]:
-    """A task spawned in the block asks the main runtime as *asker*, in a
-    Scope there; as one in no Scope if None."""
+    """A task spawned in the block asks the main runtime as *asker*; if None,
+    that one is not told of the LOCAL tasks it spawns, which are in no Scope."""
     token = _asker.set(asker)
     try:
         yield
@@ -111,6 +113,7 @@ class _InChildRuntime(_Runtime):
         self._scope = scope
         self._sched = sched
         self._call = call
+        self._job_asker: Asker | None = None  # job_asker()'s, once called
         # The process task's stop is its runtime's: a task spawned once it is
         # set starts stopped, and those running are cancelled then
         # (cancel_tasks()); no task that runs here outlives it. _told: the
@@ -142,9 +145,10 @@ class _InChildRuntime(_Runtime):
         if target is Target.SCHED and not self._sched:
             raise sched_refused()
         name = _task_name(name)
-        # In a Scope of the main process: what it spawns is to be too
-        asker = _asker.get()
-        if target is Target.LOCAL and asker is None:  # in no Scope of it
+        # With one, the main runtime holds what is spawned here too, in the
+        # asker's Scope if it is in one. Unset on a thread a job started
+        asker = _asker.get(self._job_asker)
+        if target is Target.LOCAL and asker is None:  # it is not told
             name = name or self._scope.name
             call = (binding, fn, args, name, done, target, derive_lg, task_id)
             return super()._spawn_for(*call)
@@ -158,6 +162,13 @@ class _InChildRuntime(_Runtime):
         if asker is not None and target is Target.LOCAL:
             return _spawned_as(made, lambda: self._spawn_joined(asker, view, *here))
         return _spawned_as(made, lambda: self._spawn_asked(asker, view, *here, task_id))
+
+    def job_asker(self) -> Asker:
+        """As what a Scheduler's job in no Scope asks the main runtime. From
+        the first call on, so does a thread a job started, in no context."""
+        if self._job_asker is None:
+            self._job_asker = Asker(None, self._scope)
+        return self._job_asker
 
     def _main_scope(self, task: _Task | None) -> InScope:
         """The main process's Scope that *task*, or if None the running one,
@@ -240,8 +251,9 @@ class _InChildRuntime(_Runtime):
         target: Target,
         derive_lg: str | None,
     ) -> Task:
-        """_Runtime._spawn_for(), for a task in the main process's Scope that
-        *asker* is in, held there as the Scope *view* is, if not None."""
+        """_Runtime._spawn_for(), for a task the main runtime holds too: in
+        the Scope that *asker* is in, if any, as the Scope *view* is, if not
+        None."""
         # Before the Scope is told of it: one refused is never held there
         _check_has_result(fn)
         derive_lg = _lg_suffix(derive_lg)
@@ -254,7 +266,9 @@ class _InChildRuntime(_Runtime):
         joined = Joined(self._lg, task_id, name, kind, *asked)
         options = (name, sent_here, target, derive_lg, task_id)
         try:
-            own = Asker(task_id, asker.scope if view is None else view)
+            in_none = asker.task_id is None and view is None
+            scope = asker.scope if view is None else view
+            own = Asker(None if in_none else task_id, scope)
             task = self._spawn_known(own, binding, fn, args, *options)
         except BaseException:
             joined.unspawned()

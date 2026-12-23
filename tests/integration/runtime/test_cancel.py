@@ -20,6 +20,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     Flat,
+    NotRunningError,
     Pool,
     Reduced,
     Runtime,
@@ -195,6 +196,29 @@ def test_a_task_spawned_as_the_policy_is_asked_is_cancelled(
     asked.first.append(lambda: late.append(scope.spawn(nest, Chan(None), 1)))
     tasks[0].cancel(asked(5.0))
     assert late, "the spawn was refused"
+    assert all(ended_on_its_stop(task) for task in [*tasks, *late])
+    assert given_time(late[0]) == (1, (5.0, KILL))
+
+
+def test_a_runtimes_cancel_refuses_a_spawn_once_it_has_reached_the_owner(
+    rt: Runtime, asked: type[Asked]
+) -> None:
+    """The runtime's own at once; one in a task's scope once that task is
+    cancelled, and what came before is cancelled with it."""
+    tasks = a_chain(rt, 2)
+    scope = tasks[1]._t.held_by  # Private
+    late: list[Task] = []
+
+    def meanwhile() -> None:
+        with pytest.raises(NotRunningError):
+            rt.spawn(nest, Chan(None), 1)
+        late.append(scope.spawn(nest, Chan(None), 1))
+
+    asked.first.append(meanwhile)
+    rt.cancel(asked(5.0))
+    assert late, "the spawn was refused"
+    with pytest.raises(StoppedError):
+        scope.spawn(nest, Chan(None), 1)
     assert all(ended_on_its_stop(task) for task in [*tasks, *late])
     assert given_time(late[0]) == (1, (5.0, KILL))
 

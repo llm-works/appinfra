@@ -757,46 +757,59 @@ while left:
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `join()` waits for the ends still
-on their way, once its tasks have ended, for a quarter of a second; one still waiting then is
-dropped, with a warning, unless the event loop is still running past its own stage (also logged),
-when that end may still arrive. A Chan in the runtime's own process gets the end as is, its result
-the object the task returned. A Chan homed in another process, through a child's proxy of it, gets
-the end as it was when the task ended; an end that does not survive a pickle round trip arrives
+on their way, once its tasks have ended, as one stage of its [close](#stopping); one still waiting
+then is dropped, with a warning, unless the event loop is still running past its own stage (also
+logged), when that end may still arrive. A Chan in the runtime's own process gets the end as is, its
+result the object the task returned. A Chan homed in another process, through a child's proxy of it,
+gets the end as it was when the task ended; an end that does not survive a pickle round trip arrives
 with a `RuntimeError` naming why, in place of its result and error. A child's own runtime can
 report its tasks' ends this way on a Chan of the parent.
 
 In a process task's child or a worker, the main process sends the end of a task spawned with a
 `done` Chan homed in another process, so the end is told even if the spawning process dies: a task
 spawned with the `SCHED` or `ISOLATED` target, and a `LOCAL` one spawned by a task in a `Scope` of
-the main process. One of these that ran in the spawning process and died with it ends stopped. A
-`LOCAL` task spawned by a task in no such `Scope` sends its own end, which is lost with its
-process. Nor is the end told of a `LOCAL` task that its `Scope` refuses to hold because the main
-runtime is ending.
+the main process or by a `Scheduler`'s task. One of these that ran in the spawning process and died
+with it ends stopped. Any other `LOCAL` task sends its own end, which is lost with its process. Nor
+is the end told of a `LOCAL` task that the main process refuses to hold because its runtime is
+ending.
 
 ### Stopping
 
 A runtime is stopped as a task or a scope is, on the same `Shutdown` protocol:
 
 - `rt.cancel(timeout=None)` takes no more tasks, and cancels every task as `Task.cancel(timeout)`
-  does ([A cancel's timeout](#a-cancels-timeout)). The runtime is no level of its own: a task
-  spawned on it gets `timeout` itself, the tasks of its scopes a level down. A cancel of a
-  started runtime is final: a spawn then raises `NotRunningError`. It returns at once. Before
-  `start()`, `cancel()`, `kill()` and `join()` do nothing, and `join()` returns `True`.
+  does ([A cancel's timeout](#a-cancels-timeout)), but the runtime's
+  [spawner](#the-runtimes-spawner) and its workers, which `join()` ends. The runtime is no level of
+  its own: a task spawned on it gets `timeout` itself, the tasks of its scopes a level down. A
+  cancel of a started runtime is final: a spawn on it then raises `NotRunningError`, and one in a
+  `Scope` that a task owns raises `StoppedError` once the cancel has reached that task. It returns
+  at once. Before `start()`, `cancel()`, `kill()` and `join()` do nothing, and `join()` returns
+  `True`.
 - `rt.kill()` takes no more tasks, and kills every task as `Task.kill()` does; it returns at once.
 - `rt.join(timeout=None)` waits up to `timeout` for the runtime's end, `False` if it has not come:
   for a cancel, a kill or the runtime's failure, then for every task to end or be lost, and then
   closes the runtime. A later call returns at once, unless an interrupt cut the first one short:
-  it then waits for the tasks still running, one with a deadline lost `kill_timeout` and a quarter
-  of a second past it, one without (`cancel(math.inf)`) until it ends of itself.
+  it then waits for the tasks still running, one with a deadline lost a little past its
+  `kill_timeout`, one without (`cancel(math.inf)`) until it ends of itself.
 
 A task still running at its deadline is killed, with a warning; a process task is sent SIGKILL. One
 its hard stop did not end is [lost](#the-task-handle), with a warning: a thread at once, any other
-`kill_timeout` later. Nothing is raised for it. Closing the runtime gives the tasks'
-[ends](#spawn-options) still on their way, then the runtime's own threads, its event loop, its I/O
-thread and its log thread, a quarter of a second each, in that order, past `join()`'s timeout if
-need be: a cancel with `timeout` ends within `timeout`, plus `kill_timeout` if a task overran, plus
-one second. A thread still running then is not waited for, and is logged: as an error for the I/O
-thread, or as a warning for the loop and the log thread, which a lost coroutine or a slow log
+`kill_timeout` later. Nothing is raised for it.
+
+Once every task has ended, the runtime closes in five stages, in this order: its
+[spawner](#the-runtimes-spawner) with its workers, the tasks' [ends](#spawn-options) still on
+their way, its event loop, its I/O thread and its log thread. Each has 200 ms and what the stages
+before it left unused, one second in all, past `join()`'s timeout if need be: a cancel with
+`timeout` ends within `timeout`, plus `kill_timeout` if a task overran, plus one second.
+
+In the first stage, a worker still starting is killed at once; one that has not ended after three
+quarters of the stage is killed too, with a warning, whatever the `stop_timeout`. That cuts short
+what a job registered to run as its process exits, and the log records still on their way to a slow
+handler may be lost if the program ends then. Cleanup that has to finish belongs in the task, which
+has the cancel's whole timeout for it.
+
+A thread still running at the end of its stage is not waited for, and is logged: as an error for the
+I/O thread, or as a warning for the loop and the log thread, which a lost coroutine or a slow log
 handler may keep running. Leaving a `with Runtime(lg) as rt:` block calls `cancel().join()`, and so
 does interpreter exit for a runtime left running.
 
@@ -902,7 +915,7 @@ runtime:
 | `process.method` | `forkserver` | how a process task's child starts: `forkserver` forks it from a server that imported the runtime once; `spawn` starts a fresh interpreter. `fork` is refused: a running runtime has threads |
 | `process.log_buffer` | `262144` | bytes of records a process task's child may log ahead of the handlers before its log calls wait: the buffer of its log socket, below 2 GiB, which the OS may round up or cap |
 | `process.own_process_group` | `true` | each process task's child leads a process group of its own, out of the terminal's: its Ctrl-C reaches the main process alone (see [Ctrl-C and SIGTERM](#ctrl-c-and-sigterm)). `false` keeps the children in the caller's group, for a program that handles the terminal's signals in them |
-| `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's |
+| `stop_timeout` | `5s` | how long a task has after a `cancel()` given no timeout, before it is killed (see [A cancel's timeout](#a-cancels-timeout)): a task's, a scope's or the runtime's. The runtime's spawner and its workers, which end last, have a fixed time instead (see [Stopping](#stopping)) |
 | `stop_share` | `0.7` | what each level down gets of its owner's timeout, for its own timeout and `kill_timeout` together, when a cancel is given seconds or nothing: the share of its `Reduced`, in (0, 1] |
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
@@ -1020,7 +1033,8 @@ One that raises a `BaseException` past it, such as `SystemExit`, or a fault in t
 code, ends the thread. Nothing restarts it: the runtime fails, as a function does on an exception.
 
 - every task is cancelled, as `cancel()` does unless a cancel or a kill came first, from a thread
-  of its own (`appinfra-rt-fail`), and the failure is logged as an error
+  of its own (`appinfra-rt-fail`), and the failure is logged as an error. As after a `cancel()`,
+  the runtime's [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
 - `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
   that ended the thread, and its message names the thread
 - `join()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
@@ -1585,7 +1599,8 @@ import, such as one defined under `if __name__ == "__main__":`, is refused there
 `spawn()` in that child that needs it raises `TypeError`, and the child and its other tasks run
 on. A scope made in a task of a scope that runs in another process, such as `Scope(this_task())`,
 is nested in that scope: the main process holds its tasks as objects of its class too, so its
-class is defined at module level, whatever its tasks' target. The scope does not have to be
+class is defined at module level, whatever its tasks' target. So is the class of a scope made in a
+`Scheduler`'s task, whether that task is in a scope or not. The scope does not have to be
 cancelled: one left open holds its tasks as they run, and they stop with its owner's cancel or the
 runtime.
 
@@ -1798,7 +1813,9 @@ spawns what is given no target on it, as `rt.spawner`.
   same scheduler. A `SCHED` task takes a slot, or waits for one, as any. An `ISOLATED` task is
   given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,
   cancelled and killed as any. `Target.LOCAL` runs the new task in the same worker, and no
-  target is the runtime's `default_target`. A runtime with
+  target is the runtime's `default_target`. The main process is told of each `LOCAL` task, as of
+  one in a [`Scope`](#scope), at the same cost: `rt.cancel()` reaches it as any other, and
+  `rt.join()` waits for it, also once the task that spawned it has ended. A runtime with
   [a spawner of its own](#the-runtimes-spawner) places a `SCHED` task as its own; the runtime
   spawns an `ISOLATED` one
 - a task gives its slot back while it waits and such a task it spawned has not ended: in
@@ -1832,12 +1849,13 @@ spawns what is given no target on it, as `rt.spawner`.
   last of the workers that keep ending before they are ready (below). Beside a ready shared
   worker, it is replaced while a task waits for a worker, and no task is held back for the
   replacement, which may hang too
-- a `Scheduler` is a `Task`: `sched.cancel()` stops it, and `sched.wait()` returns once every
-  worker has ended, as does `await sched`. Failed, it raises once they have the error its tasks
-  end with: a policy's own error, or, for workers that keep ending before they are ready, what
-  ended the last of them. `sched.kill()` kills its workers too; `join()` and `alive()`
-  are a task's. It is a task of its runtime and stops with it
-  (`Runtime.cancel()`), whichever task makes it; `Scheduler(rt, scope=scope)` makes it a task
+- a `Scheduler` is a `Task`: `sched.cancel()` stops it, any worker still starting killed at once,
+  and `sched.wait()` returns once every worker has ended, as does `await sched`. Failed, it raises
+  once they have the error its tasks end with: a policy's own error, or, for workers that keep
+  ending before they are ready, what ended the last of them. `sched.kill()` kills its workers too;
+  `join()` and `alive()` are a task's. It is a task of its runtime and stops with it
+  (`Runtime.cancel()`), whichever task makes it, but the runtime's
+  [spawner](#the-runtimes-spawner), which stops last; `Scheduler(rt, scope=scope)` makes it a task
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope is one of
   the same runtime: any other raises `RuntimeError`, as at a spawn. Once
   stopped, `spawn()` raises `NotRunningError`, with what the scheduler failed with as its cause,
@@ -1998,7 +2016,8 @@ process, a process task's child and a worker of any scheduler:
 | none | as the runtime's `default_target` says |
 
 - `start()` calls `spawner` with the runtime. It returns a `Scheduler` made on that runtime:
-  anything else raises `TypeError`, and one of another runtime `ValueError`. Whatever it raises,
+  anything else raises `TypeError`, and one of another runtime or in a [`Scope`](#scope), which
+  would stop it before the tasks it places, `ValueError`. Whatever it raises,
   `start()` raises, the runtime ended, `cancel().join()`. That join blocks, so in a coroutine
   `start()` raises `RuntimeError` before it calls `spawner`: `async with` starts the runtime
   there.
@@ -2009,7 +2028,11 @@ process, a process task's child and a worker of any scheduler:
 - another `Scheduler` of the runtime places the tasks spawned on it, and not what those spawn. A
   `Pool` spawns on what it was made on: the tasks of `Pool(rt, 8)` are the spawner's to place. A
   task in a [`Scope`](#scope) is in that scope wherever it runs, and so is what it spawns
-- the spawner stops as any task does, and with the runtime. Once it has, a spawn that is its to
+- `rt.cancel()` stops the tasks it places as any other, but not the spawner nor its workers:
+  `rt.join()` ends those once every task has ended ([Stopping](#stopping)), and until then a
+  worker that dies is still replaced. `rt.kill()` ends them with the tasks. Any other `Scheduler`
+  made on the runtime is a task like any other, and is stopped with them
+- `rt.spawner.cancel()` stops the spawner itself. Once it has stopped, a spawn that is its to
   place fails with `NotRunningError`, and no other process takes the task: `spawn()` raises it in
   the main process, with the spawner's error as its cause; the `Task` fails with it elsewhere
 

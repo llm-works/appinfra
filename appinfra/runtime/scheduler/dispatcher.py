@@ -206,16 +206,12 @@ class Dispatcher:
             [self._policy.next_check(self._board.load()), *self._fleet.ready_waits()]
         )
 
-    def _soonest_ready(self) -> float | None:
-        """Seconds until the first ready deadline, for a drain; None if none."""
-        return _soonest(self._fleet.ready_waits())
-
     def _turn(self, event: Any, stop: StopSignal) -> None:
         """Handle *event*, None if a check came due instead; one that comes
         with *stop* set hands out no job."""
         if event is not None:
             self._handle(event, stop)
-        self._kill_late(lambda queued: self._handle(queued, stop), draining=False)
+        self._kill_late(stop)
         self._fleet.retire(self._board.load())
         self._publish(self._board.load())
 
@@ -225,11 +221,10 @@ class Dispatcher:
             self._shut_down(StoppedError(STOPPED))
         self._on(event)
 
-    def _kill_late(self, handle: Callable[[Any], None], *, draining: bool) -> None:
+    def _kill_late(self, stop: StopSignal) -> None:
         """Kill each worker past its ready deadline, the events queued handled
-        first with *handle*: its end fails its jobs with the deadline's error,
-        and is counted as Fleet.count_unready() says. Serving, not once shut
-        down: the drain then does it, *draining*."""
+        first: its end fails its jobs with the deadline's error, and is counted
+        as Fleet.count_unready() says. Not once shut down, which killed it."""
         late = self._fleet.late()
         if not late:
             return
@@ -240,8 +235,8 @@ class Dispatcher:
                 event = self._events.recv(timeout=0)
             except (ClosedError, TimeoutError):
                 break
-            handle(event)
-        if draining or not self.down:
+            self._handle(event, stop)
+        if not self.down:
             # Only those late before: one late since may have a READY queued
             # meanwhile, which the next turn hears first
             unready = self._fleet.unready()
@@ -279,18 +274,14 @@ class Dispatcher:
 
     async def _drain(self) -> None:
         """Handle the workers' events once shut down, until every worker has
-        ended; one hung in its start is killed at its ready deadline."""
+        ended."""
         try:
             while self._fleet.workers:
                 try:
-                    event = await self._events.arecv(timeout=self._soonest_ready())
+                    event = await self._events.arecv()
                 except asyncio.CancelledError:
                     continue
-                except TimeoutError:  # No event meanwhile, a READY neither
-                    self._fleet.kill_overdue(self._fleet.late())
-                    continue
                 self._on(event)
-                self._kill_late(self._on, draining=True)  # through a steady flow too
                 self._publish(self._board.load())
         except Exception as e:
             self._drain_failed(e)
@@ -303,13 +294,7 @@ class Dispatcher:
         """_drain(), for run_on_thread(): its kill comes as an event."""
         try:
             while self._fleet.workers:
-                try:
-                    event = self._events.recv(timeout=self._soonest_ready())
-                except TimeoutError:  # No event meanwhile, a READY neither
-                    self._fleet.kill_overdue(self._fleet.late())
-                    continue
-                self._on(event)
-                self._kill_late(self._on, draining=True)  # through a steady flow too
+                self._on(self._events.recv())
                 self._publish(self._board.load())
         except Exception as e:
             self._drain_failed(e)
@@ -450,12 +435,14 @@ class Dispatcher:
         self._shut_down(error)
 
     def _shut_down(self, error: BaseException) -> None:
-        """Once: tell every worker to stop; fail with *error* jobs no worker has."""
+        """Once: tell every worker to stop, and kill those still starting; fail
+        with *error* jobs no worker has."""
         if self.down:
             return
         self._down_error = error
         self._on_down()
         self._board.fail_unplaced(error)
+        self._fleet.kill_unready()
         for w in self._fleet.workers.values():
             w.task.cancel(math.inf)  # a worker drains its jobs: no deadline
         self._publish(self._board.load())

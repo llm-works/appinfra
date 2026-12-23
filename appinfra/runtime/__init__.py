@@ -32,25 +32,26 @@ spawn(), Chan and Scope."""
 #
 # A fault nothing can recover from fails the runtime, as an exception ends a
 # function: nothing restarts what broke. A thread of its own, rt-io or the
-# log thread, ending unasked is one (IO.died). The runtime cancels every
-# task, and spawn() and every join() raise RuntimeFailedError, the thread's
-# exception its cause; its owner decides what follows. In a child, rt-io's
-# end ends the link, and the task fails in the parent.
+# log thread, ending unasked is one (IO.died). The runtime cancels its tasks
+# as cancel() does, and spawn() and every join() raise RuntimeFailedError,
+# the thread's exception its cause; its owner decides what follows. In a
+# child, rt-io's end ends the link, and the task fails in the parent.
 #
 # A runtime's end, its cancel() then join(), runs in stages, each once the
 # one before has gone:
 #
 #   1. tasks       the cancel's timeout, then kill_timeout; a task still
 #                  running then is lost, and not waited for
-#   2. drain       the TaskDones still on their way
-#   3. loop        2 to 5: a flat time each, whatever the caller's timeout
-#   4. rt-io       and however long the stages before took
-#   5. relay       (core/shutdown.py); with the tasks gone, they take ms
+#   2. workers     the runtime's spawner and its workers
+#   3. drain       the TaskDones still on their way
+#   4. loop        2 to 6: a flat time each, whatever the caller's timeout
+#   5. rt-io       (core/shutdown.py); with the tasks gone, they take ms
+#   6. relay
 #
-# Each stage has a time of its own, never what the one before left. One
-# still running at its end is logged, and not waited for further: as an
-# error for rt-io, where only runtime/ code runs. A call into a stage that
-# has gone raises at once.
+# Each of 2 to 6 has, on top of its own time, what those before it left of
+# theirs; one that overran takes nothing from the next. One still running at
+# its end is logged, and not waited for further: as an error for rt-io, where
+# only runtime/ code runs. A call into a stage that has gone raises at once.
 
 from .after import After
 from .chan import Chan, Correlator, Latest, Promise, aselect, select
