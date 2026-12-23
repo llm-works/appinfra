@@ -56,9 +56,10 @@ class Runtime(_Runtime):
     of its own, either in a process of its own with ``target=Target.ISOLATED``.
 
     Inside a task, ``this_task()`` gives its id, name, stop and logger.
-    cancel(timeout) stops every task but the spawner as Task.cancel() does,
-    kill() hard-stops them all, and join() waits for their end and closes the
-    runtime, the spawner first; the ``with`` block's end is cancel().join().
+    cancel(timeout) stops every task but the spawner and its workers as
+    Task.cancel() does, kill() hard-stops them all, and join() waits for their
+    end and closes the runtime, the spawner first; the ``with`` block's end is
+    cancel().join().
 
     Example:
         with Runtime(lg) as rt:
