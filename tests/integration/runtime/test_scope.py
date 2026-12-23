@@ -190,7 +190,7 @@ class TestCancelJoin:
             return task
 
         try:
-            late = scope._hold(running, None, running=True)
+            late = scope._hold(running, None, spawned=True)
             assert late.join(DUE)
         finally:
             release.set()

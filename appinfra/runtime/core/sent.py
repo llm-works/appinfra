@@ -71,3 +71,6 @@ class InScope(NamedTuple):
 
     name: str | None  # of a task spawned without one
     task_type: SentClass  # the class the Scope makes its tasks objects of
+    # The process tasks in whose children it, and the Scopes around it, were
+    # made, as the main process knows them
+    made_in: tuple[int, ...] = ()

@@ -20,7 +20,7 @@ import multiprocessing as mp
 import multiprocessing.util  # noqa: F401
 import pickle
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from multiprocessing.context import BaseContext
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeGuard, final
@@ -43,6 +43,7 @@ from .child import _ChildRuntime, sched_refused
 from .cross import (
     JOIN,
     SPAWN,
+    TOLD,
     Added,
     Adding,
     Answer,
@@ -116,6 +117,8 @@ class Runtime(_Runtime):
         self._asked: dict[str, Callable[[_ProcessTask, Any], Any]] = {
             SPAWN: self._ask_spawn,
             JOIN: self._ask_join,
+            # Its answer comes after all sent to that child before it
+            TOLD: lambda process, _: None,
         }
         self._handles: Handles | None = None  # set by start()
         # The links of its processes, the children's to each other brokered
@@ -333,9 +336,7 @@ class Runtime(_Runtime):
         *asker* is in, or *process*; through the one made there, *view*, if
         not None."""
         on = self._places(process.binding(), target)
-        scope = self._scope_of(asker, process.binding())
-        if view is not None:
-            scope = _Mirror(self if scope is None else scope, view, process.crossing)
+        scope = self._scope_asked(process, asker, process.binding(), view)
         nested = self._is_nested(process)
 
         def spawn(_: str | None) -> Task:
@@ -353,31 +354,34 @@ class Runtime(_Runtime):
             placed = _task_target(target, self._config.default_target)
             kind = kind_for(placed, _makes_coroutine(fn))
             hold = functools.partial(scope._hold, spawn, name)
-            by = process.id if asker is None else asker
-            task = self._hold_added(process, scope, hold, task_id, by, name, kind)
+            task = self._hold_telling(
+                process, scope, hold, task_id=task_id, asker=asker, name=name, kind=kind
+            )
         if isinstance(task._t, _ProcessTask):
             task._t.nested = nested  # its child's asks come on rt-io: after this
         return task
 
     @on_io
-    def _hold_added(
+    def _hold_telling(
         self,
         process: _ProcessTask,
         scope: Scope,
         hold: Callable[[], Task],
+        *,
         task_id: int,
-        by: int,
+        asker: int | None,
         name: str | None,
         kind: TaskKind,
     ) -> Task:
         """rt-io: the task *hold*() gives, *task_id*, one of *scope* that task
-        *by* spawned in *process*'s child. The other children with a Scope
-        that *scope* is, or is in, are told of it first."""
+        *asker*, or *process* if None, spawned in *process*'s child. The other
+        children with a Scope that *scope* is, or is in, are told of it first."""
         crossings = _made_in(scope, but=process.crossing)
         if not crossings:
             return hold()
-        # Before its launch: a job placed in the child of such a Scope finds it
-        # held there as it starts, and so does what the task spawns
+        by = process.id if asker is None else asker
+        # Before its launch: a job placed in the child of such a Scope is held
+        # there as it starts, at the latest once that child has asked TOLD
         added = Added(task_id, by, name, kind, scope._in_scope().task_type)
         adding = Adding(self._lg, crossings, added)
         try:
@@ -424,6 +428,20 @@ class Runtime(_Runtime):
             raise RuntimeError(f"task {asker} has ended: its scope takes no more of it")
         return scope
 
+    def _scope_asked(
+        self,
+        process: _ProcessTask,
+        asker: int | None,
+        starter: Binding | None,
+        view: InScope | None,
+    ) -> Scope | None:
+        """The Scope for what *process*'s child asks for: _scope_of()'s, or the
+        one made there in it, *view*, if not None."""
+        scope = self._scope_of(asker, starter)
+        if view is None:
+            return scope
+        return _Mirror(self if scope is None else scope, view, process)
+
     def _ask_join(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "join": hold the task it spawns itself, as Joined, in
         the Scope of the task that spawns it, or in none. Refused there, one
@@ -432,16 +450,12 @@ class Runtime(_Runtime):
         request: Join = process.decoded(data)
         shared = self._handles
         assert shared is not None  # a child asks: started
-        crossing = process.crossing
 
         def make(_: Any, task_id: int, stop: StopSignal) -> _Task:
-            return JoinedTask(shared, crossing, stop, request)
+            return JoinedTask(shared, process.crossing, stop, request)
 
         try:
-            scope = self._scope_of(request.asker, None)
-            if request.view is not None:
-                around = self if scope is None else scope
-                scope = _Mirror(around, request.view, crossing)
+            scope = self._scope_asked(process, request.asker, None, request.view)
 
             def admit(_: str | None) -> Task:
                 by = self if scope is None else scope
@@ -450,11 +464,15 @@ class Runtime(_Runtime):
             if scope is None:
                 admit(None)
             else:
-                name = request.name
-                hold = functools.partial(scope._hold, admit, name, running=True)
-                by = process.id if request.asker is None else request.asker
-                joined = (request.key, by, name, request.kind)
-                self._hold_added(process, scope, hold, *joined)
+                self._hold_telling(
+                    process,
+                    scope,
+                    functools.partial(scope._hold, admit, request.name, spawned=True),
+                    task_id=request.key,
+                    asker=request.asker,
+                    name=request.name,
+                    kind=request.kind,
+                )
         except Exception:
             if request.done is not None:
                 self._hold_refused(make, request)
@@ -560,26 +578,32 @@ class _Mirror(Scope[Any]):
     in, and what that task spawns."""
 
     def __init__(
-        self, owner: Runtime | Scope, view: InScope, crossing: Crossing
+        self, owner: Runtime | Scope, view: InScope, process: _ProcessTask
     ) -> None:
-        """*view* of the Scope, made in the child whose run is *crossing*;
-        *owner*'s, the Scope its task is in or this runtime. TypeError if its
-        class cannot be imported here."""
+        """*view* of the Scope, made in the child of *process*; *owner*'s, the
+        Scope its task is in or this runtime. TypeError if its class cannot be
+        imported here."""
         super().__init__(owner, name=view.name, task_type=view.task_type.get())
+        self.maker, self.crossing = process.id, process.crossing
         # As the child has it: with no name, none of the scopes around it here
         # has one for it either, as *owner* may be a scope it is not in there
-        self._view = view
-        self.crossing = crossing
+        makers = dict.fromkeys(mirror.maker for mirror in _mirrors(self))
+        self._view = view._replace(made_in=tuple(makers))
 
 
-def _made_in(scope: Scope | None, but: Crossing) -> list[Crossing]:
+def _mirrors(scope: Scope | None) -> Iterator[_Mirror]:
+    """*scope* and those it is in, innermost first, that a child made."""
+    while scope is not None:
+        if isinstance(scope, _Mirror):
+            yield scope
+        scope = scope._outer()
+
+
+def _made_in(scope: Scope, but: Crossing) -> list[Crossing]:
     """The runs of the children that made *scope* or one it is in, each once,
     innermost first, except *but*'s: that child holds what it asks for itself."""
-    found: dict[Crossing, None] = {}
-    while scope is not None:
-        if isinstance(scope, _Mirror) and scope.crossing is not but:
-            found[scope.crossing] = None
-        scope = scope._outer()
+    found = dict.fromkeys(mirror.crossing for mirror in _mirrors(scope))
+    found.pop(but, None)
     return list(found)
 
 

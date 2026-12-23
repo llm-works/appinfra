@@ -251,5 +251,5 @@ test.profile:: ## profiles make check's test runs one at a time: phases, load, s
 .PHONY: test.profile
 
 test.profile.cov:: ## profiles make check's coverage run alone
-	@bash $(APPINFRA_SCRIPTS)/test_profile.sh coverage $(APPINFRA_DEV_TEST_PROFILE_ARGS)
+	@bash $(APPINFRA_SCRIPTS)/test_profile.sh coverage
 .PHONY: test.profile.cov

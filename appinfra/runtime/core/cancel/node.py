@@ -99,9 +99,10 @@ class Branch(Generic[H]):
         and hold the task, which spawns through the scope."""
         raise NotImplementedError
 
-    def _hold_running(self, admit: Callable[[], Any]) -> None:
+    def _hold_spawned(self, admit: Callable[[], Any]) -> None:
         """Hold the task *admit* gives, one spawned elsewhere, as the object it
-        is: never refused as too late, but cancelled. Never waits."""
+        is, not made one of the scope's task_type here: never refused as too
+        late, but cancelled. Never waits."""
         raise NotImplementedError
 
     def _watchers(self) -> Iterable[Any]:

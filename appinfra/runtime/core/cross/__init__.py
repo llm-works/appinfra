@@ -9,7 +9,7 @@ runs (runner.py); the tasks a child asks the main runtime to spawn
 (joined.py), and those spawned elsewhere in a Scope made in it (added.py).
 Built on chan's link; the rest of the runtime imports only the names here."""
 
-from .added import AddedTask, Adding, refuse_added
+from .added import TOLD, AddedTask, Adding, refuse_added, when_told
 from .controls import (
     Added,
     Answer,
@@ -33,6 +33,7 @@ from .remote import SPAWN, Packed, RemoteTask, kind_for, packed, serve
 __all__ = [
     "JOIN",
     "SPAWN",
+    "TOLD",
     "Added",
     "AddedTask",
     "Adding",
@@ -59,4 +60,5 @@ __all__ = [
     "report_child",
     "serve",
     "unknown",
+    "when_told",
 ]

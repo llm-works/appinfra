@@ -20,6 +20,7 @@ from appinfra.runtime import (
     Chan,
     Config,
     Pool,
+    ProcessConfig,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -107,7 +108,9 @@ def sweep(lg: Logger, scheduler: str, every: bool) -> Iterator[Any]:
     policy = SchedulerPolicy(
         min_workers=workers, max_workers=workers, sync_slots=64, async_slots=64
     )
-    config = Config(default_target=Target.LOCAL)
+    # In this program's process group: killed with it, even when stuck
+    process = ProcessConfig(own_process_group=False)
+    config = Config(default_target=Target.LOCAL, process=process)
     with Runtime(lg, config, spawner=lambda rt: Scheduler(rt, policy, kind=kind)) as rt:
         pool, around, running = Pool(rt, AT_ONCE), Scope(rt), []
         for made in chosen(scheduler, every):

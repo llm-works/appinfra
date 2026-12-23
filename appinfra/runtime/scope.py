@@ -215,13 +215,13 @@ class Scope(Branch[T], Generic[T]):
         spawn: Callable[[str | None], Task],
         name: str | None,
         *,
-        running: bool = False,
+        spawned: bool = False,
     ) -> Task:
         """Have *spawn* spawn a task, its name *name* or the scope's, and hold
         it as one of the scope's task_type, in every scope this one is nested
-        in too. With *running* it runs already: one that comes too late is
-        cancelled, not refused."""
-        return self._hold_as_is(self._typed(spawn), name, running=running)
+        in too. With *spawned* it was spawned elsewhere already: one that comes
+        too late is cancelled, not refused."""
+        return self._hold_as_is(self._typed(spawn), name, spawned=spawned)
 
     def _typed(
         self, spawn: Callable[[str | None], Task]
@@ -241,21 +241,21 @@ class Scope(Branch[T], Generic[T]):
         spawn: Callable[[str | None], Task],
         name: str | None,
         *,
-        running: bool,
+        spawned: bool,
     ) -> Task:
         """_hold(), the task held as *spawn* gives it, untyped here: a nested
         scope's object is the one its outer scopes hold."""
-        # One running is held on rt-io, so without the lock: a cancel sets its
-        # flags, then looks for tasks; this holds the task, then reads them. So
-        # one of the two finds the other
-        with contextlib.nullcontext() if running else self._spawn_lock:
-            if not running:
+        # One spawned elsewhere is held on rt-io, so without the lock: a cancel
+        # sets its flags, then looks for tasks; this holds the task, then reads
+        # them. So one of the two finds the other
+        with contextlib.nullcontext() if spawned else self._spawn_lock:
+            if not spawned:
                 self._check_open()
             name = name or self._name
             with self._lock:
                 number = next(self._numbers)
             if self._outer_scope is not None:
-                task = self._outer_scope._hold_as_is(spawn, name, running=running)
+                task = self._outer_scope._hold_as_is(spawn, name, spawned=spawned)
             else:
                 task = spawn(name or self._name_there)
             with self._lock:
@@ -263,12 +263,12 @@ class Scope(Branch[T], Generic[T]):
         # Dropped once marked ended, not as it ends: a join in between still
         # waits for it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        self._stop_if_late(task, running)
+        self._stop_if_late(task, spawned)
         return task
 
-    def _stop_if_late(self, task: Task, running: bool) -> None:
+    def _stop_if_late(self, task: Task, spawned: bool) -> None:
         """Stop *task*, just held, as a stop meanwhile would have. Once it is
-        in _live and the tree: a cancel later finds it there. *running*, as
+        in _live and the tree: a cancel later finds it there. *spawned*, as
         _hold()'s: held so once a kill has come, as no kill comes after."""
         late = self._cancelled_with()
         if self._killed:
@@ -277,12 +277,12 @@ class Scope(Branch[T], Generic[T]):
             task._cancel_as(self._first_cancel)
         elif late is not None:
             task._cancel_as(late)
-        elif not running and self._owner_left():  # let go since the check
+        elif not spawned and self._owner_left():  # let go since the check
             task.cancel()
 
-    def _hold_running(self, admit: Callable[[], Task]) -> None:
-        """Branch._hold_running()."""
-        self._hold_as_is(lambda _: admit(), None, running=True)
+    def _hold_spawned(self, admit: Callable[[], Task]) -> None:
+        """Branch._hold_spawned()."""
+        self._hold_as_is(lambda _: admit(), None, spawned=True)
 
     def _watchers(self) -> list[TaskWatcher]:
         """Branch._watchers()."""

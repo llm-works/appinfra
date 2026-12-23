@@ -87,6 +87,20 @@ CLOSE = "close"  # (CLOSE, None): no sync job comes after
 _SYNC_END_ID = 0
 
 
+def _runtime() -> _InChildRuntime:
+    """The worker's runtime, from a task of the worker's own."""
+    on = this_task()._binding
+    assert isinstance(on, _InChildRuntime)
+    return on
+
+
+def _not_told(job: Job) -> Chan[None] | None:
+    """What to wait on before *job* is spawned, if anything: it may outrun
+    what the main runtime tells this worker of it, on another link."""
+    scope = job.scope
+    return None if scope is None else _runtime().not_told(job.task_id, scope)
+
+
 class _Running:
     """The jobs a worker runs, by id, and the ids cancelled before they ran."""
 
@@ -110,8 +124,7 @@ class _Running:
         it was cancelled before."""
         own, suffix = job.lg_suffix, self._lg_suffix
         suffix = suffix if own is None else f"{suffix}/{own}"
-        on = this_task()._binding  # the worker's runtime
-        assert isinstance(on, _InChildRuntime)
+        on = _runtime()
         # A job in a Scope made in this worker is in it here too: so is what it
         # spawns, which the main runtime does not tell this worker of
         through = on.binding_of(job.task_id)
@@ -228,6 +241,8 @@ class _SyncJobs:
             self._left += 1
             self._unbegun.add(jid)
         try:
+            if (told := _not_told(job)) is not None:
+                told.recv()  # holds up the control thread; rare
             task = self._running.spawn(job, self._call, (job,))
         except Exception as e:
             self._drop(jid, e)
@@ -474,6 +489,8 @@ async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:
         await _areport(events, jid, None, cancelled if running.take_cancel(jid) else e)
         return
     try:
+        if (told := _not_told(job)) is not None:
+            await told.arecv()
         task = running.spawn(job, fn, args)
     except Exception as e:  # The runtime refused it
         await _areport(events, jid, None, e)

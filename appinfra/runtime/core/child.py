@@ -36,11 +36,12 @@ from .cross import (
     Packed,
     RemoteTask,
     at_child_added,
+    kind_for,
     packed,
     refuse_added,
+    when_told,
 )
 from .ids import TaskIds
-from .kind import TaskKind
 from .sent import InScope
 from .task import Binding, H, Target, Task, TaskDone, _spawned_as, _Task
 
@@ -172,7 +173,7 @@ class _InChildRuntime(_Runtime):
             return task
 
         try:
-            scope._hold_running(admit)
+            scope._hold_spawned(admit)
         except Exception as e:
             refuse_added(added)
             if not isinstance(e, NotRunningError):
@@ -185,6 +186,17 @@ class _InChildRuntime(_Runtime):
         with self._lock:
             t = self._tree.get(task_id)
         return self if t is None else t.binding() or self
+
+    def not_told(self, task_id: int, scope: InScope) -> Chan[None] | None:
+        """None if binding_of() knows the task *task_id*, in *scope*, or need
+        not. Else it is in a Scope made here, and the main runtime may still
+        be telling so: a Chan that gets a value once it has, or never will."""
+        made_here = self._call in scope.made_in
+        if not made_here or self.binding_of(task_id) is not self:
+            return None
+        told: Chan[None] = Chan(None, process=False)
+        when_told(functools.partial(told.post, None))
+        return told
 
     def _spawn_for(
         self,
@@ -316,7 +328,7 @@ class _InChildRuntime(_Runtime):
         derive_lg = _lg_suffix(derive_lg)
         with self._lock:
             task_id = self._ids.take()
-        kind = TaskKind.LOOP if _makes_coroutine(fn) else TaskKind.THREAD
+        kind = kind_for(target, _makes_coroutine(fn))
         # Before it runs: what it has the main runtime spawn finds its Scope
         sent_here, sent_by_main = _done_senders(done)
         asked = (asker.task_id, view, sent_by_main)

@@ -101,7 +101,7 @@ class TestHoldAdded:
     ) -> None:
         """Said, unless it is only that the runtime ends."""
         scope = MagicMock(spec=Branch)
-        scope._hold_running.side_effect = error
+        scope._hold_spawned.side_effect = error
         refused, runtime = self.held(monkeypatch, scope)
         assert refused == [ADDED]
         assert runtime._lg.warning.call_count == warned

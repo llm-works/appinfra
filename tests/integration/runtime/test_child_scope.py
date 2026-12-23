@@ -6,7 +6,9 @@ spawn, whatever process they run in: it lists, stops and waits for each."""
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -18,8 +20,11 @@ from appinfra.runtime import (
     Scope,
     Target,
     Task,
+    TaskKind,
     this_task,
 )
+from appinfra.runtime.chan.link import Control
+from appinfra.runtime.core.cross.controls import Added, _Child
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 
@@ -202,6 +207,73 @@ def cancels_first(said: Chan[str], go: Chan[None]) -> bool:
     scope.cancel(DUE)
     go.send(None, timeout=DUE)
     return scope.join(DUE)
+
+
+def stall_main_link() -> None:
+    """Hold what the main process sends this worker, from the first Added on,
+    until the job that one names is looked up here: it starts before that."""
+    endpoint, controls = _Child.endpoint, _Child.controls
+    runtime: Any = this_task()._binding
+    assert endpoint is not None and controls is not None
+    hold_added, binding_of = controls.on_added, runtime.binding_of
+
+    def hold(added: Added) -> None:
+        def look_up(task_id: int) -> Any:
+            found = binding_of(task_id)
+            if task_id == added.key and runtime.binding_of is look_up:
+                runtime.binding_of = binding_of
+                endpoint._io.call_soon(endpoint.resume)
+            return found
+
+        controls.on_added, runtime.binding_of = hold_added, look_up
+        endpoint._held = deque([Control(added)])  # as behind an Await
+
+    controls.on_added = hold
+
+
+async def async_job(said: Chan[str]) -> None:
+    """Spawn sibling() here, and end."""
+    this_task().spawn(sibling, said, name="sibling", target=LOCAL)
+
+
+def job(said: Chan[str]) -> None:
+    """async_job(), as a plain function."""
+    this_task().spawn(sibling, said, name="sibling", target=LOCAL)
+
+
+def spawns_job(said: Chan[str], is_async: bool) -> None:
+    """Spawn a job, back in the one worker, and end."""
+    this_task().spawn(async_job if is_async else job, said, name="job", target=SCHED)
+
+
+def outruns(said: Chan[str], is_async: bool) -> tuple[list[str | None], bool, bool]:
+    """What the scope lists once only the sibling runs, whether its join() ends
+    then, and once cancelled; the job started before this worker was told."""
+    stall_main_link()
+    scope = Scope(this_task())
+    scope.spawn(spawns_job, said, is_async, name="member", target=ISOLATED)
+    assert said.recv(timeout=DUE) == "sibling up"
+    while others := [task for task in scope.tasks if task.name != "sibling"]:
+        assert others[0].join(DUE)
+    listed, early = names(scope), scope.join(0)
+    return listed, early, scope.cancel(DUE).join(DUE)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_job_that_starts_before_its_scope_is_told_of_it_is_in_it(
+    is_async: bool,
+) -> None:
+    """With the Scheduler in a process of its own, a job and what the main
+    process says of it come on two links."""
+    said: Chan[str] = Chan(None)
+    with Runtime(
+        quiet_lg(),
+        local_config(),
+        spawner=lambda rt: Scheduler(rt, ONE_WORKER, kind=TaskKind.PROCESS),
+    ) as rt:
+        task = rt.spawn(outruns, said, is_async, target=SCHED)
+        assert task.wait(DUE) == (["sibling"], False, True)
+        assert said.recv(timeout=0) == "sibling stopped"
 
 
 @pytest.mark.parametrize("owner", [ISOLATED, SCHED])

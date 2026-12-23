@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The slot a job holds in its worker, given back while the job waits for a
-task it spawned: the task may need it to run."""
+task it spawned, or one in a Scope it made: the task may need it to run."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from collections.abc import Callable
 
 class Slot:
     """A job's slot: free while the job is in a wait and a task it spawned
-    through the main runtime has not ended. The TaskWatcher of the job's task,
-    so that of the tasks the job spawns in its worker too."""
+    through the main runtime, or others spawned in a Scope it made, has not
+    ended. The TaskWatcher of the job's task, so that of the tasks the job
+    spawns in its worker too."""
 
     def __init__(self, tell: Callable[[bool], None]) -> None:
         """*tell* is called with True as the slot is given back, False as it is
@@ -36,11 +37,11 @@ class Slot:
         self._count(waits=-1)
 
     def task_spawned(self) -> None:
-        """The job spawned a task."""
+        """The job spawned a task, or another did in a Scope the job made."""
         self._count(spawned=1)
 
     def task_ended(self) -> None:
-        """A task the job spawned has ended."""
+        """Such a task has ended."""
         self._count(spawned=-1)
 
     def _count(self, waits: int = 0, spawned: int = 0) -> None:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextvars
+import itertools
 from abc import ABCMeta, abstractmethod
 from typing import Any
 from unittest.mock import MagicMock
@@ -210,7 +211,7 @@ def test_one_that_runs_is_held_while_a_spawn_in_the_scope_waits() -> None:
 
     def spawn(_: str | None) -> MagicMock:
         assert scope._spawn_lock.locked()
-        scope._hold_running(lambda: running)
+        scope._hold_spawned(lambda: running)
         return MagicMock()
 
     scope._hold(spawn, None)
@@ -226,7 +227,7 @@ def test_tasks_are_in_spawn_order_whichever_is_held_first() -> None:
     scope, member, sibling = Scope(outer), MagicMock(), MagicMock()
 
     def spawn(_: str | None) -> MagicMock:
-        scope._hold_running(lambda: sibling)
+        scope._hold_spawned(lambda: sibling)
         return member
 
     scope._hold(spawn, None)
@@ -245,7 +246,44 @@ def test_one_that_runs_held_as_a_stop_begins_is_stopped(stop: str) -> None:
         getattr(scope, stop)()
         return running
 
-    scope._hold_running(admit)
+    scope._hold_spawned(admit)
+    assert running._cancel_as.called is (stop == "cancel")
+    assert running.kill.called is (stop == "kill")
+
+
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("hold_first", [True, False])
+@pytest.mark.parametrize("stop", ["cancel", "kill"])
+def test_a_stop_and_a_hold_find_each_other_wherever_they_meet(
+    stop: str, hold_first: bool, at: int
+) -> None:
+    """One runs whole as the other is about to take a lock, its *at*-th: the
+    hold must list the task before it looks for a stop, and the stop must be
+    set before it looks for tasks."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope(None, PLAIN)
+    scope, running = Scope(child), MagicMock()
+    calls = [lambda: scope._hold_spawned(lambda: running), getattr(scope, stop)]
+    first, second = calls if hold_first else reversed(calls)
+    second = MagicMock(side_effect=second)
+    taken = itertools.count(1)
+
+    class Meeting:
+        def __init__(self, lock: Any) -> None:
+            self.lock = lock
+
+        def __enter__(self) -> None:
+            if next(taken) == at:
+                second()
+            self.lock.acquire()
+
+        def __exit__(self, *_: object) -> None:
+            self.lock.release()
+
+    scope._lock = Meeting(scope._lock)
+    scope._spawn_lock = Meeting(scope._spawn_lock)
+    first()
+    second.assert_called_once()
     assert running._cancel_as.called is (stop == "cancel")
     assert running.kill.called is (stop == "kill")
 

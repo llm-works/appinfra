@@ -8,17 +8,20 @@ process by one of that Scope's tasks: the main runtime tells the child
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from ....log import Logger
 from ...chan import ClosedError
 from ...chan.stop import StopSignal
 from ..task import Task
-from .controls import Added, Crossing, child_receivers, tell
+from .controls import Added, Crossing, ask, child_receivers, tell
 from .frames import TaskStop
 from .handle import CANCEL, Handles
 from .remote import ChildHandle, follow_placed
 from .runner import Runner
+
+# The Ask of when_told(), which the main runtime answers with nothing
+TOLD = "told"
 
 
 class AddedTask(ChildHandle):
@@ -44,6 +47,15 @@ def refuse_added(added: Added) -> None:
     no Scope here takes."""
     with contextlib.suppress(ClosedError):  # it cancels it then
         tell(TaskStop(added.key, CANCEL))
+
+
+def when_told(fn: Callable[[], None]) -> None:
+    """In the child: call *fn* once it has handled every Added sent before the
+    main runtime answers this, or its link has ended; never waits."""
+    try:
+        ask(TOLD, None, lambda _: fn())
+    except ClosedError:
+        fn()
 
 
 class Adding:

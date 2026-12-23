@@ -29,7 +29,7 @@ CASES = 12 * 9 * 2 * 4 // 2
 
 def scopes_on(scheduler: str) -> dict[str, Any]:
     """Run the program on *scheduler*; what it printed."""
-    # A session of its own: on a hang, its children go with it
+    # A process group of its own, its children in it: on a hang, all go
     script = subprocess.Popen(
         [sys.executable, "-m", "tests.e2e.runtime.scopes", scheduler],
         cwd=REPO,
@@ -43,7 +43,7 @@ def scopes_on(scheduler: str) -> dict[str, Any]:
         stdout, stderr = script.communicate(timeout=DUE)
     except subprocess.TimeoutExpired:
         os.killpg(script.pid, signal.SIGKILL)
-        _, stderr = script.communicate()
+        _, stderr = script.communicate(timeout=10)
         pytest.fail(f"the program did not end in {DUE} s:\n{stderr}")
     assert script.returncode == 0, stderr
     found: dict[str, Any] = json.loads(stdout.splitlines()[-1])
