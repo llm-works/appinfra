@@ -28,7 +28,7 @@ class Reach(NamedTuple):
 
     policy: TimeoutPolicy
     default: Reduced  # the config's, which the policy overrides
-    owners: tuple[TimeoutContext, ...]  # the task that owns the scope, if reached
+    owners: tuple[TimeoutContext, ...]  # those the tasks are a level below, if any
     level: int  # the tasks'
     began: float
     since: float  # from when the tasks' seconds count
@@ -46,10 +46,12 @@ class Reach(NamedTuple):
         return cls.of(policy_of(timeout, default), default)
 
     @classmethod
-    def beneath(cls, owner: TimeoutContext) -> Reach:
-        """The cancel that reached *owner*, at the tasks of a scope it owns."""
-        o = owner
-        return cls(o.policy, o.default, (o,), o.level + 1, o.began, o.since)
+    def beneath(cls, *owners: TimeoutContext) -> Reach:
+        """The cancel that reached *owners*, a level below the lowest of them:
+        at the tasks of a scope its one owner owns."""
+        o = owners[0]
+        level = o.level if len(owners) == 1 else max(each.level for each in owners)
+        return cls(o.policy, o.default, owners, level + 1, o.began, o.since)
 
     def context(self, t: Reachable) -> TimeoutContext:
         """The context of *t*, one of the tasks, its time not given yet."""

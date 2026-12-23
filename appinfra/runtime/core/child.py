@@ -164,6 +164,10 @@ class _InChildRuntime(_Runtime):
         if not isinstance(scope, Branch):
             refuse_added(added)
             return
+        if added.owner is not None:
+            with self._lock:
+                owner = self._tree.get(added.owner)
+            scope = scope if owner is None else scope._made_by(owner)
 
         def admit() -> Task:
             task_type = added.task_type.get()

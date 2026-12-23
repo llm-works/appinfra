@@ -252,7 +252,7 @@ class _Runtime:
             t.bind(binding, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
-            if late := self._root.is_set() and not last:
+            if late := not last and self._is_late(held_by):
                 stop.set()
             t.done_chan, t.held_by = done, held_by
             self._tree.add(t, held_by, last=last)
@@ -268,6 +268,11 @@ class _Runtime:
         if gates:
             run_gates(gates, task, functools.partial(self._launch_pending, t))
         return task
+
+    def _is_late(self, scope: Branch[Any] | None) -> bool:
+        """Whether a task of *scope* comes after the cancel that would reach
+        it: not if a scope around it is still to tell it."""
+        return self._root.is_set() and not self._tree.left(scope)
 
     def _cancel_late(self, t: _Task) -> None:
         """Cancel *t*, spawned once the runtime's stop was set: here none
@@ -635,7 +640,9 @@ class _Runtime:
                 running = [t for t in walked if not t.ended and not _in_task(t)]
             if not running:
                 return True
-            self._tree.cancel_strays(running, self._end_policy)
+            left = self._tree.left  # by a scope that is still to tell it
+            strays = [t for t in running if not left(t.held_by)]
+            self._tree.cancel_strays(strays, self._end_policy)
             for t in running:
                 if not self._ended_by(t, end_by):
                     return False
@@ -789,15 +796,14 @@ class _Runtime:
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
         *cancel*, then log the failure."""
-        if cancel:
-            try:
-                if self._begin_end(self._tree.default):
-                    self._cancel_tree(self._tree.default)
-                    with self._lock:  # and those a tree that disagrees misses
-                        walked = self._tree.others()
-                    self._tree.cancel_strays(walked, self._end_policy)
-            finally:  # also before start() marked the runtime started: no task
-                self._wake_join()
+        try:
+            if cancel and self._begin_end(self._tree.default):
+                self._cancel_tree(self._tree.default)
+            with self._lock:  # and those still held, as no timer tells them
+                walked = self._tree.others()  # or a tree that disagrees misses
+            self._tree.cancel_strays(walked, self._end_policy)
+        finally:  # also before start() marked the runtime started: no task
+            self._wake_join()
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )

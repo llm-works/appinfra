@@ -75,3 +75,8 @@ class InScope(NamedTuple):
     # The process tasks in whose children it, and the Scopes around it, were
     # made, as the main process knows them
     made_in: tuple[int, ...] = ()
+    # The task that owns it, by its id in the main process; None for no task
+    owner: int | None = None
+    # Whether it, or a Scope around it there, says when its tasks are told of a
+    # cancel (Scope.on_cancel()): left to its process
+    orders: bool = False

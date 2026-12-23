@@ -99,13 +99,15 @@ class Answer:
 class Added:
     """Parent -> child: task *key*, which task *by* spawned in another
     process, is in the Scope of the child's that *by* is in, as an object of
-    *task_type*. Sent before the task is launched."""
+    *task_type*; in one that task *owner* made in there, if that is a task of
+    the Scope's. Sent before the task is launched."""
 
     key: int
     by: int
     name: str | None
     kind: TaskKind
     task_type: SentClass
+    owner: int | None = None
 
 
 # The frames each way: the parent sends only ToChild (Crossing.send), the
