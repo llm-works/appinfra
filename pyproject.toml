@@ -238,7 +238,7 @@ source = ["appinfra"]
 # each write a file of their own, keeps them out of the repository's root.
 data_file = ".cover/data"
 # Pytest plugins are imported before coverage starts, so their module-level lines never count.
-# service/bench.py runs in the performance tests, which the coverage run leaves out.
+# service/bench.py: the tests run only its memory measure, scripts/runtime_bench.py the rest.
 omit = ["*/test/*", "*/tests/*", "*_test.py", "*/testing.py", "*/scripts/check_pytest/*",
         "*/service/bench.py"]
 # Python subprocesses the tests start count too: the pytest plugins are tested through pytest
