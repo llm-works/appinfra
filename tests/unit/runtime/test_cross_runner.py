@@ -12,12 +12,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.runtime.core.cancel.timeout import Flat
 from appinfra.runtime.core.cross import runner as runner_module
 from appinfra.runtime.core.cross.controls import LinkSide
 from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskFrame, TaskStop
 from appinfra.runtime.core.cross.handle import CANCEL, KILL
 from appinfra.runtime.core.cross.runner import Runner
-from appinfra.runtime.timeout import Flat
 from tests.helpers.reach import context
 from tests.helpers.rt_io import as_rt_io
 

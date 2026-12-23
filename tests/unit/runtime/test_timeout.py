@@ -14,7 +14,7 @@ from decimal import Decimal
 import pytest
 
 from appinfra.runtime import Flat, Reduced, TimeoutPolicy
-from appinfra.runtime.timeout import policy_of
+from appinfra.runtime.core.cancel.timeout import policy_of
 from tests.helpers.reach import a_chain, seconds
 
 

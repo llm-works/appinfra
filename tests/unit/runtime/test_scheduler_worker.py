@@ -19,6 +19,7 @@ import pytest
 from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
 from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.core.callables import _async_callable
+from appinfra.runtime.core.cancel.timeout import Flat
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,
@@ -33,7 +34,6 @@ from appinfra.runtime.scheduler.worker import (
     _SyncJobs,
     _wait_for,
 )
-from appinfra.runtime.timeout import Flat
 from tests.helpers.reach import context
 
 # Seconds a wait expected to end now may take: the failure path, not a wait

@@ -9,27 +9,72 @@ down each, also once the task has ended."""
 from __future__ import annotations
 
 import itertools
+import math
+import time
 from collections.abc import Callable, Iterable
-from typing import Any, Generic, NamedTuple, Protocol
+from typing import Any, ClassVar, Generic, NamedTuple
 
 from typing_extensions import TypeVar
 
-from ..timeout import TimeoutContext
-from .kind import TaskKind
-from .reach import Reach
+from ..kind import TaskKind
+from .reach import Reach, left
+from .timeout import TimeoutContext
 
 
-class Member(Protocol):
-    """A task, as the tree holds it: its id, name and kind, the first cancel to
-    reach it, the scopes it owns, and the node that keeps it once it has ended
-    while they hold something."""
+class Member:
+    """A task, as the tree holds it: where it is held, the scopes it owns, and
+    the cancels that have reached it. What a task is a subclass of; written
+    under the runtime's lock."""
+
+    __slots__ = (
+        "held_by",
+        "scopes",
+        "held_in",
+        "cancelled",
+        "deadline",
+        "deadline_by",
+    )
 
     id: int
     name: str | None
     kind: TaskKind
-    cancelled: TimeoutContext | None
+
+    # Whether the runtime of another process kills it and loses it: a kill
+    # here only has that one told
+    lost_elsewhere: ClassVar[bool] = False
+
+    # The scope that holds it, None for the runtime; the scopes it owns; and
+    # the node that keeps it once it has ended while they hold something
+    held_by: Branch[Any] | None
     scopes: dict[Branch, None] | None
     held_in: Node[Any] | None
+    # The first cancel to reach it, and when it is killed if it still runs, in
+    # monotonic seconds; deadline_by, the deadline a cancel gave with that
+    # cancel, one value so a reader without the lock sees a matching pair
+    cancelled: TimeoutContext | None
+    deadline: float
+    deadline_by: tuple[float, TimeoutContext] | None
+
+    def __init__(self) -> None:
+        """In no tree yet, and reached by no cancel."""
+        self.held_by = self.scopes = self.held_in = self.cancelled = None
+        self.deadline, self.deadline_by = math.inf, None
+
+    def cancel_to_send(self) -> TimeoutContext | None:
+        """The cancel that reached the task, as cancel() sends it to the
+        process that runs it: the one whose deadline the task has, the first
+        if none gave one, with the seconds left to it; None if no cancel
+        reached it."""
+        # Before deadline_by, which Tree._set_deadline() writes first: read
+        # None there, this deadline is no cancel's
+        deadline = self.deadline
+        if (by := self.deadline_by) is not None:
+            deadline, ctx = by
+        elif (first := self.cancelled) is not None:
+            ctx = first  # its deadline inf, or a kill's now
+        else:
+            return None
+        return left(ctx, deadline - time.monotonic())
 
 
 M = TypeVar("M", bound=Member)
@@ -62,20 +107,34 @@ class Branch(Generic[H]):
         """The scope it is nested in, if any."""
         raise NotImplementedError
 
+    def _cancelled_with(self) -> Reach | None:
+        """The first cancel to reach the scope, as its tasks get it: through
+        the tree, or through its owner while it holds no task; None if none."""
+        if self._node.cancelled is not None:
+            return self._node.cancelled
+        return self._owners_cancel()
+
+    def _owners_cancel(self) -> Reach | None:
+        """The owner's cancel, as the scope's tasks get it; None if none came."""
+        owner = self._owner_task()
+        if owner is None or owner.cancelled is None:
+            return None
+        return Reach.beneath(owner.cancelled)
+
 
 class Node(Generic[M]):
     """What a runtime or a scope holds directly: its tasks, by id, and its
     scopes, each while it holds something itself. Plain data: the runtime's
     lock guards it."""
 
-    __slots__ = ("branch", "rt", "tasks", "ended", "scopes", "held_by", "cancelled")
+    __slots__ = ("branch", "tree", "tasks", "ended", "scopes", "held_by", "cancelled")
 
     def __init__(self, branch: Branch | None) -> None:
         """The node of the scope *branch*; the runtime's if None."""
         self.branch = branch
-        # The runtime whose tree it is in, one only: set as the scope is made,
-        # or for one made in a child, by its first spawn
-        self.rt: object | None = None
+        # The Tree (tree.py) it is in, one only: set as the scope is made, or
+        # for one made in a child, by its first spawn
+        self.tree: object | None = None
         self.tasks: dict[int, M] = {}
         # Its tasks that have ended while scopes they own hold something:
         # kept, so that a cancel of one still reaches what it owns
@@ -107,6 +166,11 @@ class Node(Generic[M]):
                 pending.extend(owned(t))
             pending.extend(s._node for s in node.scopes)
         return found
+
+
+def was_reached(t: Member) -> bool:
+    """True once a cancel or kill has reached *t*, its stop set or about to be."""
+    return t.cancelled is not None
 
 
 def add(root: Node[M], t: M, scope: Branch | None, running: Running) -> None:

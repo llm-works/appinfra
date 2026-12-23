@@ -44,14 +44,15 @@ def test_a_service_and_the_tasks_in_its_scope_are_in_the_tree() -> None:
         service = services.spawn(_Owning(lg, held, running))
         assert running.wait(DUE)
         with rt._lock:  # Private
-            walked, tasks = rt._node.walk(), set(rt._tasks.values())
+            tree = rt._tree
+            walked, tasks = tree._node.walk(), set(tree._tasks.values())
         assert set(walked) == tasks and len(walked) == len(tasks)
         assert {services._t, service._t, held[0]._t} == tasks
         # The task the service spawned hangs off the service, not the runtime
         assert service._t.scopes is not None
         (scope,) = service._t.scopes
         assert list(scope._node.tasks) == [held[0].id]
-        assert not rt._node.tasks
+        assert not tree._node.tasks
         assert services.cancel().join(DUE)
         assert not service.alive() and not held[0].alive()
-        assert rt._node.empty()
+        assert tree._node.empty()

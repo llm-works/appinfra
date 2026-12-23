@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import pytest
 
-from appinfra.runtime.core import deadlines
-from appinfra.runtime.core.deadlines import Deadlines
+from appinfra.runtime.core.cancel import deadlines
+from appinfra.runtime.core.cancel.deadlines import Deadlines
 
 
 def test_only_a_deadline_earlier_than_the_armed_one_arms_a_timer() -> None:

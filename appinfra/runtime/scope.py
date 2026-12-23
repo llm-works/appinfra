@@ -10,7 +10,7 @@ import asyncio
 import functools
 import inspect
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Set
 from types import TracebackType
 from typing import Any, Generic, Self, cast
 
@@ -19,11 +19,14 @@ from typing_extensions import TypeVar
 from .chan import Chan
 from .chan.deadline import check_valid, deadline_in, time_left
 from .chan.waiter import check_off_io
-from .core.base import _Runtime, run_each
+from .core.base import _Runtime
+from .core.cancel.node import Branch, Node
+from .core.cancel.reach import Reach
+from .core.cancel.steps import Step, run_each
+from .core.cancel.timeout import TimeoutPolicy
+from .core.cancel.tree import Tree
 from .core.child import _ChildRuntime, _InChildRuntime
 from .core.loop import was_killed
-from .core.node import Branch, Node
-from .core.reach import Reach
 from .core.sent import PLAIN, InScope, SentClass
 from .core.task import (
     SpawnsFor,
@@ -36,7 +39,6 @@ from .core.task import (
     _Task,
 )
 from .errors import StoppedError
-from .timeout import TimeoutPolicy
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -108,7 +110,7 @@ class Scope(Branch[T], Generic[T]):
         # In the runtime's tree, kept by the runtime; _live is the lookup by id
         self._node: Node[_Task] = Node(self)
         if isinstance(self._on, _Runtime):  # a child's stand-in: its first spawn
-            self._node.rt = self._on
+            self._node.tree = self._on._tree
 
     def _owner_task(self) -> _Task | None:
         """Branch._owner_task()."""
@@ -266,20 +268,6 @@ class Scope(Branch[T], Generic[T]):
         if self._owner_left():
             raise StoppedError("the scope's owner has ended: it takes no more tasks")
 
-    def _cancelled_with(self) -> Reach | None:
-        """The first cancel to reach the scope, as its tasks get it: through
-        the tree, or through its owner while it holds no task; None if none."""
-        if self._node.cancelled is not None:
-            return self._node.cancelled
-        return self._owners_cancel()
-
-    def _owners_cancel(self) -> Reach | None:
-        """The owner's cancel, as the scope's tasks get it; None if none came."""
-        owner = self._owner_task()
-        if owner is None or owner.cancelled is None:
-            return None
-        return Reach.beneath(owner.cancelled)
-
     def _owner_left(self) -> bool:
         """True once the owner has ended and holds the scope no more: it held
         no task as the owner ended, or its last has ended since."""
@@ -308,21 +296,19 @@ class Scope(Branch[T], Generic[T]):
         with self._spawn_lock:  # a spawn under way has added its task by now
             if not self._cancelled:
                 self._cancelled, self._first_cancel = True, cancel
-        steps: list[Callable[[], object]] = []
-        reached: set[int] = set()
-        interrupt = None
-        rt = self._runtime()
+
+        def rest(reached: Set[int]) -> list[Step]:  # those the tree does not hold
+            return [
+                functools.partial(task._cancel_as, cancel)
+                for task in reversed(self.tasks)
+                if task.id not in reached
+            ]
+
         # Through the tree: each task once, at its level, latest first
-        if rt is not None:
-            marked, interrupt = rt._cancelled_below_node(self._node, cancel)
-            steps = [functools.partial(rt._cancel, t) for t in marked]
-            reached = {t.id for t in marked}
-        steps += [  # those the tree does not hold
-            functools.partial(task._cancel_as, cancel)
-            for task in reversed(self.tasks)
-            if task.id not in reached
-        ]
-        run_each(steps, interrupt)
+        if (tree := self._tree()) is not None:
+            tree.cancel_scope(self, cancel, rest)
+        else:
+            run_each(rest(frozenset()))
 
     def kill(self) -> Self:
         """Take no more tasks, and kill every task still running as
@@ -334,23 +320,21 @@ class Scope(Branch[T], Generic[T]):
         """
         with self._spawn_lock:
             self._cancelled = self._killed = True
-        steps: list[Callable[[], object]] = []
-        reached: set[int] = set()
-        interrupt = None
-        rt = self._runtime()
-        if rt is not None:  # through the tree, as cancel()
-            killed, interrupt = rt._killed_below_node(self._node)
-            steps = [functools.partial(rt._kill, t) for t in killed]
-            reached = {t.id for t in killed}
-        steps += [task.kill for task in self.tasks if task.id not in reached]
-        run_each(steps, interrupt)
+
+        def rest(reached: Set[int]) -> list[Step]:  # as in cancel()
+            return [task.kill for task in self.tasks if task.id not in reached]
+
+        if (tree := self._tree()) is not None:
+            tree.kill_scope(self, rest)
+        else:
+            run_each(rest(frozenset()))
         return self
 
-    def _runtime(self) -> _Runtime | None:
-        """The runtime whose tree holds the scope's tasks; None for one made in
-        a child until it holds its first."""
-        rt = self._node.rt
-        return rt if isinstance(rt, _Runtime) else None
+    def _tree(self) -> Tree | None:
+        """The tree that holds the scope's tasks; None for one made in a child
+        until it holds its first."""
+        tree = self._node.tree
+        return tree if isinstance(tree, Tree) else None
 
     def alive(self) -> bool:
         """True while a task of the scope still runs."""

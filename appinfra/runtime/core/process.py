@@ -31,9 +31,9 @@ from ..config import ProcessConfig
 from ..errors import ProcessExitError, StoppedError
 from ..relay import Relay
 from ..scope import Scope
-from ..timeout import TimeoutContext
 from .callables import _makes_coroutine
 from .calls import Home, _home
+from .cancel.timeout import TimeoutContext
 from .child import Asker, _asking_as
 from .cross import (
     Answer,

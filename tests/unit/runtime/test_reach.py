@@ -14,7 +14,13 @@ from decimal import Decimal
 import pytest
 
 from appinfra.runtime import Flat, Reduced, TaskKind, TimeoutContext, TimeoutPolicy
-from appinfra.runtime.core.reach import Reach, due_at, give_times, left, set_heights
+from appinfra.runtime.core.cancel.reach import (
+    Reach,
+    due_at,
+    give_times,
+    left,
+    set_heights,
+)
 from appinfra.testing import FakeClock
 from tests.helpers.reach import Named, a_chain, cancel_with, context, seconds
 
@@ -73,8 +79,8 @@ def test_a_height_counts_the_levels_beneath() -> None:
 
 
 def test_what_has_elapsed_is_counted_from_the_cancel() -> None:
-    modules = ["appinfra.runtime.core.reach", "appinfra.runtime.timeout"]
-    with FakeClock(modules=modules) as clock:
+    package = "appinfra.runtime.core.cancel"
+    with FakeClock(modules=[f"{package}.reach", f"{package}.timeout"]) as clock:
         top = cancel_with(Flat(5.0)).context(Named())
         clock.sleep(2.0)
         assert Reach.beneath(top).context(Named()).elapsed == pytest.approx(2.0)
@@ -158,7 +164,7 @@ def test_what_is_left_keeps_the_kill_timeout() -> None:
 
 def test_what_is_left_counts_from_when_it_is_sent() -> None:
     """Not from the cancel: the time that has passed would count twice."""
-    with FakeClock(modules=["appinfra.runtime.core.reach"]) as clock:
+    with FakeClock(modules=["appinfra.runtime.core.cancel.reach"]) as clock:
         ctx = context(Flat(5.0))
         clock.sleep(2.0)
         sent = left(ctx, 3.0)

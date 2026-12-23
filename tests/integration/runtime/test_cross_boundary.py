@@ -30,7 +30,16 @@ CHAN_HOOKS = frozenset({"_offer", "_feed", "_undeliverable"})
 
 # The modules of core/ that cross/ builds on
 TASK_MODEL = frozenset(
-    {"args", "callables", "delivery", "ends", "kind", "reach", "sent", "task"}
+    {
+        "args",
+        "callables",
+        "cancel.timeout",
+        "delivery",
+        "ends",
+        "kind",
+        "sent",
+        "task",
+    }
 )
 
 # controls.py's senders typed by direction: Crossing.send, _to_parent
@@ -71,7 +80,7 @@ def _reaches(module: str) -> bool:
     """True for an import, from cross/, of core/ beyond its task model."""
     if not module.startswith(CORE_NAME + ".") or module.startswith(CROSS_NAME):
         return False
-    return module.removeprefix(CORE_NAME + ".").split(".")[0] not in TASK_MODEL
+    return module.removeprefix(CORE_NAME + ".") not in TASK_MODEL
 
 
 def _package_of(path: Path) -> str:
@@ -116,6 +125,8 @@ def test_entering_is_told_by_module_and_name(
         (f"{CORE_NAME}.ends", False),
         (f"{CORE_NAME}.runtime", True),
         (f"{CORE_NAME}.tasks", True),
+        (f"{CORE_NAME}.cancel.timeout", False),
+        (f"{CORE_NAME}.cancel.node", True),
         (f"{CROSS_NAME}.controls", False),
         ("appinfra.runtime.chan", False),
     ],

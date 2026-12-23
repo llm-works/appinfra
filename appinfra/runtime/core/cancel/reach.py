@@ -12,8 +12,8 @@ import time
 from collections.abc import Iterable
 from typing import NamedTuple, Protocol
 
-from ..timeout import Reduced, TimeoutContext, TimeoutPolicy, policy_of
-from .kind import TaskKind
+from ..kind import TaskKind
+from .timeout import Reduced, TimeoutContext, TimeoutPolicy, policy_of
 
 
 class Reachable(Protocol):

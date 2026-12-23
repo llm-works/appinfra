@@ -65,6 +65,8 @@ class Handle(_Task):
 
     __slots__ = ("_shared", "_done", "_sent", "kind")
 
+    lost_elsewhere = True
+
     def __init__(
         self,
         shared: Handles,

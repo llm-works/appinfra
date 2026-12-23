@@ -22,13 +22,13 @@ from ..chan.chan import Pickled, unpickled
 from ..chan.link import describe
 from ..chan.stop import StopSignal
 from ..chan.waits import watched_by
+from ..core.cancel.timeout import TimeoutContext
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late, add_trace, log_unnoted, not_sent, trace_of
 from ..core.sent import InScope
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from ..timeout import TimeoutContext
 from .slot import Slot
 
 

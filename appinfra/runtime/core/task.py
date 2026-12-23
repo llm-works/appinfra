@@ -12,9 +12,7 @@ import contextlib
 import contextvars
 import enum
 import functools
-import math
 import threading
-import time
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Generator, Iterator
@@ -42,11 +40,11 @@ from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike
 from ..errors import StoppedError
-from ..timeout import TimeoutContext, TimeoutPolicy
 from . import calls
+from .cancel.node import Branch, Member
+from .cancel.reach import Reach
+from .cancel.timeout import TimeoutContext, TimeoutPolicy
 from .kind import TaskKind
-from .node import Branch, Node
-from .reach import Reach, left
 
 if TYPE_CHECKING:  # A cycle: a Scope holds tasks
     from ..scope import Scope
@@ -767,10 +765,11 @@ def _label(task_id: int, name: str | None) -> str:
     return label if name is None else f"{label}-{name}"
 
 
-class _Task(ABC):
+class _Task(Member, ABC):
     """One call of a function, run once, in a copy of the spawner's contextvars.
     Its stop is set when the call ends. A call ended by one of *stop_signals*
-    while its stop is set is a stop, not a failure."""
+    while its stop is set is a stop, not a failure. Where it is held, and what
+    has cancelled it, is Member's."""
 
     # Slots, not an instance dict: a runtime holds one of these per task
     __slots__ = (
@@ -798,12 +797,6 @@ class _Task(ABC):
         "on_accepted",
         "done_chan",
         "done_by",
-        "held_by",
-        "scopes",
-        "held_in",
-        "deadline",
-        "deadline_by",
-        "cancelled",
         "__weakref__",  # its context's _Running holds it weakly
     )
 
@@ -835,20 +828,6 @@ class _Task(ABC):
     lost_at: float
 
     done_chan: Chan[TaskDone] | None  # spawn()'s done Chan
-
-    # The tree's (node.py): the scope that holds it, None for the runtime; the
-    # scopes it owns; and the node that keeps it once it has ended while they
-    # hold something
-    held_by: Branch[Any] | None
-    scopes: dict[Branch, None] | None
-    held_in: Node[Any] | None
-    # The first cancel to reach it, and when it is killed if it still runs, in
-    # monotonic seconds; deadline_by, the deadline a cancel gave with that
-    # cancel, one value so a reader without the lock sees a matching pair.
-    # Written under the runtime's lock
-    cancelled: TimeoutContext | None
-    deadline: float
-    deadline_by: tuple[float, TimeoutContext] | None
 
     # The function it calls: None once its call has begun, _no_call once it
     # never will
@@ -893,8 +872,8 @@ class _Task(ABC):
         self.acceptance, self.on_accepted = self.accepted_at_spawn or None, None
         # Who sends the end instead: the loop (done_chan was full), or the main process
         self.done_by: Literal["loop", "main"] | None = None
-        self.done_chan = self.scopes = self.held_in = self.cancelled = None
-        self.deadline, self.deadline_by, self.held_by = math.inf, None, None
+        self.done_chan = None
+        super().__init__()  # the tree's
 
     def _take_call(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         """The function and its arguments, no longer held here."""
@@ -994,22 +973,6 @@ class _Task(ABC):
     def stop_with_runtime(self) -> None:
         """The runtime the task is on stops every task: cancel this one."""
         self.cancel()
-
-    def cancel_to_send(self) -> TimeoutContext | None:
-        """The cancel that reached the task, as cancel() sends it to the
-        process that runs it: the one whose deadline the task has, the first
-        if none gave one, with the seconds left to it; None if no cancel
-        reached it."""
-        # Before deadline_by, which _set_deadline() writes first: read None
-        # there, this deadline is no cancel's
-        deadline = self.deadline
-        if (by := self.deadline_by) is not None:
-            deadline, ctx = by
-        elif (first := self.cancelled) is not None:
-            ctx = first  # its deadline inf, or a kill's now
-        else:
-            return None
-        return left(ctx, deadline - time.monotonic())
 
     @abstractmethod
     def launch(self) -> None:

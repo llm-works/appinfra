@@ -33,19 +33,20 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
+from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutPolicy
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import STAGE_TIMEOUT
 from appinfra.runtime.core.task import _STARTING, _Task
-from appinfra.runtime.timeout import Flat, Reduced, TimeoutPolicy
 from appinfra.testing import FakeClock
 from tests.helpers.loop_clock import hold_clock, record_settles, settled
 from tests.helpers.reach import seconds
 from tests.helpers.runtime import local_config
 
-# Where stop() reads the clock: its budget, its waits, and rt-io's share
+# Where stop() reads the clock: its budget, the tasks' deadlines, its waits
 STOP_CLOCKS = [
     "appinfra.runtime.core.base",
+    "appinfra.runtime.core.cancel.tree",
     "appinfra.runtime.core.shutdown",
 ]
 
@@ -238,7 +239,7 @@ def _wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
 
 def _tracked(rt: Runtime, t: Task) -> bool:
     """True while the runtime holds *t*, for its stop(): until it ends."""
-    return t.id in rt._tasks  # Private: the tasks still running
+    return t.id in rt._tree._tasks  # Private: the tasks still running
 
 
 def _hold_loop(rt: Runtime) -> threading.Event:
@@ -2131,7 +2132,7 @@ class TestPastACancel:
         """It ended as it was given up on: it is not flagged, and nothing is logged."""
         t = rt.spawn(lambda: None)  # a plain function: on a thread
         assert t.join(5.0)
-        rt._lose(t._t)  # Private: the runtime's lose step
+        rt._tree.lose(t._t)  # Private: the runtime's lose step
         assert not t.lost
         rt.lg.warning.assert_not_called()
 
@@ -2218,7 +2219,7 @@ class TestCancelAndJoin:
         """As on a machine just booted, its real clock behind the fake one
         the runtime is on: the shutdown log times each stage on one clock."""
         ahead = time.monotonic() + 1000.0
-        with FakeClock(start=ahead, modules=["appinfra.runtime.core.base"]):
+        with FakeClock(start=ahead, modules=STOP_CLOCKS[:2]):
             assert rt.cancel().join(5.0)
 
     def test_the_ends_get_a_stage_of_their_own_after_the_tasks(
@@ -2227,7 +2228,7 @@ class TestCancelAndJoin:
         """The ends still on their way get STAGE_TIMEOUT from the tasks' end,
         though the tasks overran the cancel's timeout, and that of the stage
         before, which took none: there is no spawner to stop."""
-        fake_clock.patch("appinfra.runtime.core.base")
+        fake_clock.patch(*STOP_CLOCKS[:2])
         left: dict[str, float] = {}
 
         def tasks_ended(end_by: float) -> bool:
@@ -2377,7 +2378,7 @@ class TestTheRuntimesShutdown:
         assert fn.entered.wait(5.0)
         try:
             with monkeypatch.context() as patch:
-                patch.setattr(rt, "_arm", lambda at: None)  # Private: no timer
+                patch.setattr(rt._tree, "_arm", lambda at: None)  # Private: no timer
                 patch.setattr("appinfra.runtime.core.base.STAGE_TIMEOUT", 0.0)
                 rt.cancel(0)
                 assert rt._ended_by(t._t, math.inf)  # Private: join()'s wait
@@ -2441,7 +2442,7 @@ class TestTheRuntimesShutdown:
             t = rt.spawn(_swallows_until, entered, release)
             assert entered.wait(5.0)
             # Private: the kill's lose, on rt-io, never comes
-            monkeypatch.setattr(rt, "_unless_ended", MagicMock())
+            monkeypatch.setattr(rt._tree, "_unless_ended", MagicMock())
             assert rt.kill().join(5.0)
             assert t.lost
         finally:
@@ -2466,13 +2467,13 @@ class TestTheRuntimesShutdown:
             monkeypatch.setattr(rt, "_cancel_tree", marks)
             rt.cancel()
         else:
-            kill = rt._kill
+            kill = rt._tree._kill
 
             def kills(t: _Task) -> None:
                 woken.append(rt._end_asked.is_set())
                 kill(t)
 
-            monkeypatch.setattr(rt, "_kill", kills)
+            monkeypatch.setattr(rt._tree, "_kill", kills)
             rt.kill()
         assert woken == [False]
         assert rt._end_asked.is_set()

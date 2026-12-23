@@ -323,5 +323,6 @@ class TestFailedStart:
         assert name in str(raised.value)
         assert not server.is_running
         assert server.process is None
-        live = [t for t in rt._tasks.values() if t.name == name and not t.ended]
+        tasks = rt._tree._tasks.values()
+        live = [t for t in tasks if t.name == name and not t.ended]
         assert live == []  # Private: a run of it still in the runtime

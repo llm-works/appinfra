@@ -44,7 +44,7 @@ def drifting() -> Iterator[Runtime]:
 def _walked(rt: Runtime) -> list[_Task]:
     """What a walk of *rt*'s tree reaches, checked against its tasks by id."""
     with rt._lock:  # Private
-        walked, tasks = rt._node.walk(), list(rt._tasks.values())
+        walked, tasks = rt._tree._node.walk(), list(rt._tree._tasks.values())
     assert len(walked) == len(set(walked)), "a task reached twice"
     assert set(walked) == set(tasks)
     return walked
@@ -57,24 +57,24 @@ def _hold_until(release: threading.Event) -> None:
 def test_a_task_spawned_on_the_runtime_is_among_its_own(rt: Runtime) -> None:
     release = threading.Event()
     task = rt.spawn(_hold_until, release)
-    assert rt._node.tasks == {task.id: task._t}
+    assert rt._tree._node.tasks == {task.id: task._t}
     assert _walked(rt) == [task._t]
     release.set()
     task.wait(DUE)
-    assert rt._node.empty() and _walked(rt) == []
+    assert rt._tree._node.empty() and _walked(rt) == []
 
 
 def test_a_scope_of_the_runtime_holds_its_tasks_and_is_let_go(rt: Runtime) -> None:
     release = threading.Event()
     scope = Scope(rt)
     tasks = [rt.spawn(_hold_until, release, scope=scope) for _ in range(3)]
-    assert not rt._node.tasks
-    assert list(rt._node.scopes) == [scope]
+    assert not rt._tree._node.tasks
+    assert list(rt._tree._node.scopes) == [scope]
     assert list(scope._node.tasks) == [t.id for t in tasks]
     assert _walked(rt) == [t._t for t in tasks]
     release.set()
     assert scope.cancel().join(DUE)
-    assert rt._node.empty() and scope._node.held_by is None
+    assert rt._tree._node.empty() and scope._node.held_by is None
 
 
 def test_a_scope_of_a_task_is_held_by_that_task(rt: Runtime) -> None:
@@ -88,12 +88,12 @@ def test_a_scope_of_a_task_is_held_by_that_task(rt: Runtime) -> None:
 
     task = rt.spawn(owner)
     assert spawned.wait(DUE)
-    assert list(rt._node.tasks) == [task.id] and not rt._node.scopes
+    assert list(rt._tree._node.tasks) == [task.id] and not rt._tree._node.scopes
     assert task._t.scopes is not None and len(task._t.scopes) == 1
     assert _walked(rt) == [task._t, inner[0]._t]
     release.set()
     task.wait(DUE)
-    assert rt._node.empty()
+    assert rt._tree._node.empty()
 
 
 def test_a_task_spawned_through_this_task_is_a_peer_in_its_scope(rt: Runtime) -> None:
@@ -126,11 +126,11 @@ def test_a_scope_outlives_the_task_that_owns_it(rt: Runtime) -> None:
     task.wait(DUE)
     # Its end cancels what it left; until that ends, the tree still reaches it
     with rt._lock:  # Private: one snapshot of both
-        held = rt._tasks.get(left[0].id) is left[0]._t
-        assert (left[0]._t in rt._node.walk()) is held
+        held = rt._tree._tasks.get(left[0].id) is left[0]._t
+        assert (left[0]._t in rt._tree._node.walk()) is held
     release.set()
     assert left[0].join(DUE)
-    assert rt._node.empty()
+    assert rt._tree._node.empty()
 
 
 def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
@@ -138,14 +138,14 @@ def test_a_nested_scope_is_held_among_its_outer_scope(rt: Runtime) -> None:
     outer = Scope(rt)
     inner = Scope(outer)
     task = Pool(rt, 2).spawn(_hold_until, release, scope=inner)
-    assert list(rt._node.scopes) == [outer]
+    assert list(rt._tree._node.scopes) == [outer]
     assert list(outer._node.scopes) == [inner] and not outer._node.tasks
     assert list(inner._node.tasks) == [task.id]
     assert outer.task(task.id) is not None  # looked up there, as before
     assert _walked(rt) == [task._t]
     release.set()
     assert outer.cancel().join(DUE)
-    assert rt._node.empty()
+    assert rt._tree._node.empty()
 
 
 def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
@@ -155,7 +155,8 @@ def test_a_scope_takes_no_task_of_another_runtime(rt: Runtime) -> None:
     with Runtime(rt.lg, local_config()) as other:
         with pytest.raises(RuntimeError, match="another runtime"):
             other.spawn(_hold_until, release, scope=scope)
-        assert not other._tasks and other._node.empty()  # Private
+        tree = other._tree  # Private
+        assert not tree._tasks and tree._node.empty()
     assert list(scope._node.tasks) == [task.id]
     release.set()
     assert scope.cancel().join(DUE)
@@ -167,9 +168,9 @@ def test_a_join_refuses_a_tree_that_misses_a_task(rt: Runtime) -> None:
     release = threading.Event()
     task = rt.spawn(_hold_until, release)
     with rt._lock:  # Private: the tree loses the task, the table keeps it
-        rt._node.tasks.clear()
+        rt._tree._node.tasks.clear()
     with (
-        mock.patch.object(rt, "_lg") as lg,  # Private
+        mock.patch.object(rt._tree, "_lg") as lg,  # Private
         pytest.raises(AssertionError, match="tree"),
     ):
         rt.cancel(0).join(DUE)
@@ -184,8 +185,8 @@ def test_a_join_refuses_a_tree_that_reaches_a_task_twice(rt: Runtime) -> None:
     other = Scope(rt)
     with rt._lock:  # Private: the first in two nodes, the second in none
         other._node.tasks[twice.id] = twice._t
-        rt._node.scopes[other] = None
-        del rt._node.tasks[missed.id]
+        rt._tree._node.scopes[other] = None
+        del rt._tree._node.tasks[missed.id]
     with pytest.raises(AssertionError, match="tree"):
         rt.cancel(0).join(DUE)
     assert twice.lost and missed.lost
@@ -208,7 +209,7 @@ def _spawn_entered(runtime: Runtime, told: list[bool]) -> Task:
 def _lose_from_tree(runtime: Runtime) -> None:
     """Drift: the tree loses its tasks, the runtime's table keeps them."""
     with runtime._lock:  # Private
-        runtime._node.tasks.clear()
+        runtime._tree._node.tasks.clear()
 
 
 def test_a_shutdown_stops_what_the_tree_misses_then_refuses_it(

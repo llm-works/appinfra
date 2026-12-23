@@ -19,16 +19,16 @@ from ..chan.proxy import homed_elsewhere
 from ..chan.stop import StopSignal
 from ..config import Config
 from ..errors import NotRunningError
-from ..timeout import Reduced, TimeoutContext, TimeoutPolicy
 from ..waits import _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
-from .base import Marked, _Runtime, stop_policy
+from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
+from .cancel.reach import Reach
+from .cancel.timeout import Reduced, TimeoutContext, TimeoutPolicy
+from .cancel.tree import stop_policy
 from .cross import Handles, Joined, Packed, RemoteTask, packed
 from .ids import TaskIds
 from .kind import TaskKind
-from .node import Found, find, find_from, without
-from .reach import Reach
 from .sent import InScope
 from .task import Binding, H, Target, Task, TaskDone, _spawned_as, _Task
 
@@ -124,7 +124,7 @@ class _InChildRuntime(_Runtime):
         self._io = io
         self._ids = ids
         self._started_runtime = True
-        self._handles = Handles(lg, io, self._end_hook, self._lose)
+        self._handles = Handles(lg, io, self._end_hook, self._tree.lose)
 
     def _spawn_for(
         self,
@@ -298,48 +298,23 @@ class _InChildRuntime(_Runtime):
             return super()._task_for(*call, binding)
         return RemoteTask.of(self._handles, task_id, stop, name, fn, target, derive_lg)
 
-    def _kill(self, t: _Task) -> None:
-        """_Runtime._kill(); a remote task is killed, and lost, by the main
-        runtime. One still pending is discarded here, without waiting for a
-        slot: none was sent."""
-        if self._end_pending([t]):
-            return
-        if isinstance(t, RemoteTask):  # how it runs there is not known here
-            t.hard_stop()
-        else:
-            super()._kill(t)
-
     def cancel_tasks(self, ctx: TimeoutContext | None) -> None:
         """The process task was stopped: stop every task of this runtime. With
         *ctx*, the cancel that reached it, each is marked and given its
-        deadline first (_beneath_call()), and one spawned later is too."""
-        if ctx is not None and self._told is None:  # the first is kept
-            self._told = ctx  # before the walk: none missed
+        deadline first, and one spawned later is too."""
         if ctx is None:
-            with self._lock:
-                marked = Marked(self._walk(), None)
-        else:
-            marked = self._marked(functools.partial(self._beneath_call, ctx))
-        self._stop_each(marked)
+            self._tree.stop_unmarked()
+            return
+        if self._told is None:  # the first is kept
+            self._told = ctx  # before the walk: none missed
+        self._tree.stop_beneath(self._call, ctx)
 
     def _cancel_late(self, t: _Task) -> None:
         """*t* was spawned once the process task was told to stop: cancel it
-        as that cancel would have reached it (_beneath_call())."""
+        as that cancel would have reached it (Tree.stop_beneath())."""
         if (ctx := self._told) is None:  # the link's end: it starts stopped
             return
-        self._cancel_below(t, ctx if t.id == self._call else Reach.beneath(ctx))
-
-    def _beneath_call(self, ctx: TimeoutContext) -> Found[_Task]:
-        """Under the lock: each task here as the process task's cancel reaches
-        it: the call, if held here, as *ctx*, whatever it runs as; every other
-        task beneath it, a level down: those of its scopes and the rest of the
-        tree alike."""
-        call = self._tasks.get(self._call)
-        rest = find([without(self._node, call)], Reach.beneath(ctx))
-        if call is None:
-            return rest
-        found = find_from(call, ctx)
-        return Found(found.tasks + rest.tasks, found.nodes + rest.nodes)
+        self._tree.cancel(t, ctx if t.id == self._call else Reach.beneath(ctx))
 
 
 class _ChildRuntime:
@@ -362,7 +337,7 @@ class _ChildRuntime:
 
     @functools.cached_property
     def _stop_policy(self) -> Reduced:
-        """_Runtime._stop_policy, without making the runtime."""
+        """What a cancel() without a timeout is given, as Tree.default."""
         return stop_policy(self._config)
 
     def _new_cancel(self, timeout: float | TimeoutPolicy | None) -> Reach:

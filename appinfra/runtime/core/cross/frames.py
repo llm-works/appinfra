@@ -16,7 +16,7 @@ import threading
 from dataclasses import dataclass
 from typing import Protocol
 
-from ...timeout import TimeoutContext
+from ..cancel.timeout import TimeoutContext
 
 
 @dataclass(frozen=True, slots=True)

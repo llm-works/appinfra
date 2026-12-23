@@ -40,7 +40,6 @@ from .args import _task_target
 from .base import _Runtime
 from .child import _ChildRuntime, sched_refused
 from .cross import JOIN, SPAWN, Answer, Ask, Handles, Join, JoinedTask, serve
-from .node import Node
 from .process import _ProcessTask
 from .sent import InScope
 from .task import Binding, SpawnsFor, Target, Task, TaskDone, _Task
@@ -143,7 +142,7 @@ class Runtime(_Runtime):
             self._io_ended(io)  # ended already
         self._io = io
         self._peers = Peers(self._lg, io, MAIN)
-        self._handles = Handles(self._lg, io, self._end_hook, self._lose)
+        self._handles = Handles(self._lg, io, self._end_hook, self._tree.lose)
         # Before spawns are taken: one with SCHED is refused until the spawner is set
         self._making = self._make_spawner is not None
         self._started_runtime = True
@@ -162,18 +161,15 @@ class Runtime(_Runtime):
         self._making = False
 
     def _take_spawner(self, made: Scheduler) -> None:
-        """Take *made* as the spawner: move its task, and the workers it has
-        started by now, to the tree of those ended last."""
-        with self._lock:  # _root_of() then puts each worker started later there
+        """Take *made* as the spawner: its task, and the workers it has started
+        by now, are ended last."""
+        with self._lock:  # _ends_last() then says so of each worker started later
             self._spawner = made
-            tasks = self._node.tasks
-            for t in [t for t in tasks.values() if t is made._t or t.binding() is made]:
-                self._system.tasks[t.id] = tasks.pop(t.id)
+            self._tree.keep_last(lambda t: t is made._t or t.binding() is made)
 
-    def _root_of(self, binding: Binding) -> Node[_Task]:
-        """_Runtime._root_of(): a worker of its spawner is ended last."""
-        is_worker = self._spawner is not None and binding is self._spawner
-        return self._system if is_worker else self._node
+    def _ends_last(self, binding: Binding) -> bool:
+        """_Runtime._ends_last(): a worker of its spawner is."""
+        return self._spawner is not None and binding is self._spawner
 
     def _checked(self, made: object) -> Scheduler:
         """*made*, what the spawner function returned, if it is a Scheduler of
@@ -370,7 +366,7 @@ class Runtime(_Runtime):
         if asker is None:
             return starter if isinstance(starter, Scope) else None
         with self._lock:
-            t = self._tasks.get(asker)
+            t = self._tree.get(asker)
         scope = None if t is None else t.binding()
         if not isinstance(scope, Scope):
             raise RuntimeError(f"task {asker} has ended: its scope takes no more of it")
@@ -416,13 +412,6 @@ class Runtime(_Runtime):
         # child does not send it instead: the main process is its one sender
         with contextlib.suppress(NotRunningError):
             self._admit(make, request.key, request.done, self)
-
-    def _kill(self, t: _Task) -> None:
-        """_Runtime._kill(); a task of a child's is killed, and lost, there."""
-        if isinstance(t, JoinedTask):
-            t.hard_stop()
-        else:
-            super()._kill(t)
 
     def _on_close(self) -> None:
         """join() has begun to close the runtime: unregister the end at exit."""
