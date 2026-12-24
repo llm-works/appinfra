@@ -346,7 +346,7 @@ class Book:
         policy = run.launch.restart
         if policy is None or self._stopping or run.refused or run.removed:
             return None
-        # What setup() raised, or run()
+        # A SetupError, its own or that of a service it ran, stands for its cause
         raised = error.__cause__ if isinstance(error, SetupError) else error
         if run.stopped or isinstance(raised, (StoppedError, TaskLostError)):
             return None

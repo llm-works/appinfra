@@ -10,7 +10,7 @@ import contextvars
 import functools
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -212,6 +212,28 @@ def test_a_failed_finalize_is_logged_once_stopped_too(
     assert task.join(DUE)
     assert task.state is state
     assert recv_all(steps, 2) == ["finalize", "finalize failed: not closed"]
+
+
+class _PlainFinalize(AsyncProbe):
+    """AsyncProbe whose finalize() is a plain function, and blocks."""
+
+    def finalize(self) -> None:  # type: ignore[override]
+        # In a worker, refused on an event loop's thread
+        self._steps.send("finalize", timeout=DUE)
+
+
+@pytest.mark.parametrize("target", list(Target))
+def test_a_plain_finalize_of_an_async_service_runs_off_the_loop(
+    services: Services, target: Target
+) -> None:
+    steps: Chan[str] = Chan(None)
+    lg = cast(Logger, _Tells(steps))
+    task = services.spawn(_PlainFinalize(lg, "svc", steps, value=1), target=target)
+    assert recv_all(steps, 2) == ["setup", "run"]
+    task.cancel()
+    assert task.join(DUE)
+    assert steps.recv(timeout=DUE) == "finalize"
+    assert len(steps) == 0  # no warning
 
 
 @pytest.mark.parametrize("target", list(Target))

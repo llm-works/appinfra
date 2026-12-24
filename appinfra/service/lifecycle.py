@@ -21,7 +21,7 @@ from ..runtime import (
     sync_lane,
     this_task,
 )
-from .base import AsyncService, Service
+from .base import Service
 from .errors import SetupError
 from .messages import Failed, Message, Readiness, Ready, Stopped
 
@@ -91,8 +91,13 @@ async def run(
 
 async def _finalize(service: Service, steps: Steps) -> None:
     """Call finalize(), through the cancel that stopped the service."""
-    with _finalizing(service):
-        await this_task().call(steps(_finalizer(service)), uninterrupted=True)
+
+    async def finalize() -> None:
+        # Logged in here: the call of this one raises that cancel in its place
+        with _finalizing(service):
+            await this_task().call(steps(service.finalize))
+
+    await this_task().call(finalize, uninterrupted=True)
 
 
 def _skip_finalize(service: Service) -> None:
@@ -153,24 +158,6 @@ def _started(service: Service) -> None:
         raise StoppedError()
     if not service.announces_ready:
         service.ready()
-
-
-def _finalizer(service: Service) -> Step:
-    """finalize(), its failure logged within its call: one that raises the
-    cancel that stopped the service drops it."""
-    if isinstance(service, AsyncService):
-
-        async def afinalize() -> None:
-            with _finalizing(service):
-                await service.finalize()
-
-        return afinalize
-
-    def finalize() -> None:
-        with _finalizing(service):
-            service.finalize()
-
-    return finalize
 
 
 @contextlib.contextmanager

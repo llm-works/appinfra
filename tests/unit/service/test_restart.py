@@ -108,9 +108,10 @@ class TestRestart:
             (None, "always", True),
             (StoppedError(), "always", False),
             (TaskLostError("lost"), "always", False),
-            # Raised by setup()
+            # Raised by setup(), its own or that of a service it ran
             (SetupError.of("svc", StoppedError()), "always", False),
             (SetupError.of("svc", TaskLostError("lost")), "always", False),
+            (SetupError.of("inner", TaskLostError("lost")), "always", False),
             (SetupError.of("svc", OSError()), "failure", True),
         ],
     )

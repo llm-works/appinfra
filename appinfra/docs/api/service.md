@@ -396,10 +396,11 @@ attribute, used when `spawn()` is given none.
 
 A run that ended with its stop set (its own `cancel()`, `remove()`, or the `Services`' stop),
 however it ended, that was refused, or whose task was lost is not run again. Nor is one that
-failed with the `StoppedError` or `TaskLostError` of a task it waited on, in `setup()` or `run()`.
-While a restart is due, the services waiting on the name keep waiting; once none is left, they
-fail with `DependencyError` caused by how the last run ended, and `wait_ready(name)` raises
-`NotReadyError`. Services already running are left as they are.
+failed with the `StoppedError` or `TaskLostError` of a task it waited on, or with a `SetupError`
+caused by one, its own or that of a service it ran. While a restart is due, the services waiting
+on the name keep waiting; once none is left, they fail with `DependencyError` caused by how the
+last run ended, and `wait_ready(name)` raises `NotReadyError`. Services already running are left
+as they are.
 
 ## Configuration
 
