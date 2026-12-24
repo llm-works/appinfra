@@ -1,44 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The stop of a Services at scale: the work per end its book takes stays
-bounded as the services grow, each finalizing after those depending on it."""
+"""The stop of a Services at scale: the work per service, for the order a
+cancel gives them and as each ends, stays bounded as they grow."""
 
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from appinfra.runtime import TaskDone
 from appinfra.service.book import Book
-from appinfra.service.messages import Finalizing, Ready
-from tests.helpers.book import Run, told
+from appinfra.service.messages import Ready
+from tests.helpers.book import Run, cancel, told
 from tests.helpers.perf import times_under
 
-# Services stopped: enough that work per end growing with them shows
+# Services stopped: enough that work per service growing with them shows
 SERVICES = 20_000
-# Seconds the stop may take: a few tenths with work per end bounded, near
-# a minute with work per end growing with the services
+# Seconds the stop may take: a few tenths with work per service bounded, near
+# a minute with work per service growing with them
 CEILING = 3.0
-
-
-class Reply:
-    """A run's wait to finalize, as the book answers it."""
-
-    def __init__(self) -> None:
-        self.answered = False
-
-    def answer(self, value: None) -> None:
-        self.answered = True
 
 
 class Scope:
     """The tasks still alive, by id."""
 
     def __init__(self) -> None:
-        self.alive = dict.fromkeys(range(1, SERVICES + 1), MagicMock())
+        ids = range(1, SERVICES + 1)
+        self.alive = {task_id: SimpleNamespace(id=task_id) for task_id in ids}
 
-    def task(self, task_id: int) -> MagicMock | None:
+    def task(self, task_id: int) -> SimpleNamespace | None:
         return self.alive.get(task_id)
 
 
@@ -55,18 +47,14 @@ def book_of(scope: Scope) -> Book:
 
 
 def stop_time() -> tuple[float]:
-    """Seconds the book takes over the stop of SERVICES runs, all but one
-    depending on the first."""
+    """Seconds the stop of SERVICES runs takes, all but one depending on the
+    first, without the runtime's own part."""
     scope = Scope()
     book = book_of(scope)
     began = time.perf_counter()
-    book.stop_restarts()
-    replies = {task_id: Reply() for task_id in scope.alive}
-    for task_id, reply in replies.items():
-        book.finalizing(Finalizing(task_id, reply))  # type: ignore[arg-type]
-    assert not replies[1].answered  # the others depend on it
+    came = cancel(book, scope)
+    assert len(came.held) == SERVICES and len(came.told) == SERVICES - 1
     for task_id in range(SERVICES, 0, -1):
-        assert replies[task_id].answered
         del scope.alive[task_id]
         book.ended(TaskDone(task_id, f"svc-{task_id}", None, None))
     took = time.perf_counter() - began
@@ -74,7 +62,7 @@ def stop_time() -> tuple[float]:
     return (took,)
 
 
-def test_the_stop_takes_bounded_work_per_end() -> None:
+def test_the_stop_takes_bounded_work_per_service() -> None:
     (took,) = times_under(CEILING, stop_time)
     print(f"\nstop of {SERVICES:,} services: {took:.2f}s")
     assert took < CEILING, f"{took:.1f}s for {SERVICES:,} services"

@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""What a Services' manager keeps: names, dependencies and start deadlines,
-on a fake clock; and the package's public API."""
+"""What a Services' manager keeps, names and dependencies, and the order a
+cancel gets from it; and the package's public API."""
 
 from __future__ import annotations
 
 import gc
-from typing import Any
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, ChanReply, StopSignal, TaskDone
+from appinfra.runtime import Chan, TaskDone
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -18,13 +21,8 @@ from appinfra.service import (
 )
 from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
-from appinfra.service.messages import (
-    Finalizing,
-    Message,
-    Ready,
-    Remove,
-)
-from tests.helpers.book import FakeScope, Run, ready, spawn, told
+from appinfra.service.messages import Message, Ready
+from tests.helpers.book import FakeScope, Run, cancel, ready, spawn, told
 
 
 class TestNames:
@@ -117,7 +115,7 @@ class TestLoop:
         scope.spawned(3)
         successor = Run()
         inbox.send(told(3, "db", (), successor))
-        _take(book, done, inbox, StopSignal())  # the end, chosen first by select
+        _take(book, done, inbox)  # the end, chosen first by select
         assert api.refusal is None
         ready(book, 3, successor)
         assert api.let_go
@@ -131,7 +129,7 @@ class TestLoop:
         db.ready.settle(None)
         inbox.send(Ready(1))
         scope.spawned(3)
-        _take(book, scope.end(3), inbox, StopSignal())  # another task's end
+        _take(book, scope.end(3), inbox)  # another task's end
         assert api.let_go
 
 
@@ -302,7 +300,7 @@ class TestCycle:
         assert isinstance(run.refusal, DependencyCycleError)
         assert run.refusal.cycle == ["a", "a"]
 
-    def test_a_cycle_through_a_run_whose_end_is_not_taken_is_refused(
+    def test_one_that_has_ended_closes_no_cycle(
         self, book: Book, scope: FakeScope
     ) -> None:
         ready(book, 1, spawn(book, scope, 1, name="x"))
@@ -311,8 +309,8 @@ class TestCycle:
         book.ended(scope.end(1))
         scope.end(2)  # ended; its TaskDone not taken yet
         x = spawn(book, scope, 4, name="x", depends_on=("a",))
-        assert isinstance(x.refusal, DependencyCycleError)
-        assert x.refusal.cycle == ["x", "a", "d", "x"]
+        assert x.refusal is None and x.let_go
+        assert cancel(book, scope).held == {3: [], 4: [3]}
 
     def test_a_shared_dependency_is_no_cycle(
         self, book: Book, scope: FakeScope
@@ -323,142 +321,65 @@ class TestCycle:
         assert b.refusal is None and not b.go.is_settled()  # held, not refused
 
 
-def ending(book: Book, task_id: int) -> ChanReply[None]:
-    """The run of *task_id* left its run() on its stop: the reply it waits on."""
-    reply: ChanReply[None] = ChanReply()
-    book.finalizing(Finalizing(task_id, reply))
-    return reply
-
-
-def answered(reply: ChanReply[None]) -> bool:
-    try:
-        reply.wait(0)
-    except TimeoutError:
-        return False
-    return True
-
-
-class StopsAsDrained:
-    """An inbox holding one message, whose stop is set as it is drained: as
-    a cancel landing after the manager checked its stop."""
-
-    def __init__(self, stop: StopSignal, msg: Message) -> None:
-        self._stop, self._left = stop, [msg]
-
-    def recv(self, timeout: float) -> Message:
-        if not self._left:
-            raise TimeoutError
-        self._stop.set()
-        return self._left.pop()
-
-
-class TestEnding:
+class TestCancel:
     def tiers(self, book: Book, scope: FakeScope) -> None:
         """db (1), api (2) on db, web (3) on api and db: all ready."""
         ready(book, 1, spawn(book, scope, 1, name="db"))
         ready(book, 2, spawn(book, scope, 2, name="api", depends_on=("db",)))
         ready(book, 3, spawn(book, scope, 3, name="web", depends_on=("api", "db")))
 
-    def test_while_the_services_run_one_stopped_finalizes_at_once(
+    def test_each_is_held_below_those_it_depends_on(
         self, book: Book, scope: FakeScope
     ) -> None:
         self.tiers(book, scope)
-        assert answered(ending(book, 1))  # cancelled alone: those on it run on
+        came = cancel(book, scope)
+        assert came.held == {1: [], 2: [1], 3: [2, 1]}
+        assert came.told == [3]  # the one none depends on
 
-    def test_at_a_stop_each_finalizes_after_those_depending_on_it(
+    def test_one_in_no_dependency_is_not_held(
         self, book: Book, scope: FakeScope
     ) -> None:
+        """Told with all others not held; one waiting for a name not spawned too."""
         self.tiers(book, scope)
-        book.stop_restarts()
-        db, api, web = ending(book, 1), ending(book, 2), ending(book, 3)
-        assert answered(web) and not answered(api) and not answered(db)
-        book.ended(scope.end(3))
-        assert answered(api) and not answered(db)
+        spawn(book, scope, 4, name="alone")
+        spawn(book, scope, 5, name="waits", depends_on=("absent",))
+        assert sorted(cancel(book, scope).held) == [1, 2, 3]
+
+    def test_one_that_has_ended_orders_none(self, book: Book, scope: FakeScope) -> None:
+        self.tiers(book, scope)
         book.ended(scope.end(2))
-        assert answered(db)
-        book.ended(scope.end(1))
+        assert cancel(book, scope).held == {1: [], 3: [1]}
+        scope.end(1)  # its TaskDone not taken yet
+        assert cancel(book, scope).held == {}
+
+    def test_a_run_spawned_once_a_cancel_came_is_not_taken(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        cancel(book, scope)
+        assert not spawn(book, scope, 1).go.is_settled()
         assert not book.running()
 
-    def test_one_asking_once_those_on_it_have_ended_finalizes_at_once(
-        self, book: Book, scope: FakeScope
+    def test_a_run_is_not_taken_if_a_cancel_comes_meanwhile(
+        self, book: Book, scope: FakeScope, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        self.tiers(book, scope)
-        book.stop_restarts()
-        book.ended(scope.end(3))
-        book.ended(scope.end(2))
-        assert answered(ending(book, 1))
+        """Between the manager's look at the task and the run it takes."""
 
-    def test_one_held_at_the_stop_is_waited_for_until_its_end(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        spawn(book, scope, 1, name="db")  # never ready: api is held
-        spawn(book, scope, 2, name="api", depends_on=("db",))
-        book.stop_restarts()
-        db = ending(book, 1)
-        assert not answered(db)
-        book.ended(scope.end(2))  # its gate stopped it
-        assert answered(db)
+        def looked_up(task_id: int) -> MagicMock | None:
+            cancel(book, SimpleNamespace(task=scope.tasks.get))
+            return scope.tasks.get(task_id)
 
-    def test_one_ending_before_those_on_it_still_finalizes(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        """Lost with them, its end taken first: it does not wait for good."""
-        self.tiers(book, scope)
-        book.stop_restarts()
-        db, api = ending(book, 1), ending(book, 2)
-        book.ended(scope.end(1))
-        assert answered(db)
-        book.ended(scope.end(2))
-        assert answered(api)
-
-    def test_one_removed_before_the_stop_waits_for_none_on_it(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        """Cut loose from them by its removal: its own cancel's time is its own."""
-        self.tiers(book, scope)
-        removed: ChanReply[Any] = ChanReply()
-        book.remove(Remove("db", 2.0, removed))
-        book.stop_restarts()
-        assert answered(ending(book, 1))
-        assert not answered(ending(book, 2))  # api: web runs on
-
-    def test_one_removed_while_held_finalizes_at_once(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        self.tiers(book, scope)
-        book.stop_restarts()
-        db = ending(book, 1)
-        assert not answered(db)
-        book.remove(Remove("db", 2.0, ChanReply()))
-        assert answered(db)
-
-    def test_one_asking_as_the_stop_lands_mid_drain_is_held(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        """The stop set after the manager last looked: looked at again per message."""
-        self.tiers(book, scope)
-        stop = StopSignal()
-        db: ChanReply[None] = ChanReply()
-        inbox = StopsAsDrained(stop, Finalizing(1, db))
-        scope.spawned(4)
-        _take(book, scope.end(4), inbox, stop)  # type: ignore[arg-type]
-        assert not answered(db)
-
-    def test_a_manager_closing_lets_those_waiting_finalize(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        self.tiers(book, scope)
-        book.stop_restarts()
-        db = ending(book, 1)
-        book.closed()
-        assert answered(db)
-
-    def test_a_run_spawned_as_the_services_stop_is_not_taken(
-        self, book: Book, scope: FakeScope
-    ) -> None:
-        book.stop_restarts()
-        spawn(book, scope, 1)
+        monkeypatch.setattr(scope, "task", looked_up)
+        assert not spawn(book, scope, 1).go.is_settled()
         assert not book.running()
+
+    def test_one_waiting_starts_no_more_once_a_cancel_came(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        db = spawn(book, scope, 1, name="db")
+        api = spawn(book, scope, 2, name="api", depends_on=("db",))
+        cancel(book, scope)
+        ready(book, 1, db)
+        assert not api.go.is_settled()  # its stop ends it
 
 
 def test_the_package_exports_its_api() -> None:

@@ -834,8 +834,8 @@ rt.cancel(10.0).join()  # each task ended: by itself, by its hard stop, or lost
 A terminal's Ctrl-C reaches the main process alone: each child process leads a process group of
 its own (see [Processes](#processes)). It raises `KeyboardInterrupt` there, and leaving the
 `with Runtime(lg) as rt:` block stops every task in order, as `cancel()` does, each child told
-over its link. A service of `appinfra.service` finalizes after the services depending on it,
-wherever each runs.
+over its link. A service of `appinfra.service` is stopped once the services depending on it have
+ended, wherever each runs.
 
 A second Ctrl-C while that stop runs kills what still runs, as `kill()` does, logs the tasks it
 kills, and the `KeyboardInterrupt` goes on: the block is left within the largest `kill_timeout`

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""A service's depends_on: it starts once those it names are ready,
-finalizes before them, and a cycle is refused."""
+"""A service's depends_on: it starts once those it names are ready, ends
+before them (test_stop_order.py has more), and a cycle is refused."""
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Iterator
 
 import pytest
@@ -152,50 +151,3 @@ def test_one_waiting_at_the_stop_ends_without_its_setup(
         api.wait_ready(DUE)
     assert isinstance(raised.value.__cause__, StoppedError)
     assert len(steps) == 0
-
-
-class Held(Tier):
-    """Tier that reports "<name> stopped" at its stop, then runs until *held* is set."""
-
-    def __init__(
-        self,
-        lg: Logger,
-        name: str,
-        steps: Chan[str],
-        held: threading.Event,
-        depends_on: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__(lg, name, steps, depends_on)
-        self._held = held
-
-    def run(self) -> None:
-        super().run()
-        self._steps.send(f"{self._name} stopped", timeout=DUE)
-        self._held.wait(DUE)
-
-
-def recv_until(steps: Chan[str], seen: list[str], suffix: str, count: int) -> None:
-    """Take from *steps* into *seen* until *count* of them end with *suffix*."""
-    while sum(step.endswith(suffix) for step in seen) < count:
-        seen.append(steps.recv(timeout=DUE))
-
-
-def test_a_runtime_stop_ends_each_after_those_depending_on_it(lg: Logger) -> None:
-    steps: Chan[str] = Chan(None)
-    held, free = threading.Event(), threading.Event()
-    free.set()
-    seen: list[str] = []
-    with Runtime(lg) as rt:
-        services = Services.start(rt, Config(target=Target.LOCAL))
-        web = services.spawn(Held(lg, "web", steps, held, depends_on=("api", "db")))
-        services.spawn(Held(lg, "api", steps, free, depends_on=("db",)))
-        services.spawn(Held(lg, "db", steps, free))
-        web.wait_ready(DUE)
-        recv_all(steps, 6)
-        rt.cancel(DUE)
-        # api and db are past their run() while web still runs
-        recv_until(steps, seen, "stopped", 3)
-        held.set()
-        recv_until(steps, seen, "finalize", 3)
-    ended = [step for step in seen if step.endswith("finalize")]
-    assert ended == ["web finalize", "api finalize", "db finalize"]

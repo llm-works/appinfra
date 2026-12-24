@@ -8,19 +8,27 @@ a file in *markers*: ``in order``, or the dependents not yet finalized."""
 
 from __future__ import annotations
 
+import contextlib
 import sys
-import time
 from pathlib import Path
 
 from appinfra.app import App, AppBuilder
+from appinfra.runtime import (
+    Chan,
+    ChanReply,
+    Runtime,
+    Scheduler,
+    SchedulerPolicy,
+    StoppedError,
+    Target,
+)
 from appinfra.runtime import Config as RuntimeConfig
-from appinfra.runtime import Runtime, Scheduler, SchedulerPolicy, Target
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import ScheduledService, Service, Services
 
 DEPENDENTS = {"db": ("api", "indexer"), "api": ("web",), "indexer": ("web",)}
 
-# Seconds web waits for api to leave run(); reached only if api never does
+# Seconds web waits for api's answer; reached only if none comes
 DUE = 30.0
 
 
@@ -47,28 +55,39 @@ class Worker(Service):
         return self._name
 
     def run(self) -> None:
-        """Wait for the stop, and mark leaving."""
-        try:
-            self.stopping.wait()
-        finally:
-            (self._markers / f"left-{self._name}").touch()
+        """Wait for the stop."""
+        self.stopping.wait()
 
     def finalize(self) -> None:
         """Mark the end."""
         finalized(self._markers, self._name)
 
 
+class Api(Worker):
+    """The middle service: answers web until it is stopped."""
+
+    def __init__(self, markers: Path, asked: Chan[ChanReply[None]]) -> None:
+        super().__init__(markers, "api", Target.ISOLATED, ("db",))
+        self._asked = asked
+
+    def run(self) -> None:
+        """Answer each on the Chan until the stop."""
+        with contextlib.suppress(StoppedError):
+            while True:
+                self._asked.recv(stop=self.stopping).answer(None)
+
+
 class Web(Worker):
-    """The front service: finalizes only once api has left run(), the moment
-    api would finalize if nothing held it back."""
+    """The front service: finalizes only with an answer from api, which one
+    stopped along with it would not give."""
+
+    def __init__(self, markers: Path, asked: Chan[ChanReply[None]]) -> None:
+        super().__init__(markers, "web", Target.LOCAL, ("api", "indexer"))
+        self._asked = asked
 
     def finalize(self) -> None:
-        """Wait for api to leave run(), then mark the end."""
-        deadline = time.monotonic() + DUE
-        while not (self._markers / "left-api").exists():
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.01)
+        """Ask api, then mark the end."""
+        self._asked.call(lambda reply: reply, DUE)
         super().finalize()
 
 
@@ -109,10 +128,11 @@ class OrderedApp(App):
         spawner = lambda rt: Scheduler(rt, SchedulerPolicy(max_workers=1))  # noqa: E731
         with Runtime(self.lg, RuntimeConfig(stop_timeout=60.0), spawner=spawner) as rt:
             services = Services.start(rt, ServicesConfig())
+            asked: Chan[ChanReply[None]] = Chan(None)
             services.spawn(Worker(markers, "db", Target.ISOLATED, ()))
             services.spawn(Indexer(markers))
-            services.spawn(Worker(markers, "api", Target.ISOLATED, ("db",)))
-            services.spawn(Web(markers, "web", Target.LOCAL, ("api", "indexer")))
+            services.spawn(Api(markers, asked))
+            services.spawn(Web(markers, asked))
             services.wait_ready("web")
             print("up", flush=True)
             services.join()

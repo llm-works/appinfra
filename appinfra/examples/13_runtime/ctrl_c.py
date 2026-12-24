@@ -19,9 +19,10 @@ Five services in a dependency graph, one in each place a service can run:
 
 Press Ctrl-C at any time, during the start too. The terminal sends it to this
 process alone: the child processes lead process groups of their own. Leaving
-the ``with Runtime`` block stops every service, and each finalizes after the
-services depending on it, wherever it runs: web first, db last. web takes 3 s
-to drain: press Ctrl-C again meanwhile, and what still runs is killed.
+the ``with Runtime`` block stops every service, each once the services depending
+on it have ended, wherever it runs: web first, db last. web takes 3 s to drain,
+the others still serving: press Ctrl-C again meanwhile, and what still runs is
+killed.
 
     python ctrl_c.py                    # press Ctrl-C yourself
     python ctrl_c.py --auto 3           # Ctrl-C after 3 s, as a terminal sends it
@@ -191,8 +192,9 @@ def main() -> int:
     """Start the services, and run until Ctrl-C has stopped them."""
     args = _parse()
     lg = LoggerFactory.create_root(LogConfig.from_params(level=args.log_level))
-    # Room for web's drain in the ordered stop: the services get most of it
-    config = RuntimeConfig(stop_timeout=10.0)
+    # Room for web's drain: the first to stop, it has 4.2 s of these, and those
+    # it depends on the rest
+    config = RuntimeConfig(stop_timeout=15.0)
     if args.auto is not None:
         _interrupt_later(args.auto, args.twice)
     else:

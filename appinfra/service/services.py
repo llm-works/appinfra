@@ -33,11 +33,13 @@ from ..runtime import (
     this_task,
 )
 from .base import Service
+from .book import Book
 from .config import Config
 from .errors import NotReadyError
 from .manager import manage
 from .messages import Current, Forget, Launch, Message, Readiness, Remove, Spawned
 from .restart import RestartPolicy
+from .scope import ServicesScope
 from .task import ServiceTask, spawn
 
 T = TypeVar("T")
@@ -46,8 +48,8 @@ T = TypeVar("T")
 class Services(Task):
     """A set of services, and the task that supervises them: their starts in
     dependency order, readiness, restarts and stop. The services run in a
-    scope of its own: cancel(), or a stop of the runtime, reaches them as it
-    does any task's, and each finalizes after the services depending on it.
+    scope of its own: cancel(), or a stop of the runtime, stops each once the
+    services depending on it have ended.
 
     Example (*rt* built with ``spawner=``, for the default SCHED target):
         services = Services.start(rt, Config())
@@ -329,17 +331,18 @@ def _manage(
 ) -> None:
     """The manager task's function: *spawner* spawns the services, as it did
     the manager, in a scope of its own, so a cancel that reaches it reaches
-    them."""
+    them, in their order."""
     me = this_task()
     thread.append(threading.get_ident())
-    with Scope(me, task_type=ServiceTask) as services:
-        up.settle(services)
+    with ServicesScope(me, task_type=ServiceTask) as services:
 
         def respawn(launch: Launch) -> Spawned:
             """Spawn the next run of *launch*'s service."""
             return _launch(spawner, services, inbox, ends, launch)[1]
 
+        services.book = Book(me.lg, services, respawn)
+        up.settle(services)
         try:
-            manage(me.lg, inbox, ends, services, me.stop, respawn)
+            manage(services.book, inbox, ends, me.stop)
         finally:
             thread.clear()  # the id is another thread's once this one has ended
