@@ -95,6 +95,7 @@ class Scope(Branch[T], Generic[T]):
         """
         self._on, self._outer_scope = _place_of(owner)
         self._owner = owner if isinstance(owner, TaskContext) else None
+        self._owned = self._owner is not None
         self._task_type = _checked(task_type)
         # _in_scope()'s, once made; for one made in a child, what that one sent
         self._view: InScope | None = None
@@ -313,7 +314,8 @@ class Scope(Branch[T], Generic[T]):
 
     def _made_by(self, owner: _Task) -> Scope[Any]:
         """Branch._made_by()."""
-        return self if owner is self._owner_task() else MadeElsewhere(self, owner)
+        own = owner is self._nearest_owned()._owner_task()
+        return self if own else MadeElsewhere(self, owner)
 
     def _watchers(self) -> list[TaskWatcher]:
         """Branch._watchers()."""
@@ -376,11 +378,13 @@ class Scope(Branch[T], Generic[T]):
         cls._orders = cls.on_cancel is not Scope.on_cancel
 
     def _passes_on(self) -> bool:
-        """Branch._passes_on(): until its owner, if it has one, has ended."""
-        if not self._orders or self._owner is None:
-            return self._orders
-        owner = self._owner_task()
-        return owner is not None and not owner.ended
+        """Branch._passes_on(): until its owner, or that of the nearest scope
+        around it that has one, has ended."""
+        if not self._orders:
+            return False
+        scope = self._nearest_owned()
+        owner = scope._owner_task()
+        return not scope._owned or (owner is not None and not owner.ended)
 
     def _pass_on(self, cancel: Reach) -> None:
         """Branch._pass_on()."""
@@ -594,6 +598,7 @@ class MadeElsewhere(Scope[Any]):
         """*owner*: None if this process has no such task."""
         super().__init__(outer, name=name, task_type=task_type)
         self._owned_by = None if owner is None else weakref.ref(owner)
+        self._owned = owner is not None
 
     def _owner_task(self) -> _Task | None:
         """Branch._owner_task()."""

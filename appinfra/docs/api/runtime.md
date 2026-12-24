@@ -1644,7 +1644,8 @@ Holding a task gives it no more time, and an order that goes wrong keeps no task
 - a held task not told by its deadline is told then, and killed
 - what a held task leaves in scopes of its own is told as that task ends
 - what is still held as the scope's owner ends is told at once, and so it is if the runtime fails.
-  A cancel that comes once the owner has ended reaches every task at once, without `on_cancel()`
+  A cancel that comes once the owner has ended reaches every task at once, without `on_cancel()`.
+  A nested scope's owner is here the task that owns the nearest scope around it
 - an `on_cancel()` that raises holds nothing: every task is told, and the exception is logged
 - a kill reaches every task at once, without `on_cancel()`
 - a cancel of a scope with no task running does not call `on_cancel()`, which is thus no place to

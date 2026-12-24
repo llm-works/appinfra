@@ -31,7 +31,7 @@ class ScopeCancel:
 
     Holding a task gives it no more time: one not told once its timeout has
     passed is told then, and killed. What is still held as the task that owns
-    the scope ends is told at once.
+    the scope, or the nearest around it that has one, ends is told at once.
     """
 
     def __init__(self, scope: Branch[Any], at: Reach, tree: Tree) -> None:
@@ -146,7 +146,7 @@ class ScopeCancel:
         for task in self._held:
             self._tree.once_ended(task._t, functools.partial(self._ended, task))
         run_each(functools.partial(self.tell, task) for task in early)
-        owner: Any = self._scope._owner_task()
+        owner: Any = self._scope._nearest_owned()._owner_task()
         if owner is not None and self._untold:
             forget = self._tree.once_ended(owner, self._tell_all)
             with self._lock:

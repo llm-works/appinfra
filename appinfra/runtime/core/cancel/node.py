@@ -102,6 +102,8 @@ class Branch(Generic[H]):
     # Whether its class says when each task is told of a cancel (Scope.on_cancel());
     # in the main process, for one made in a child, also that of one around it there
     _orders: bool = False
+    # Whether a task owns it itself, also once that one is gone
+    _owned: bool = False
 
     def _passes_on(self) -> bool:
         """Whether a cancel stops here now, for _pass_on(); a kill does not."""
@@ -124,7 +126,8 @@ class Branch(Generic[H]):
 
     def _made_by(self, owner: Any) -> Branch[Any]:
         """The scope that *owner*, one of its tasks, made in another process,
-        as this one holds it; the scope itself if *owner* owns that."""
+        as this one holds it; the scope itself if *owner* owns that, or the
+        nearest around it a task owns."""
         raise NotImplementedError
 
     def _hold_spawned(self, admit: Callable[[], Any]) -> None:
@@ -145,6 +148,14 @@ class Branch(Generic[H]):
     def _outer(self) -> Branch | None:
         """The scope it is nested in, if any."""
         raise NotImplementedError
+
+    def _nearest_owned(self) -> Branch[Any]:
+        """The scope itself if a task owns it, else the nearest around it that
+        one owns; the outermost if none does."""
+        scope: Branch[Any] = self
+        while not scope._owned and (outer := scope._outer()) is not None:
+            scope = outer
+        return scope
 
     def _cancelled_with(self) -> Reach | None:
         """The first cancel to reach the scope, as its tasks get it: through

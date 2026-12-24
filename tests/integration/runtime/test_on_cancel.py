@@ -279,10 +279,12 @@ def test_a_pipeline_drains_at_its_cancel(rt: Runtime) -> None:
 
 
 @contextlib.contextmanager
-def owned(rt: Runtime, *targets: Target) -> Iterator[tuple[Ordered, Callable[[], Any]]]:
-    """An Ordered of a task here that runs on through its stop, and a waiting
-    task on each of *targets*, held; and what ends its owner, as the block's
-    end does."""
+def owned(
+    rt: Runtime, *targets: Target, nested: bool = False
+) -> Iterator[tuple[Ordered, Callable[[], Any]]]:
+    """An Ordered of a task here that runs on through its stop, or *nested* in
+    a Scope of that one, and a waiting task on each of *targets*, held; and
+    what ends its owner, as the block's end does."""
     contexts: Chan[TaskContext] = Chan(None)
     over = threading.Event()
 
@@ -291,8 +293,8 @@ def owned(rt: Runtime, *targets: Target) -> Iterator[tuple[Ordered, Callable[[],
         over.wait(LONG)
 
     rt.spawn(owner)
-    said = Said(None)
-    scope = Ordered(contexts.recv(DUE))
+    said, context = Said(None), contexts.recv(DUE)
+    scope = Ordered(Scope(context) if nested else context)
     for target in targets:
         scope.order[scope.spawn(waits, said, "task", target=target)] = []
     take(said, len(targets))
@@ -449,8 +451,9 @@ def test_what_one_held_leaves_is_told_as_it_ends(rt: Runtime, target: Target) ->
     assert freed.wait(DUE)
 
 
-def test_one_held_is_told_as_the_owner_ends(rt: Runtime) -> None:
-    with owned(rt, LOCAL) as (scope, end):
+@pytest.mark.parametrize("nested", [False, True])
+def test_one_held_is_told_as_the_owner_ends(rt: Runtime, nested: bool) -> None:
+    with owned(rt, LOCAL, nested=nested) as (scope, end):
         (task,) = scope.order
         rt.cancel(LONG)  # not told by its deadline before the join() is over
         assert not task._t.stop.is_set()
@@ -470,12 +473,14 @@ def test_the_owner_keeps_no_cancel_whose_tasks_are_all_told(rt: Runtime) -> None
         assert task.join(DUE) and freed.wait(DUE)
 
 
-def test_once_the_owner_has_ended_none_is_held(rt: Runtime) -> None:
+@pytest.mark.parametrize("nested", [False, True])
+def test_once_the_owner_has_ended_none_is_held(rt: Runtime, nested: bool) -> None:
     """None is left to tell them: on_cancel() is not called."""
-    with owned(rt, LOCAL) as (scope, end):
+    with owned(rt, LOCAL, nested=nested) as (scope, end):
         (task,) = scope.order
         end()
-        owner = scope._owner_task()  # Private; None: it ended and is gone
+        of = scope._outer() or scope  # Private
+        owner = of._owner_task()  # None: it ended and is gone
         assert owner is None or rt._ends_within(owner, DUE)
         rt.cancel(LONG)
         assert task.join(DUE) and len(scope.cancels) == 0
@@ -554,7 +559,7 @@ def test_one_spawned_once_the_owner_had_ended_is_told(rt: Runtime) -> None:
 def runs_inside(fn: Callable[..., Any], *args: Any) -> bool:
     """Run *fn* as a LOCAL task of this one: of a child's, the main process
     is not told."""
-    return this_task().spawn(fn, *args, target=LOCAL).join(DUE)
+    return this_task().spawn(fn, *args, target=LOCAL).join(LONG)
 
 
 def test_one_whose_owner_the_main_process_does_not_know_is_held(rt: Runtime) -> None:
@@ -569,6 +574,38 @@ def test_one_whose_owner_the_main_process_does_not_know_is_held(rt: Runtime) -> 
     go.send(None, timeout=DUE)
     assert take(said, 2) == ["late stopped", "server stopped"]
     assert task.wait(DUE) is True
+
+
+def adds_one(said: Said) -> None:
+    """Add a task to the scope this one is in, and end."""
+    this_task().spawn(waits, said, "added", target=ISOLATED)
+
+
+def cancels_one_added(said: Said, go: Chan[None], held: bool) -> None:
+    """At *go*, cancel a nested scope whose one task was added from another
+    process; with *held*, tell it only once it has been seen to run on."""
+    scope = Ordered(Scope(this_task()))
+    assert scope.spawn(adds_one, said, target=ISOLATED).join(DUE)
+    (added,) = scope.tasks
+    scope.order = {added: []} if held else {}
+    go.recv(DUE)
+    cancel = scope.cancel(LONG).cancels.recv(DUE)
+    if held:
+        assert not added._t.stop.is_set()  # Private
+        cancel.tell(added)
+    scope.join(LONG)
+
+
+@pytest.mark.parametrize(("maker", "held"), [(ISOLATED, False), (SCHED, True)])
+def test_one_added_from_another_process_is_a_nested_scopes_own(
+    rt: Runtime, maker: Target, held: bool
+) -> None:
+    """Told as on_cancel() returns, or held: the scope has no owner itself."""
+    said, go = Said(None), Chan[None](None)
+    rt.spawn(runs_inside, cancels_one_added, said, go, held, target=maker)
+    assert take(said, 1) == ["added runs"]
+    go.send(None, timeout=DUE)
+    assert take(said, 1) == ["added stopped"]
 
 
 def test_each_cancel_holds_anew_and_the_earliest_deadline_holds(rt: Runtime) -> None:
