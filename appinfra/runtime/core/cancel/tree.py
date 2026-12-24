@@ -24,7 +24,7 @@ from .node import (
     Found,
     Member,
     Node,
-    Told,
+    Passing,
     find,
     find_from,
     find_joined,
@@ -120,12 +120,10 @@ class Tree:
             if owner is not None:
                 held = self.runs(owner) or owner.held_in is not None
                 return held and not was_reached(owner)
-            if scope._elsewhere and scope._passes_on():
-                return True
             scope = scope._outer()
         return False
 
-    def left(self, scope: Branch[Any] | None) -> bool:
+    def untold(self, scope: Branch[Any] | None) -> bool:
         """Whether the tasks of *scope* are still to be told by a scope around
         them that passes a cancel on (Branch._passes_on()): no strays. Not
         once the task nearest around them was. Without the lock too."""
@@ -209,9 +207,9 @@ class Tree:
         scope is no level, except its running ones of the ids *but* and what
         those own; then take the steps *rest* gives."""
 
-        def walk(told: Told) -> Found[_Task]:
+        def walk(passing: Passing) -> Found[_Task]:
             return find(
-                [without(scope._node, but) if but else scope._node], cancel, told
+                [without(scope._node, but) if but else scope._node], cancel, passing
             )
 
         self._tell(self._cancel, self._marked(walk), rest)
@@ -224,12 +222,16 @@ class Tree:
     # What a ScopeCancel (scope_cancel.py) needs for the tasks it holds
 
     def give(
-        self, contexts: list[TimeoutContext], interrupt: BaseException | None
+        self,
+        held: list[tuple[_Task, TimeoutContext]],
+        interrupt: BaseException | None,
     ) -> BaseException | None:
-        """Give each of *contexts* its time, an owner before what is below it,
+        """Give each task *held* its time, an owner before what is below it,
         for cancels still to come; *interrupt* as for give_times()."""
-        set_heights(contexts)
-        return self._give_times(contexts, interrupt)
+        with self._lock:  # what each owns too, for its height alone
+            found = [c for t, ctx in held for c in find_from(t, ctx).contexts]
+        set_heights(found)
+        return self._give_times([ctx for _, ctx in held], interrupt)
 
     def call_at(self, when: float, fn: Callable[[], None]) -> Timer | None:
         """Call *fn* on rt-io at *when*, as _Runtime._call_at()."""
@@ -260,18 +262,22 @@ class Tree:
         """Cancel every task but those stop_last() stops as *policy* reaches
         each from the top: all marked, *first* called, then each told."""
         cancel = Reach.of(policy, self.default)
-        marked = self._marked(lambda told: find([self._node], cancel, told))
+        marked = self._marked(lambda passing: find([self._node], cancel, passing))
         self._stop_each(marked, (first,))
 
     def stop_last(self, policy: TimeoutPolicy) -> None:
         """Cancel the tasks kept for the last, with *policy*."""
         cancel = Reach.of(policy, self.default)
-        self._stop_each(self._marked(lambda told: find([self._last], cancel, told)))
+        self._stop_each(
+            self._marked(lambda passing: find([self._last], cancel, passing))
+        )
 
     def stop_beneath(self, call: int, ctx: TimeoutContext) -> None:
         """In a child: cancel every task as its process task's cancel, *ctx*,
         reaches it (_beneath_call()); *call* is the id of that one's call."""
-        self._stop_each(self._marked(lambda told: self._beneath_call(call, ctx, told)))
+        self._stop_each(
+            self._marked(lambda passing: self._beneath_call(call, ctx, passing))
+        )
 
     def stop_unmarked(self) -> None:
         """In a child whose link has ended: cancel every task, as no cancel
@@ -312,18 +318,20 @@ class Tree:
     ) -> None:
         """Cancel *t* and what it owns, as _marked() marks them."""
         ctx = cancel if isinstance(cancel, TimeoutContext) else cancel.context(t)
-        marked = self._marked(lambda told: find_from(t, ctx, told), interrupt)
+        marked = self._marked(lambda passing: find_from(t, ctx, passing), interrupt)
         self._tell(self._cancel, marked)
 
-    def _beneath_call(self, call: int, ctx: TimeoutContext, told: Told) -> Found[_Task]:
+    def _beneath_call(
+        self, call: int, ctx: TimeoutContext, passing: Passing
+    ) -> Found[_Task]:
         """Under the lock: the call, if held here, as *ctx*, whatever it runs
         as; every other task beneath it, a level down: those of its scopes and
         the rest of the tree alike."""
         t = self._tasks.get(call)
-        rest = find([without(self._node, (call,))], Reach.beneath(ctx), told)
+        rest = find([without(self._node, (call,))], Reach.beneath(ctx), passing)
         if t is None:
             return rest
-        found = find_from(t, ctx, told)
+        found = find_from(t, ctx, passing)
         return Found(found.tasks + rest.tasks, found.nodes + rest.nodes)
 
     def _cancel(self, t: _Task) -> None:
@@ -454,7 +462,7 @@ class Tree:
 
     def _marked(
         self,
-        walk: Callable[[Told], Found[_Task]],
+        walk: Callable[[Passing], Found[_Task]],
         interrupt: BaseException | None = None,
     ) -> Marked:
         """The tasks *walk*, called under the lock, finds, for the caller to
@@ -462,21 +470,30 @@ class Tree:
         Marked once their policy has given them their time, asked off the lock
         as it is anyone's code; then so is what joined meanwhile."""
         marked: list[_Task] = []
-        told: Told = {}
+        passing: Passing = {}
         with self._lock:
-            found = walk(told)
+            found = walk(passing)
         while found.nodes or found.tasks:
             contexts = found.contexts
+            if passing:
+                set_heights(self._beneath(passing))
             set_heights(contexts)
             interrupt = self._give_times(contexts, interrupt)
             with self._lock:
                 marked += self._mark(found)
                 arm = self._set_deadlines(found.tasks)
                 # Only those: a spawn after this finds the cancel, as marked
-                found = find_joined(found, told)
+                found = find_joined(found, passing)
             self._arm(arm)
-        pass_on = [functools.partial(s._pass_on, at) for s, at in told.items()]
+        pass_on = [functools.partial(s._pass_on, at) for s, at in passing.items()]
         return Marked(marked, interrupt, pass_on)
+
+    def _beneath(self, passing: Passing) -> list[TimeoutContext]:
+        """What is beneath the scopes *passing* a cancel on, for the heights of
+        their owners."""
+        with self._lock:
+            found = [find([scope._node], at) for scope, at in passing.items()]
+        return [ctx for each in found for ctx in each.contexts]
 
     def _give_times(
         self, contexts: Iterable[TimeoutContext], interrupt: BaseException | None = None

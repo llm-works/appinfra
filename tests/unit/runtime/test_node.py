@@ -7,8 +7,12 @@ go, and what a walk reaches."""
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
 
 from appinfra.runtime import Flat, TaskKind
+from appinfra.runtime.chan.stop import StopSignal
 from appinfra.runtime.core.cancel.node import (
     Branch,
     Member,
@@ -22,6 +26,7 @@ from appinfra.runtime.core.cancel.node import (
     remove,
 )
 from appinfra.runtime.core.cancel.reach import Reach
+from appinfra.runtime.core.cancel.tree import Tree
 from tests.helpers.reach import cancel_with
 
 
@@ -67,6 +72,29 @@ def _put(scope: _S, task_id: int) -> _T:
     t = _T(task_id)
     scope._node.tasks[task_id] = t
     return t
+
+
+class _Tells(_S):
+    """One that passes a cancel on itself, as one with an on_cancel() does."""
+
+    def _passes_on(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("reached", [True, False], ids=["reached", "stop_set"])
+def test_a_scope_in_one_that_tells_is_untold_until_its_owner_is_told(
+    reached: bool,
+) -> None:
+    """A join() looks for tasks a cancel missed among those not untold."""
+    owner, tree = _T(1), MagicMock(spec=Tree)
+    owner.stop = StopSignal()
+    scope = _S(owner, _Tells())
+    assert Tree.untold(tree, scope)
+    if reached:
+        owner.cancelled = cancel_with(Flat(1.0)).context(owner)
+    else:
+        owner.stop.set()
+    assert not Tree.untold(tree, scope)
 
 
 def test_a_scope_with_neither_owner_nor_outer_is_held_by_the_root() -> None:

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import Config, Runtime, Scheduler, Scope, Task
+from appinfra.runtime.chan.waiter import serving_io
 from appinfra.runtime.core.base import _Runtime
 from appinfra.runtime.core.cancel.tree import Tree
 from appinfra.runtime.core.child import Asker, _asker, _ChildRuntime, _InChildRuntime
@@ -249,6 +250,38 @@ def test_one_that_runs_held_as_a_stop_begins_is_stopped(stop: str) -> None:
     scope._hold_spawned(admit)
     assert running._cancel_as.called is (stop == "cancel")
     assert running.kill.called is (stop == "kill")
+
+
+class OnceLock:
+    """Fails where a lock held already would wait."""
+
+    held = False
+
+    def __enter__(self) -> None:
+        assert not self.held, "waits for the spawn under way"
+        self.held = True
+
+    def __exit__(self, *_: object) -> None:
+        self.held = False
+
+
+@pytest.mark.parametrize("stop", ["cancel", "kill"])
+def test_a_stop_on_rt_io_does_not_wait_for_a_spawn_in_the_scope(stop: str) -> None:
+    """As that of an on_cancel() for another scope: in a child the spawn waits
+    for rt-io in turn. Its task finds the stop once held."""
+    child = MagicMock(spec=_ChildRuntime)
+    child._main_scope.return_value = InScope(None, PLAIN)
+    scope, task = Scope(child), MagicMock()
+    scope._spawn_lock = OnceLock()
+
+    def spawn(_: str | None) -> MagicMock:
+        with serving_io():
+            getattr(scope, stop)()
+        return task
+
+    scope._hold(spawn, None)
+    assert task._cancel_as.called is (stop == "cancel")
+    assert task.kill.called is (stop == "kill")
 
 
 @pytest.mark.parametrize("at", [1, 2])

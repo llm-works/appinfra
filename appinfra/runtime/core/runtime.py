@@ -39,6 +39,7 @@ from ..scope import MadeElsewhere, Scope
 from .args import _task_target
 from .base import _Runtime
 from .callables import _makes_coroutine
+from .cancel.node import was_reached
 from .cancel.reach import Reach
 from .child import _ChildRuntime, sched_refused
 from .cross import (
@@ -581,8 +582,6 @@ class _Mirror(MadeElsewhere):
     """A Scope made in a child, here: what a task spawned in it there is held
     in, and what that task spawns."""
 
-    _elsewhere = True
-
     def __init__(
         self,
         outer: Runtime | Scope,
@@ -591,9 +590,9 @@ class _Mirror(MadeElsewhere):
         owner: _Task | None,
     ) -> None:
         """*view* of the Scope, made in the child of *process*; in *outer*, the
-        Scope its asker is in or this runtime. *owner*: the task that owns it,
-        None if this runtime has none of its id. TypeError if its class cannot
-        be imported here."""
+        Scope its asker is in or this runtime. *owner*: the task of
+        InScope.owner, None if this runtime has none of its id. TypeError if
+        its class cannot be imported here."""
         made = view.task_type.get()
         super().__init__(outer, owner, name=view.name, task_type=made)
         self.maker, self.crossing = process.id, process.crossing
@@ -609,7 +608,18 @@ class _Mirror(MadeElsewhere):
         return self._orders and not self._process.ended
 
     def _pass_on(self, cancel: Reach) -> None:
-        """Branch._pass_on(): nothing here, the child gets the cancel itself."""
+        """Branch._pass_on(): the child tells the tasks, while the task that
+        takes the cancel there runs; what it leaves is told here."""
+        owner = self._owner_task()
+        # None: the owner has ended, or is one this runtime was never told of.
+        # The child has the cancel then if its process task was reached; a
+        # worker's is not, as only its jobs are
+        by = self._process if owner is None else owner
+        tell = functools.partial(self._cancel_all, cancel)
+        if (tree := self._tree()) is not None and was_reached(by):
+            tree.once_ended(by, tell)
+        else:
+            tell()
 
 
 def _mirrors(scope: Scope | None) -> Iterator[_Mirror]:

@@ -272,7 +272,7 @@ class _Runtime:
     def _is_late(self, scope: Branch[Any] | None) -> bool:
         """Whether a task of *scope* comes after the cancel that would reach
         it: not if a scope around it is still to tell it."""
-        return self._root.is_set() and not self._tree.left(scope)
+        return self._root.is_set() and not self._tree.untold(scope)
 
     def _cancel_late(self, t: _Task) -> None:
         """Cancel *t*, spawned once the runtime's stop was set: here none
@@ -640,8 +640,7 @@ class _Runtime:
                 running = [t for t in walked if not t.ended and not _in_task(t)]
             if not running:
                 return True
-            left = self._tree.left  # by a scope that is still to tell it
-            strays = [t for t in running if not left(t.held_by)]
+            strays = [t for t in running if not self._tree.untold(t.held_by)]
             self._tree.cancel_strays(strays, self._end_policy)
             for t in running:
                 if not self._ended_by(t, end_by):

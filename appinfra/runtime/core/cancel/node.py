@@ -99,10 +99,9 @@ class Branch(Generic[H]):
     _node: Node[Any]
     # The runtime of its owner, which its tasks' own spawns go through
     _on: Any
-    # Whether its class says when each task is told of a cancel (Scope.on_cancel())
+    # Whether its class says when each task is told of a cancel (Scope.on_cancel());
+    # in the main process, for one made in a child, also that of one around it there
     _orders: bool = False
-    # Whether it is a child's, whose process refuses what comes too late
-    _elsewhere: ClassVar[bool] = False
 
     def _passes_on(self) -> bool:
         """Whether a cancel stops here now, for _pass_on(); a kill does not."""
@@ -301,32 +300,34 @@ class Found(NamedTuple, Generic[M]):
 
 # The scopes a cancel stopped at, as each passes it on (Branch._passes_on()),
 # with the cancel there; None for a kill, which enters them
-Told = dict[Branch[Any], Reach]
+Passing = dict[Branch[Any], Reach]
 
 
-def find(nodes: Iterable[Node[M]], cancel: Reach, told: Told | None = None) -> Found[M]:
+def find(
+    nodes: Iterable[Node[M]], cancel: Reach, passing: Passing | None = None
+) -> Found[M]:
     """What *cancel* reaches beneath *nodes*, whose own tasks it is at: a level
     down under each task that owns the scope they are in, as a scope is no
     level of its own. A node's tasks latest first. What passes it on is added
-    to *told*."""
-    return _walk([(node, cancel) for node in nodes], told)
+    to *passing*."""
+    return _walk([(node, cancel) for node in nodes], passing)
 
 
-def find_from(t: M, ctx: TimeoutContext, told: Told | None = None) -> Found[M]:
+def find_from(t: M, ctx: TimeoutContext, passing: Passing | None = None) -> Found[M]:
     """What the cancel that reaches *t* as *ctx* does: *t* itself, first, and
-    what is beneath the scopes it owns; *told* as for find()."""
-    beneath = _into(t.scopes or (), Reach.beneath(ctx), told)
-    found: Found[M] = _walk(list(beneath), told)
+    what is beneath the scopes it owns; *passing* as for find()."""
+    beneath = _into(t.scopes or (), Reach.beneath(ctx), passing)
+    found: Found[M] = _walk(list(beneath), passing)
     found.tasks.insert(0, (t, ctx))
     return found
 
 
-def find_joined(found: Found[M], told: Told | None = None) -> Found[M]:
+def find_joined(found: Found[M], passing: Passing | None = None) -> Found[M]:
     """What has joined since *found* was: the tasks and scopes now held by its
-    nodes and tasks, and what is beneath them; *told* as for find()."""
+    nodes and tasks, and what is beneath them; *passing* as for find()."""
     tasks = {t.id for t, _ in found.tasks}
     nodes = {node for node, _ in found.nodes}
-    nodes.update(scope._node for scope in told or ())  # stopped at: not new
+    nodes.update(scope._node for scope in passing or ())  # stopped at: not new
     pending: list[tuple[Node[M], Reach]] = []
     for node, at in found.nodes:
         new: Node[M] = Node(None)
@@ -338,25 +339,25 @@ def find_joined(found: Found[M], told: Told | None = None) -> Found[M]:
     for t, ctx in found.tasks:
         if t.scopes:
             joined = [s for s in t.scopes if s._node not in nodes]
-            pending.extend(_into(joined, Reach.beneath(ctx), told))
-    return _walk(pending, told)
+            pending.extend(_into(joined, Reach.beneath(ctx), passing))
+    return _walk(pending, passing)
 
 
 def _into(
-    scopes: Iterable[Branch[Any]], at: Reach, told: Told | None
+    scopes: Iterable[Branch[Any]], at: Reach, passing: Passing | None
 ) -> Iterator[tuple[Node[Any], Reach]]:
     """The nodes of *scopes* that a walk with the cancel *at* enters; a scope
-    that passes it on goes to *told* instead, unless that is None."""
+    that passes it on goes to *passing* instead, unless that is None."""
     for scope in scopes:
-        if told is not None and scope._passes_on():
-            told.setdefault(scope, at)
+        if passing is not None and scope._passes_on():
+            passing.setdefault(scope, at)
         else:
             yield scope._node, at
 
 
-def _walk(pending: list[tuple[Node[M], Reach]], told: Told | None) -> Found[M]:
+def _walk(pending: list[tuple[Node[M], Reach]], passing: Passing | None) -> Found[M]:
     """What is beneath the nodes *pending*, the cancel at each one's own
-    tasks with it; *told* as for find()."""
+    tasks with it; *passing* as for find()."""
     found: Found[M] = Found([], [])
     while pending:
         node, at = pending.pop()
@@ -367,8 +368,8 @@ def _walk(pending: list[tuple[Node[M], Reach]], told: Told | None) -> Found[M]:
             ctx = at.context(t)
             found.tasks.append((t, ctx))
             if t.scopes:
-                pending.extend(_into(t.scopes, Reach.beneath(ctx), told))
-        pending.extend(_into(node.scopes, at, told))
+                pending.extend(_into(t.scopes, Reach.beneath(ctx), passing))
+        pending.extend(_into(node.scopes, at, passing))
     return found
 
 

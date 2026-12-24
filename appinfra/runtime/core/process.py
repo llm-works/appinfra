@@ -94,8 +94,8 @@ class _ChildSpawner(Spawner, Protocol):
         process task was stopped."""
         ...
 
-    def stop(self) -> None:
-        """At the end of the call: stop the tasks it spawned, and wait."""
+    def stop(self, call: _Task) -> None:
+        """At the end of *call*: stop the tasks it spawned, and wait."""
         ...
 
 
@@ -565,7 +565,7 @@ def _end(lg: Logger, spawner: _ChildSpawner, task: _Task) -> None:
     report *task*'s outcome to the parent."""
     try:
         task.stop.set()
-        spawner.stop()
+        spawner.stop(task)
     finally:
         report_child(_payload(lg, task))
 

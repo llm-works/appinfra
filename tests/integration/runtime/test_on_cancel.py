@@ -8,9 +8,11 @@ and none outlives its timeout."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import itertools
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 from unittest.mock import MagicMock
@@ -33,8 +35,12 @@ from appinfra.runtime import (
     Task,
     TaskContext,
     TaskKind,
+    TimeoutContext,
+    TimeoutPolicy,
     this_task,
 )
+from appinfra.runtime.core.cancel.reach import Reach
+from appinfra.runtime.core.runtime import _Mirror
 from tests.helpers.lg import quiet_lg
 from tests.helpers.reach import a_chain, seconds
 from tests.helpers.runtime import local_config
@@ -107,17 +113,14 @@ def owns(
     said: Said, asks: Chan[str], go: Chan[None], member: Target, helper: Target
 ) -> bool:
     """Own a scope of a server, its user and one it does not hold; tell the
-    user, and once that has ended the server. True if all have ended then."""
+    user alone, as the runtime tells the server. True once all have ended."""
     scope = Ordered(this_task())
     server = scope.spawn(serves, said, asks, helper, target=member)
     user = scope.spawn(holds, said, go, target=member)
     scope.spawn(waits, said, "other", target=member)
     scope.order = {server: [], user: [server]}
     said.send("owner runs", timeout=DUE)  # last: a cancel may come now
-    cancel = scope.cancels.recv(DUE)
-    for task in (user, server):
-        cancel.tell(task)
-        task.join(DUE)
+    scope.cancels.recv(DUE).tell(user)
     return scope.join(DUE)
 
 
@@ -125,9 +128,10 @@ def take(said: Said, count: int) -> list[str]:
     return sorted(said.recv(DUE) for _ in range(count))
 
 
+# Each LONG: none is told by its deadline while a test still waits for it
 CANCELS: dict[str, Callable[[Runtime, Task], object]] = {
-    "runtime": lambda rt, _: rt.cancel(DUE),
-    "owner": lambda _, owner: owner.cancel(DUE),
+    "runtime": lambda rt, _: rt.cancel(LONG),
+    "owner": lambda _, owner: owner.cancel(LONG),
 }
 
 # Where an owner and a task of its scope run, numbered: each case starts
@@ -178,7 +182,7 @@ def test_one_held_in_its_owners_worker_runs_until_it_is_told() -> None:
     with one_worker(slots=4) as rt:
         task = rt.spawn(owns, said, asks, go, SCHED, LOCAL, target=SCHED)
         take(said, 4)
-        rt.cancel(DUE)
+        rt.cancel(LONG)
         assert take(said, 2) == ["other stopped", "user stopped"]
         asks.send("late", timeout=DUE)
         assert take(said, 1) == ["late runs"]
@@ -219,15 +223,15 @@ def test_a_scope_around_leaves_what_is_held(rt: Runtime) -> None:
     """The outer scope has them too, and cancels what its tree misses."""
     said, asks, go = Said(None), Chan[str](None), Chan[None](None)
     outer: Scope = Scope(rt)
-    outer.spawn(owns, said, asks, go, LOCAL, LOCAL)
+    task = outer.spawn(owns, said, asks, go, LOCAL, LOCAL)
     take(said, 4)
-    outer.cancel(DUE)
+    outer.cancel(LONG)
     assert take(said, 2) == ["other stopped", "user stopped"]
     asks.send("late", timeout=DUE)
     assert take(said, 1) == ["late runs"]
     go.send(None, timeout=DUE)
     assert take(said, 2) == ["late stopped", "server stopped"]
-    assert outer.join(DUE)
+    assert task.wait(DUE) is True and outer.join(DUE)
 
 
 class Pipeline(Scope[Any]):
@@ -308,6 +312,95 @@ def test_one_is_a_level_below_those_it_is_held_with(rt: Runtime) -> None:
         assert seconds(ctx) == pytest.approx(seconds(like))
 
 
+@dataclasses.dataclass(frozen=True)
+class Heights(TimeoutPolicy):
+    """Gives each task the cancel's own time, and keeps the height it has as it
+    is asked for."""
+
+    seen: list[tuple[str | None, int]] = dataclasses.field(default_factory=list)
+
+    def give(self, ctx: TimeoutContext) -> float:
+        self.seen.append((ctx.name, ctx.height))
+        return ctx.requested
+
+
+def nests(said: Said, scope_type: type[Scope[Any]]) -> None:
+    """Own a scope, a *scope_type*, of one task."""
+    scope_type(this_task()).spawn(waits, said, "inner", name="inner")
+    this_task().stop.wait(LONG)
+
+
+def test_the_height_of_one_held_counts_what_it_owns(rt: Runtime) -> None:
+    said, scope = Said(None), Ordered(rt)
+    base = scope.spawn(waits, said, "base", name="base")
+    top = scope.spawn(nests, said, Scope, name="top")
+    scope.order = {base: [], top: [base]}
+    assert take(said, 2) == ["base runs", "inner runs"]
+    policy = Heights(LONG)
+    scope.cancel(policy).cancels.recv(DUE).tell(top)
+    assert scope.join(DUE)
+    assert policy.seen == [("base", 3), ("top", 2), ("inner", 1)]
+
+
+@pytest.mark.parametrize("scope_type", [Scope, Ordered])
+def test_the_height_of_an_owner_counts_its_scopes_tasks(
+    rt: Runtime, scope_type: type[Scope[Any]]
+) -> None:
+    """Also of a scope that is asked only once its owner has its time."""
+    said, policy = Said(None), Heights(LONG)
+    task = rt.spawn(nests, said, scope_type, name="top")
+    assert take(said, 1) == ["inner runs"]
+    assert task.cancel(policy).join(DUE)
+    assert take(said, 1) == ["inner stopped"]
+    assert policy.seen == [("top", 2), ("inner", 1)]
+
+
+def test_one_is_told_once_all_below_it_have_ended(rt: Runtime) -> None:
+    """By the runtime, not as the first of them ends."""
+    with owned(rt, LOCAL, LOCAL, LOCAL) as (scope, _):
+        base, left, right = scope.order
+        scope.order = {base: [], left: [base], right: [base]}
+        cancel = scope.cancel(LONG).cancels.recv(DUE)
+        # Called after the runtime's own hook, so rt-io calls *passed* after
+        # what that one had it do
+        passed = threading.Event()
+        left._when_ended(lambda: rt._call_at(time.monotonic(), passed.set))
+        cancel.tell(left)
+        assert passed.wait(DUE) and not base._t.stop.is_set()
+        cancel.tell(right)
+        assert base.join(DUE)
+
+
+class Site(Scope[Any]):
+    """A database and what uses it, stopped in on_cancel() alone."""
+
+    def __init__(self, owner: Any, said: Said) -> None:
+        super().__init__(owner)
+        self.db = self.spawn(waits, said, "db")
+        self.web = self.spawn(waits, said, "web")
+
+    def on_cancel(self, cancel: ScopeCancel) -> None:
+        cancel.hold(self.db)
+        cancel.hold(self.web, below=[self.db])
+        cancel.tell(self.web)
+
+
+def leaves_a_block(said: Said) -> None:
+    with Site(this_task(), said):
+        take(said, 2)
+
+
+def test_a_block_left_ends_its_tasks_in_order() -> None:
+    """Its owner is in the block's own join() by then, and can tell none."""
+    said = Said(None)
+    config = local_config(stop_timeout=LONG, kill_timeout=KILL)
+    with Runtime(quiet_lg(), config) as rt:
+        ended = rt.spawn(leaves_a_block, said).join(DUE)
+        rt.kill()
+    assert ended
+    assert [said.recv(DUE) for _ in range(2)] == ["web stopped", "db stopped"]
+
+
 @pytest.mark.parametrize("target", list(Target))
 def test_one_never_told_is_killed_at_its_deadline(rt: Runtime, target: Target) -> None:
     """The owner forgets it, or hangs: a join() still ends."""
@@ -336,6 +429,96 @@ def test_once_the_owner_has_ended_none_is_held(rt: Runtime) -> None:
         assert owner is None or rt._ends_within(owner, DUE)
         rt.cancel(DUE)
         assert task.join(DUE) and len(scope.cancels) == 0
+
+
+def leaves(said: Said, go: Chan[None], member: Target) -> None:
+    """Own a scope that would hold its task; at *go* end, that one running."""
+    scope = Ordered(this_task())
+    scope.order = {scope.spawn(waits, said, "left", target=member): []}
+    go.recv(DUE)
+
+
+def cancel_ends_all(rt: Runtime) -> bool:
+    """Whether every task ends at a cancel, long before its deadline; those
+    that do not are killed, for the test to end."""
+    ended = rt.cancel(LONG).join(DUE)
+    rt.kill()
+    return ended
+
+
+@pytest.mark.parametrize(("owner", "member"), list(itertools.product(Target, Target)))
+def test_what_an_ended_owner_left_is_told(
+    rt: Runtime, owner: Target, member: Target
+) -> None:
+    """A worker, which runs on, hears of a cancel through its jobs alone; a
+    process task's child stops what is left itself, as its function returns."""
+    said, go = Said(None), Chan[None](None)
+    task = rt.spawn(leaves, said, go, member, target=owner)
+    assert take(said, 1) == ["left runs"]
+    go.send(None, timeout=DUE)
+    assert task.join(DUE)
+    assert cancel_ends_all(rt)
+
+
+def test_what_a_job_leaves_as_the_cancel_comes_is_told(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Left to its worker while it ran, which then has no job to tell."""
+    said, go = Said(None), Chan[None](None)
+    job = rt.spawn(leaves, said, go, SCHED, target=SCHED)
+    assert take(said, 1) == ["left runs"]
+    pass_on = _Mirror._pass_on
+
+    def then_ends(self: _Mirror, cancel: Reach) -> None:
+        pass_on(self, cancel)
+        go.send(None, timeout=DUE)
+        assert job.join(DUE)
+
+    monkeypatch.setattr(_Mirror, "_pass_on", then_ends)
+    assert cancel_ends_all(rt)
+
+
+def hands_over(said: Said, scopes: list[Ordered]) -> None:
+    """Make a scope with a task, hand it over, and end."""
+    scope = Ordered(this_task())
+    scope.spawn(waits, said, "first", target=LOCAL)
+    scopes.append(scope)
+
+
+def spawns_into_one_left(said: Said) -> None:
+    """Spawn into a scope whose owner has ended."""
+    scopes: list[Ordered] = []
+    assert this_task().spawn(hands_over, said, scopes, target=LOCAL).join(DUE)
+    scopes[0].spawn(waits, said, "late", target=SCHED)
+
+
+def test_one_spawned_once_the_owner_had_ended_is_told(rt: Runtime) -> None:
+    """The main process has no task of the owner's id any more."""
+    said = Said(None)
+    job = rt.spawn(spawns_into_one_left, said, target=SCHED)
+    assert take(said, 2) == ["first runs", "late runs"]
+    assert job.join(DUE)
+    assert cancel_ends_all(rt)
+
+
+def runs_inside(fn: Callable[..., Any], *args: Any) -> bool:
+    """Run *fn* as a LOCAL task of this one: of a child's, the main process
+    is not told."""
+    return this_task().spawn(fn, *args, target=LOCAL).join(DUE)
+
+
+def test_one_whose_owner_the_main_process_does_not_know_is_held(rt: Runtime) -> None:
+    """Its child was cancelled, and tells it: it is not told from here first."""
+    said, asks, go = Said(None), Chan[str](None), Chan[None](None)
+    task = rt.spawn(runs_inside, owns, said, asks, go, SCHED, LOCAL, target=ISOLATED)
+    take(said, 4)
+    rt.cancel(LONG)
+    assert take(said, 2) == ["other stopped", "user stopped"]
+    asks.send("late", timeout=DUE)
+    assert take(said, 1) == ["late runs"]
+    go.send(None, timeout=DUE)
+    assert take(said, 2) == ["late stopped", "server stopped"]
+    assert task.wait(DUE) is True
 
 
 def test_each_cancel_holds_anew_and_the_earliest_deadline_holds(rt: Runtime) -> None:

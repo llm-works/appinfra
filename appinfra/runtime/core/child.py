@@ -506,11 +506,13 @@ class _ChildRuntime:
                 self._runtime._told = self._told  # a Stop that came before it
             return self._runtime
 
-    def stop(self) -> None:
-        """At the end of the child's call: cancel its runtime and join it, if
-        one was made."""
+    def stop(self, call: _Task) -> None:
+        """At the end of *call*, the child's own: cancel its runtime and join
+        it, if one was made."""
         with self._lock:
             self._stopped = True
             runtime = self._runtime
         if runtime is not None:
+            # Ended for its runtime too, first: its scopes hold no task for it
+            runtime._end_hook(call)
             runtime._end()
