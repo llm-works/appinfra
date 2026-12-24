@@ -556,10 +556,10 @@ def test_one_spawned_once_the_owner_had_ended_is_told(rt: Runtime) -> None:
     assert cancel_ends_all(rt)
 
 
-def runs_inside(fn: Callable[..., Any], *args: Any) -> bool:
-    """Run *fn* as a LOCAL task of this one: of a child's, the main process
-    is not told."""
-    return this_task().spawn(fn, *args, target=LOCAL).join(LONG)
+def runs_inside(fn: Callable[..., Any], *args: Any) -> Any:
+    """What *fn* returns as a LOCAL task of this one: of a child's, the main
+    process is not told."""
+    return this_task().spawn(fn, *args, target=LOCAL).wait(LONG)
 
 
 def test_one_whose_owner_the_main_process_does_not_know_is_held(rt: Runtime) -> None:
@@ -581,9 +581,10 @@ def adds_one(said: Said) -> None:
     this_task().spawn(waits, said, "added", target=ISOLATED)
 
 
-def cancels_one_added(said: Said, go: Chan[None], held: bool) -> None:
+def cancels_one_added(said: Said, go: Chan[None], held: bool) -> bool:
     """At *go*, cancel a nested scope whose one task was added from another
-    process; with *held*, tell it only once it has been seen to run on."""
+    process; with *held*, tell it only once it has been seen to run on. True
+    once it has ended."""
     scope = Ordered(Scope(this_task()))
     assert scope.spawn(adds_one, said, target=ISOLATED).join(DUE)
     (added,) = scope.tasks
@@ -593,7 +594,7 @@ def cancels_one_added(said: Said, go: Chan[None], held: bool) -> None:
     if held:
         assert not added._t.stop.is_set()  # Private
         cancel.tell(added)
-    scope.join(LONG)
+    return scope.join(LONG)
 
 
 @pytest.mark.parametrize(("maker", "held"), [(ISOLATED, False), (SCHED, True)])
@@ -602,10 +603,11 @@ def test_one_added_from_another_process_is_a_nested_scopes_own(
 ) -> None:
     """Told as on_cancel() returns, or held: the scope has no owner itself."""
     said, go = Said(None), Chan[None](None)
-    rt.spawn(runs_inside, cancels_one_added, said, go, held, target=maker)
+    task = rt.spawn(runs_inside, cancels_one_added, said, go, held, target=maker)
     assert take(said, 1) == ["added runs"]
     go.send(None, timeout=DUE)
     assert take(said, 1) == ["added stopped"]
+    assert task.wait(DUE) is True
 
 
 def test_each_cancel_holds_anew_and_the_earliest_deadline_holds(rt: Runtime) -> None:

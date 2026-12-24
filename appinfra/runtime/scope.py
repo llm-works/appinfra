@@ -368,9 +368,10 @@ class Scope(Branch[T], Generic[T]):
         are told as its hold() says, all others as this returns.
 
         Called for each cancel that reaches the scope, its own, that of its
-        owner or of what is around it, while a task of it runs, and its owner
-        if it has one; for no kill. On the cancelling thread: it must be
-        quick, and not wait. One that raises holds none."""
+        owner or of what is around it, while a task of it runs, and the task
+        that owns it, or the nearest scope around it, if any; for no kill. On
+        the cancelling thread: it must be quick, and not wait. One that raises
+        holds none."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Note whether *cls* has an on_cancel() of its own."""
