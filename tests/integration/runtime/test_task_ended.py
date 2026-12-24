@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import threading
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -236,8 +237,11 @@ class TestCancelled:
         end = end_of(task)
         assert (end.result, end.error, end.cancelled) == (7, None, True)
 
-    def test_is_not_told_of_a_cancel_after_the_end(self, rt: Runtime) -> None:
-        task = rt.spawn(fails)
+    @pytest.mark.parametrize("fn", [fails, os.getpid])
+    def test_is_not_told_of_a_cancel_after_the_end(
+        self, rt: Runtime, fn: Callable[[], Any]
+    ) -> None:
+        task = rt.spawn(fn)
         assert task.join(DUE)
         assert not end_of(task.cancel()).cancelled
 
