@@ -55,8 +55,8 @@ class JoinedTask(Handle):
 
     __slots__ = ("_crossing",)
 
-    # Whatever it holds: told (None, None, stopped), or with a done the
-    # outcome, kept only to be sent on that done
+    # Whatever it holds: told (None, None, stopped) and whether a cancel had
+    # reached it, or with a done the outcome, kept only to be sent on that done
     tells_outcome = False
 
     def __init__(
@@ -112,7 +112,7 @@ class Joined:
     """In the child: a task it spawns itself, whose handle in the main process
     stops it and ends with it (JoinedTask). The child runs it for that handle;
     with no done of another process, it tells only whether the task's stop
-    ended it."""
+    ended it, and whether a cancel had reached it."""
 
     __slots__ = ("_lg", "_key", "_runner", "_io", "_answer")
 

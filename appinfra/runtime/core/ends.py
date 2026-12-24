@@ -101,13 +101,13 @@ def _outcome(t: _Task) -> Any:
 def _done(t: _Task) -> TaskDone:
     """*t*'s end as it is reported; a lost task's has no result."""
     result = None if t.lost else t.result
-    return TaskDone(t.id, t.name, result, _error(t), cancelled=t.cancel_came)
+    return TaskDone(t.id, t.name, result, _error(t), cancelled=t.ended_cancelled)
 
 
 def _late(t: _Task) -> TaskDone:
     """How the call of *t*, lost before, ended after all: for its done channel."""
     overdue = time.monotonic() - t.lost_at
-    return TaskDone(t.id, t.name, t.result, _call_error(t), overdue, t.cancel_came)
+    return TaskDone(t.id, t.name, t.result, _call_error(t), overdue, t.ended_cancelled)
 
 
 def _error(t: _Task) -> BaseException | None:

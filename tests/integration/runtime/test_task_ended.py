@@ -27,6 +27,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskDone,
+    TaskKind,
     TaskLostError,
     aselect,
     select,
@@ -174,14 +175,13 @@ async def adeaf(up: Chan[None], gate: Chan[None]) -> int:
     return 7
 
 
-def cancels_its_own(up: Chan[None], gate: Chan[None], ids: Chan[int]) -> None:
-    """Spawn a deaf() here, and cancel it before it ends."""
+def cancels_its_own(up: Chan[None], gate: Chan[None], ids: Chan[int]) -> bool:
+    """Spawn a deaf() here and cancel it as it runs; whether it ended in time."""
     task = this_task().spawn(deaf, up, gate, target=Target.LOCAL)
-    ids.send(task.id, timeout=DUE)
     up.recv(timeout=DUE)
     task.cancel(DUE)
-    gate.close()
-    task.join(DUE)
+    ids.send(task.id, timeout=DUE)
+    return task.join(DUE)
 
 
 class TestCancelled:
@@ -223,6 +223,19 @@ class TestCancelled:
         up.recv(timeout=DUE)
         assert end_of(task.kill()).cancelled
 
+    @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.PROCESS])
+    def test_is_told_of_one_whose_scheduler_was_stopped(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        up, gate = Chan[None](1), Chan[None](0)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
+        task = sched.spawn(deaf, up, gate)
+        up.recv(timeout=DUE)
+        sched.cancel(DUE)
+        gate.close()
+        end = end_of(task)
+        assert (end.result, end.error, end.cancelled) == (7, None, True)
+
     def test_is_not_told_of_a_cancel_after_the_end(self, rt: Runtime) -> None:
         task = rt.spawn(fails)
         assert task.join(DUE)
@@ -231,10 +244,12 @@ class TestCancelled:
     def test_is_told_of_a_cancel_in_the_process_it_runs_in(self, rt: Runtime) -> None:
         up, gate, ids = Chan[None](1), Chan[None](0), Chan[int](1)
         with Scope(rt) as scope:
-            scope.spawn(cancels_its_own, up, gate, ids, target=Target.ISOLATED)
+            child = scope.spawn(cancels_its_own, up, gate, ids, target=Target.ISOLATED)
             task_id = ids.recv(timeout=DUE)
             (task,) = [t for t in scope.tasks if t.id == task_id]
+            gate.close()  # only now: it runs until this has its handle
             assert end_of(task).cancelled
+            assert child.wait(DUE)
 
 
 class TestTheBlock:

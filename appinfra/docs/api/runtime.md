@@ -766,9 +766,11 @@ while left:
 `cancelled` is `True` if a cancel or a kill reached the task before it ended, the runtime's own stop
 included. It says nothing of the outcome, unlike asyncio's `cancelled()`: a function that sees its
 stop and returns, or that raises its own error on the way out, has its `result` or `error` as ever.
-A cancel made while the handle is `alive()` counts, and one made through a handle in another process
-if it reached the task before its end; a cancel of a task that has ended does not. A lost task's is
-always `True`. A `Scheduler`'s own cancel is not its tasks': one that it ends has `False`.
+A cancel made while the handle is `alive()` counts; one of a task that has ended does not. One that
+crosses with the end, made in one process while the other's word that the task ended is on its way,
+may count only in the process it was made in: the `TaskDone` of the two then differ, and a `done`
+Chan gets that of the process that sends the end. A lost task's is always `True`, and so is that of
+one its `Scheduler` still has as the `Scheduler` stops.
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `join()` waits for the ends still

@@ -134,7 +134,7 @@ class Handle(_Task):
     def _told_end(self, frame: TaskEnd, endpoint: Endpoint) -> None:
         """rt-io: _told() what *frame* tells; a cancel that came there, through
         another handle of the task, counts here too."""
-        self.cancel_came = self.cancel_came or frame.cancelled
+        self.ended_cancelled = self.ended_cancelled or frame.cancelled
         self._told(self._decoded(frame, endpoint))
 
     def _decoded(self, frame: TaskEnd, endpoint: Endpoint) -> Told:

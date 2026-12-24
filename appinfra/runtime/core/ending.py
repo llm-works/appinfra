@@ -241,7 +241,7 @@ class Ending:
                 return
             # Before ended, and never cleared: Task.state reads it so, unlocked
             t.lost, t.lost_at = True, time.monotonic()
-            t.cancel_came = True  # its hard stop, if nothing marked it
+            t.ended_cancelled = True  # its hard stop, if nothing marked it
             self._delivery.begin(t)
         try:
             # Before the end is reported: a wait it wakes finds this settled,
@@ -302,7 +302,7 @@ class Ending:
                 if not entries:
                     # With ended, under the lock a cancel marks the task with:
                     # one made while it was alive counts, one after does not
-                    t.cancel_came = t.was_cancelled()
+                    t.ended_cancelled = t.cancelled_so_far()
                     # Last: lost and the outcome are set before, as Task.state
                     # reads them, unlocked
                     t.ended = True

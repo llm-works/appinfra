@@ -122,7 +122,9 @@ class Runner:
         t = task._t
         if t.lost:  # set before this runs: the handle hears of the loss first
             self._tell(None, None, cancelled=True)
-        cancelled = t.was_cancelled()
+        # Before it is marked ended, which a child's shutdown waits for: told
+        # after, it could be lost. A cancel that comes in between is not told
+        cancelled = t.cancelled_so_far()
         if not self._outcome:
             self._tell((None, None, t.stopped), None, cancelled=cancelled)
             return

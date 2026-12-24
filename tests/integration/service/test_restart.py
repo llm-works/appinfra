@@ -155,13 +155,14 @@ def runs_again(
     target: Target,
     value: Exception | None,
     cancel: Callable[[Task], Any],
+    restart: RestartPolicy = ALWAYS,
 ) -> bool:
     """Whether a run follows one that *cancel* cancels in its finalize(),
     which then ends at once; its run() raised *value*, or returned."""
     steps: Chan[str] = Chan(None)
     hold: Chan[None] = Chan(None)
     probe = Probe(lg, "api", steps, value=value, hold=hold)
-    first = services.spawn(probe, target=target, restart=ALWAYS)
+    first = services.spawn(probe, target=target, restart=restart)
     assert [steps.recv(timeout=DUE) for _ in range(3)][-1] == "finalize"
     cancel(first)
     hold.send(None)
@@ -183,6 +184,19 @@ def test_a_run_cancelled_as_it_finalizes_is_not_restarted(
     assert not runs_again(services, lg, target, value, Task.cancel)
 
 
+def test_nor_is_a_failed_one_its_scheduler_stops(
+    rt: Runtime, services: Services, lg: Logger
+) -> None:
+    def stop_scheduler(_: Task) -> None:
+        assert rt.spawner is not None
+        rt.spawner.cancel()
+
+    # A restart would be due only after the wait for it: it is never scheduled
+    late = RestartPolicy(delay=2 * DUE)
+    value = RuntimeError("its own")
+    assert not runs_again(services, lg, Target.SCHED, value, stop_scheduler, late)
+
+
 def in_a_child(
     lg: Logger,
     target: Target,
@@ -200,10 +214,9 @@ def in_a_child(
 
     services = Services.start(this_task(), Config())
     cancel = Task.cancel if ids is None else elsewhere
-    try:
-        return runs_again(services, lg, target, value, cancel)
-    finally:
-        services.cancel().join(DUE)
+    again = runs_again(services, lg, target, value, cancel)
+    assert services.cancel().join(DUE)
+    return again
 
 
 @HOWS
@@ -212,7 +225,8 @@ def test_nor_is_one_whose_services_is_in_a_process_task(
     rt: Runtime, lg: Logger, target: Target, value: Exception | None
 ) -> None:
     args = (lg, target, value, None, Chan[None](1))
-    assert not rt.spawn(in_a_child, *args, target=ISOLATED).wait(DUE)
+    # Longer than the child's own waits: what fails there is told here
+    assert not rt.spawn(in_a_child, *args, target=ISOLATED).wait(2 * DUE)
 
 
 @HOWS
@@ -229,7 +243,7 @@ def test_nor_is_that_one_cancelled_from_the_main_process(
         (run,) = [task for task in scope.tasks if task.id == run_id]
         run.cancel()
         cancelled.send(None)
-        assert not child.wait(DUE)
+        assert not child.wait(2 * DUE)
 
 
 def test_a_service_removed_ends_and_is_not_restarted(

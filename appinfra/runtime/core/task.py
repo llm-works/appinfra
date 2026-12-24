@@ -788,7 +788,7 @@ class _Task(Member, ABC):
         "exception",
         "exception_tb",
         "stopped",
-        "cancel_came",
+        "ended_cancelled",
         "ended",
         "lost",
         "lost_at",
@@ -819,7 +819,8 @@ class _Task(Member, ABC):
     claims_start: ClassVar[bool] = False
 
     # Whether its end comes with what the call returned or raised; a kind
-    # told only that it ended, and whether it was stopped, says not
+    # told only that it ended, whether it was stopped and whether a cancel
+    # had reached it, says not
     tells_outcome: ClassVar[bool] = True
 
     # Whether it is placed where it runs: None while it is not, then True,
@@ -828,9 +829,9 @@ class _Task(Member, ABC):
     # What is called once that is decided, with None or that error
     on_accepted: list[Callable[[BaseException | None], None]] | None
 
-    # Whether a cancel or kill came before the end: settled as it is marked
-    # ended, or told before by the process it runs in
-    cancel_came: bool
+    # TaskDone.cancelled: settled as it is marked ended, or True before, as it
+    # is lost or the process it runs in told so
+    ended_cancelled: bool
 
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
@@ -864,7 +865,7 @@ class _Task(Member, ABC):
         self.exception: BaseException | None = None
         # The exception's own traceback: each wait raises it from there
         self.exception_tb: TracebackType | None = None
-        self.stopped = self.cancel_came = False
+        self.stopped = self.ended_cancelled = False
         # The runtime's
         self.ended = False  # the task has ended: its call has, or it is lost
         self.lost = self.late_due = False  # past its hard stop; see Ending._send_late()
@@ -1012,10 +1013,10 @@ class _Task(Member, ABC):
         thread, which nothing ends; else once its kill_timeout has passed."""
         return self.kind is TaskKind.THREAD
 
-    def was_cancelled(self) -> bool:
-        """Whether a cancel or kill reached the task, here or where it runs;
-        for one that is ending, not once it has: cancel_came is kept then."""
-        return self.cancel_came or was_reached(self)
+    def cancelled_so_far(self) -> bool:
+        """Whether a cancel or kill has reached the task, here or where it
+        runs. Not for one that has ended: ended_cancelled says so then."""
+        return self.ended_cancelled or was_reached(self)
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:
