@@ -241,13 +241,13 @@ class Tree:
         """Call *fn* on rt-io at *when*, as _Runtime._call_at()."""
         return self._call_at(when, fn)
 
-    def once_ended(self, t: _Task, fn: Callable[[], None]) -> None:
-        """Call *fn* on rt-io as *t* ends."""
+    def once_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call *fn* on rt-io as *t* ends; returns what unregisters it."""
 
         def ended() -> None:
             self._call_at(time.monotonic(), fn)
 
-        self._ending.at_end(t, ended)
+        return self._ending.at_end(t, ended)
 
     def log_failed(self, message: str, e: Exception) -> None:
         """Log that a caller's code failed with *e*, which stops no cancel."""

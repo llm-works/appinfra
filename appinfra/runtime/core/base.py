@@ -794,7 +794,7 @@ class _Runtime:
 
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
-        *cancel*, then log the failure."""
+        *cancel*, log the failure, then see each task end or be lost."""
         try:
             if cancel and self._begin_end(self._tree.default):
                 self._cancel_tree(self._tree.default)
@@ -806,6 +806,9 @@ class _Runtime:
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )
+        # rt-io's timers may be gone, and a join() that began before one still
+        # held was told waits for it without a bound
+        self._tasks_ended(math.inf)
 
     def _not_running(self) -> NotRunningError:
         """What spawn() raises on a runtime not running; under the lock."""

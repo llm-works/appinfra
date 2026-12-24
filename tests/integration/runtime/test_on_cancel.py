@@ -13,6 +13,7 @@ import functools
 import itertools
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
+    Flat,
     NotRunningError,
     Reduced,
     Runtime,
@@ -88,6 +90,12 @@ def waits(said: Said, name: str) -> None:
     said.send(f"{name} runs", timeout=DUE)
     this_task().stop.wait(LONG)
     said.send(f"{name} stopped", timeout=DUE)
+
+
+def ignores_stop(said: Said, release: Chan[None]) -> None:
+    """Run until *release*, whatever its stop says."""
+    said.send("task runs", timeout=DUE)
+    release.recv(LONG)
 
 
 def serves(said: Said, asks: Chan[str], helper: Target) -> None:
@@ -214,7 +222,7 @@ def test_one_held_still_starts_after_the_cancel() -> None:
     with one_worker(slots=1) as rt:  # the owner gives its back as it waits
         task = rt.spawn(holds_one_queued, said, go, target=SCHED)
         assert take(said, 2) == ["first runs", "owner runs"]
-        rt.cancel(DUE)
+        rt.cancel(LONG)
         assert [said.recv(DUE) for _ in range(2)] == ["first stopped", "second runs"]
         go.send(None, timeout=DUE)
         assert take(said, 1) == ["second stopped"]
@@ -266,7 +274,7 @@ def test_a_pipeline_drains_at_its_cancel(rt: Runtime) -> None:
     """Held to their own end: the workers need not be told at all."""
     done: Chan[int] = Chan(None)
     pipeline = Pipeline(rt, Chan(1), done)
-    assert pipeline.cancel(DUE).join(DUE)
+    assert pipeline.cancel(LONG).join(DUE)
     assert sorted(done.recv(DUE) for _ in range(20)) == list(range(20))
 
 
@@ -329,6 +337,7 @@ class Heights(TimeoutPolicy):
 def nests(said: Said, scope_type: type[Scope[Any]]) -> None:
     """Own a scope, a *scope_type*, of one task."""
     scope_type(this_task()).spawn(waits, said, "inner", name="inner")
+    said.send("top runs", timeout=DUE)  # last: a cancel may come now
     this_task().stop.wait(LONG)
 
 
@@ -337,7 +346,7 @@ def test_the_height_of_one_held_counts_what_it_owns(rt: Runtime) -> None:
     base = scope.spawn(waits, said, "base", name="base")
     top = scope.spawn(nests, said, Scope, name="top")
     scope.order = {base: [], top: [base]}
-    assert take(said, 2) == ["base runs", "inner runs"]
+    assert take(said, 3) == ["base runs", "inner runs", "top runs"]
     policy = Heights(LONG)
     scope.cancel(policy).cancels.recv(DUE).tell(top)
     assert scope.join(DUE)
@@ -351,7 +360,7 @@ def test_the_height_of_an_owner_counts_its_scopes_tasks(
     """Also of a scope that is asked only once its owner has its time."""
     said, policy = Said(None), Heights(LONG)
     task = rt.spawn(nests, said, scope_type, name="top")
-    assert take(said, 1) == ["inner runs"]
+    assert take(said, 2) == ["inner runs", "top runs"]
     assert task.cancel(policy).join(DUE)
     assert take(said, 1) == ["inner stopped"]
     assert policy.seen == [("top", 2), ("inner", 1)]
@@ -406,11 +415,38 @@ def test_a_block_left_ends_its_tasks_in_order() -> None:
 @pytest.mark.parametrize("target", list(Target))
 def test_one_never_told_is_killed_at_its_deadline(rt: Runtime, target: Target) -> None:
     """The owner forgets it, or hangs: a join() still ends."""
-    with owned(rt, target) as (scope, _):
-        (task,) = scope.order
-        scope.cancel(0.01)  # not the owner, whose own end would tell it
+    said, release = Said(None), Chan[None](None)
+    with owned(rt) as (scope, _):
+        task = scope.spawn(ignores_stop, said, release, target=target)
+        scope.order = {task: []}
+        take(said, 1)
+        # Not the owner, whose own end would tell it
+        scope.cancel(Flat(0.01, kill_timeout=0.01))
         assert scope.join(DUE)
         assert task._t.stop.is_set() and len(scope.cancels) == 1
+        release.send(None, timeout=DUE)  # a thread runs on, lost
+
+
+def leaves_one(said: Said, go: Chan[None], target: Target) -> None:
+    """End at *go*, a task left in a scope of its own."""
+    Scope(this_task()).spawn(waits, said, "left", target=target)
+    go.recv(LONG)
+
+
+@pytest.mark.parametrize("target", list(Target))
+def test_what_one_held_leaves_is_told_as_it_ends(rt: Runtime, target: Target) -> None:
+    """Not at its deadline, too late to stop in order; nor is the cancel kept
+    until then."""
+    said, go, freed = Said(None), Chan[None](None), threading.Event()
+    scope = Ordered(rt)
+    task = scope.spawn(leaves_one, said, go, target, target=LOCAL)
+    scope.order = {task: []}
+    take(said, 1)
+    scope.cancel(LONG)
+    weakref.finalize(scope.cancels.recv(DUE), freed.set)
+    go.send(None, timeout=DUE)
+    assert take(said, 1) == ["left stopped"]
+    assert freed.wait(DUE)
 
 
 def test_one_held_is_told_as_the_owner_ends(rt: Runtime) -> None:
@@ -422,6 +458,18 @@ def test_one_held_is_told_as_the_owner_ends(rt: Runtime) -> None:
         assert task.join(DUE) and not task.lost
 
 
+def test_the_owner_keeps_no_cancel_whose_tasks_are_all_told(rt: Runtime) -> None:
+    """It may run for long, and cancel many a scope."""
+    freed = threading.Event()
+    with owned(rt, LOCAL) as (scope, _):
+        (task,) = scope.order
+        cancel = scope.cancel(LONG).cancels.recv(DUE)
+        weakref.finalize(cancel, freed.set)
+        cancel.tell(task)
+        del cancel
+        assert task.join(DUE) and freed.wait(DUE)
+
+
 def test_once_the_owner_has_ended_none_is_held(rt: Runtime) -> None:
     """None is left to tell them: on_cancel() is not called."""
     with owned(rt, LOCAL) as (scope, end):
@@ -429,7 +477,7 @@ def test_once_the_owner_has_ended_none_is_held(rt: Runtime) -> None:
         end()
         owner = scope._owner_task()  # Private; None: it ended and is gone
         assert owner is None or rt._ends_within(owner, DUE)
-        rt.cancel(DUE)
+        rt.cancel(LONG)
         assert task.join(DUE) and len(scope.cancels) == 0
 
 
@@ -524,16 +572,19 @@ def test_one_whose_owner_the_main_process_does_not_know_is_held(rt: Runtime) -> 
 
 
 def test_each_cancel_holds_anew_and_the_earliest_deadline_holds(rt: Runtime) -> None:
-    with owned(rt, LOCAL) as (scope, _):
-        (task,) = scope.order
-        rt.cancel(DUE)
-        first = scope.cancels.recv(DUE)
-        rt.cancel(5.0)
-        second = scope.cancels.recv(DUE)
-        first.tell(task)
-        later = task._t.deadline  # Private
-        second.tell(task)
-        assert task._t.deadline <= later
+    said, release = Said(None), Chan[None](None)
+    with owned(rt) as (scope, _):
+        task = scope.spawn(ignores_stop, said, release, target=LOCAL)
+        scope.order = {task: []}
+        take(said, 1)
+        for timeout in (LONG, DUE, LONG):
+            rt.cancel(timeout)
+        deadlines = []
+        for _ in range(3):
+            scope.cancels.recv(DUE).tell(task)
+            deadlines.append(task._t.deadline)  # Private
+        release.send(None, timeout=DUE)
+        assert deadlines[0] > deadlines[1] == deadlines[2]
         assert task.join(DUE)
 
 
@@ -545,14 +596,15 @@ def test_a_kill_reaches_one_held(rt: Runtime, target: Target) -> None:
         assert scope.join(DUE) and len(scope.cancels) == 0
 
 
+def die() -> None:
+    """End the thread this is called on, rt-io here."""
+    raise SystemExit
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 @pytest.mark.parametrize("held", [False, True], ids=["before", "after"])
 def test_one_held_is_told_if_rt_io_dies(held: bool) -> None:
     """Its timer is gone; *held*: the cancel came first."""
-
-    def die() -> None:
-        raise SystemExit
-
     told = False
     with (
         pytest.raises(RuntimeFailedError),
@@ -561,12 +613,42 @@ def test_one_held_is_told_if_rt_io_dies(held: bool) -> None:
     ):
         (task,) = scope.order
         if held:
-            rt.cancel(DUE)
+            rt.cancel(LONG)
             scope.cancels.recv(DUE)
         assert rt._io is not None  # Private
         rt._io.call_soon(die)
         told = task._t.stop.wait(DUE)
     assert told
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_join_waiting_for_one_held_ends_if_rt_io_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failure gives it its deadline once the join() has looked for one."""
+    said, release = Said(None), Chan[None](None)
+    rt = Runtime(quiet_lg(), local_config())
+    rt.start()
+    scope = Ordered(rt)
+    task = scope.spawn(ignores_stop, said, release, target=LOCAL)
+    scope.order = {task: []}
+    take(said, 1)
+    rt.cancel(LONG)
+    wait, io = rt._ends_within, rt._io  # Private
+    assert io is not None
+
+    def dies_meanwhile(t: Any, timeout: float | None) -> bool:
+        io.call_soon(die)
+        return wait(t, timeout)
+
+    monkeypatch.setattr(rt, "_ends_within", dies_meanwhile)
+    monkeypatch.setattr(rt, "_end_policy", Flat(0.0, kill_timeout=0.0))
+    try:
+        with pytest.raises(RuntimeFailedError):
+            rt.join(DUE)
+        assert task._t.lost
+    finally:
+        release.send(None, timeout=DUE)  # its thread still runs
 
 
 class Fails(Ordered):
@@ -586,7 +668,7 @@ def test_an_on_cancel_that_fails_holds_none(
     scope = Fails(rt)
     task = scope.spawn(waits, Said(None), "task", target=LOCAL)
     scope.order = {task: []}
-    rt.cancel(DUE)
+    rt.cancel(LONG)
     assert task.join(DUE)
     warning.assert_called_once()
     assert warning.call_args.args == ("on_cancel failed",)
@@ -597,9 +679,10 @@ def test_an_interrupt_in_on_cancel_leaves_none_uncancelled(rt: Runtime) -> None:
     scope = Fails(rt)
     scope.error = KeyboardInterrupt()
     task = scope.spawn(waits, Said(None), "task", target=LOCAL)
+    scope.order = {task: []}
     beside = rt.spawn(waits, Said(None), "beside", target=LOCAL)
     with pytest.raises(KeyboardInterrupt):
-        rt.cancel(DUE)
+        rt.cancel(LONG)
     assert task.join(DUE) and beside.join(DUE)
 
 
@@ -632,7 +715,7 @@ def test_what_cannot_be_held_is_refused(rt: Runtime) -> None:
         cancel.tell(one)  # once this returns
 
     scope.ask = ask
-    assert scope.cancel(DUE).join(DUE)
+    assert scope.cancel(LONG).join(DUE)
     # on_cancel() did not raise: that would be logged, and hold none
     assert len(kept) == 1 and list(kept[0]._held) == [one]  # Private
     with pytest.raises(RuntimeError, match="has returned"):
@@ -645,7 +728,7 @@ def test_a_cancelled_scope_takes_no_more_tasks(rt: Runtime, empty: bool) -> None
     scope = Ordered(rt)
     if not empty:
         scope.order = {scope.spawn(waits, Said(None), "task", target=LOCAL): []}
-    rt.cancel(DUE)
+    rt.cancel(LONG)
     with pytest.raises((StoppedError, NotRunningError)):
         scope.spawn(waits, Said(None), "late", target=LOCAL)
     for task in scope.order:
@@ -675,7 +758,7 @@ def owns_a_spawner(
     scope.order = {task: []}
     said.send("owner runs", timeout=DUE)  # a cancel may come now
     if cancels:
-        scope.cancel(DUE)
+        scope.cancel(LONG)
     cancel = scope.cancels.recv(LONG)
     said.send("cancelled", timeout=DUE)
     tell.recv(LONG)
@@ -704,7 +787,7 @@ def test_one_held_adds_none_to_its_scope(
         assert take(said, 3) == ["cancelled", *started]
     else:
         assert take(said, 2) == started
-        (rt if by == "runtime" else task).cancel(DUE)
+        (rt if by == "runtime" else task).cancel(LONG)
         assert take(said, 1) == ["cancelled"]
     go.send(None, timeout=DUE)
     heard = [said.recv(DUE)]
@@ -741,7 +824,7 @@ def test_a_join_does_not_tell_one_held(rt: Runtime) -> None:
     """It cancels what no cancel reached, which this one is not."""
     with owned(rt, LOCAL) as (scope, _):
         (task,) = scope.order
-        rt.cancel(DUE)
+        rt.cancel(LONG)
         assert not rt.join(0.0)
         assert not task._t.stop.is_set()
         scope.cancels.recv(DUE).tell(task)

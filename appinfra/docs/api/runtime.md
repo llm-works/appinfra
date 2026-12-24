@@ -1040,8 +1040,9 @@ One that raises a `BaseException` past it, such as `SystemExit`, or a fault in t
 code, ends the thread. Nothing restarts it: the runtime fails, as a function does on an exception.
 
 - every task is cancelled, as `cancel()` does unless a cancel or a kill came first, from a thread
-  of its own (`appinfra-rt-fail`), and the failure is logged as an error. As after a `cancel()`,
-  the runtime's [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
+  of its own (`appinfra-rt-fail`), and the failure is logged as an error. One still running past
+  its time is lost, also if nothing calls `join()`. As after a `cancel()`, the runtime's
+  [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
 - `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
   that ended the thread, and its message names the thread
 - `join()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
@@ -1641,6 +1642,7 @@ ended, or been killed at its deadline.
 Holding a task gives it no more time, and an order that goes wrong keeps no task running:
 
 - a held task not told by its deadline is told then, and killed
+- what a held task leaves in scopes of its own is told as that task ends
 - what is still held as the scope's owner ends is told at once, and so it is if the runtime fails.
   A cancel that comes once the owner has ended reaches every task at once, without `on_cancel()`
 - an `on_cancel()` that raises holds nothing: every task is told, and the exception is logged

@@ -15,6 +15,7 @@ from collections.abc import Callable, Container, Iterable
 from typing import Any
 
 from ...chan.io import Timer
+from ..ends import _noop
 from ..task import Task
 from .node import Branch
 from .reach import Reach, due_at
@@ -48,6 +49,8 @@ class ScopeCancel:
         # Those held and not told yet, each with the timer that tells it at
         # the latest; None until on_cancel() has returned
         self._untold: dict[Task, Timer | None] | None = None
+        # Unregisters _tell_all() from the owner's end; let go with the last told
+        self._forget_owner: Callable[[], None] = _noop
 
     def hold(self, task: Task, *, below: Iterable[Task] = ()) -> None:
         """Leave *task* running until tell(), or until all those held below it
@@ -87,9 +90,12 @@ class ScopeCancel:
                 return
             if task not in self._untold:
                 return
-            timer = self._untold.pop(task)
+            timer, forget = self._untold.pop(task), _noop
+            if not self._untold:
+                forget, self._forget_owner = self._forget_owner, _noop
         if timer is not None:
             timer.cancel()
+        forget()
         task._cancel_as(self._held[task])
 
     def _carry_out(
@@ -128,8 +134,8 @@ class ScopeCancel:
 
     def _release(self) -> None:
         """Let tell() tell: those told in on_cancel() now, each other one once
-        all below it have ended, and at the latest at its deadline, or as the
-        scope's owner ends."""
+        all below it have ended, and at the latest at its deadline, or as it or
+        the scope's owner ends."""
         now, timers = time.monotonic(), {}
         for task, ctx in self._held.items():
             due = due_at(ctx, now)
@@ -137,20 +143,25 @@ class ScopeCancel:
             timers[task] = None if due == math.inf else self._tree.call_at(due, tell)
         with self._lock:
             self._untold, early = timers, self._early
-        for task in self._above:
+        for task in self._held:
             self._tree.once_ended(task._t, functools.partial(self._ended, task))
         run_each(functools.partial(self.tell, task) for task in early)
         owner: Any = self._scope._owner_task()
         if owner is not None and self._untold:
-            self._tree.once_ended(owner, self._tell_all)
+            forget = self._tree.once_ended(owner, self._tell_all)
+            with self._lock:
+                if self._untold:  # else the last was told meanwhile
+                    self._forget_owner, forget = forget, _noop
+            forget()
 
     def _ended(self, task: Task) -> None:
-        """rt-io: *task* has ended; tell those that no other is held below."""
-        above = self._above[task]
+        """rt-io: *task* has ended; tell it, for what it left in its scopes,
+        and those that no other is held below."""
+        above = self._above.get(task, ())
         with self._lock:
             self._waits.subtract(above)
             ready = [other for other in above if not self._waits[other]]
-        run_each(functools.partial(self.tell, other) for other in ready)
+        run_each(functools.partial(self.tell, other) for other in (task, *ready))
 
     def _tell_all(self) -> None:
         """Tell every task still held."""
