@@ -30,7 +30,7 @@ from appinfra.service import (
 from appinfra.service.book import Book
 from appinfra.service.manager import _serve, manage
 from appinfra.service.messages import Current, Forget, Message, Remove
-from tests.helpers.book import FakeScope, ready, respawn, spawn, stub
+from tests.helpers.book import FakeScope, cancel, ready, respawn, spawn, stub
 
 ONCE = RestartPolicy(delay=1.0, max_restarts=1)
 NOW = RestartPolicy(delay=0.0)
@@ -315,13 +315,24 @@ class TestStopping:
         _serve(book, Chan(None), Chan(None), stop)
         assert scope.respawned == []
 
-    def test_a_lookup_left_in_the_inbox_is_answered(self) -> None:
+    def test_none_is_spawned_from_the_cancel_on(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """Before the manager sees its stop: not one due, nor for a run that fails."""
+        spawn(book, scope, 1, restart=NOW)
+        spawn(book, scope, 2, name="other", restart=NOW)
+        book.ended(fail(scope, 1, RuntimeError()))
+        cancel(book, scope)
+        book.ended(fail(scope, 2, RuntimeError()))
+        assert book.expire(5.0) is None and scope.respawned == []
+
+    def test_a_lookup_left_in_the_inbox_is_answered(self, book: Book) -> None:
         inbox: Chan[Message] = Chan(None)
         reply: ChanReply[Any] = ChanReply()
         inbox.post(Current("svc", None, reply))
         stop = StopSignal()
         stop.set()
-        manage(MagicMock(), inbox, Chan(None), MagicMock(), stop, MagicMock())
+        manage(book, inbox, Chan(None), stop)
         assert reply.wait(0) is None
 
 

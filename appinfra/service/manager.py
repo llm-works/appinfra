@@ -2,43 +2,34 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The manager of a Services, its supervisor: the one owner of its services'
-names, dependencies, restarts and stop."""
+names, dependencies and restarts. Their stop is their scope's (scope.py)."""
 
 from __future__ import annotations
 
 import time
-from typing import Any
 
-from ..log import Logger
 from ..runtime import (
     Chan,
     ChanClosedError,
     ChanRecv,
-    Scope,
     StoppedError,
     StopSignal,
     TaskDone,
     select,
 )
-from .book import Book, Respawn
-from .messages import Current, Finalizing, Forget, Message, Remove, Spawned, Stopped
+from .book import Book
+from .messages import Current, Forget, Message, Remove, Spawned, Stopped
 
 
 def manage(
-    lg: Logger,
-    inbox: Chan[Message],
-    ends: Chan[TaskDone],
-    scope: Scope[Any],
-    stop: StopSignal,
-    respawn: Respawn,
+    book: Book, inbox: Chan[Message], ends: Chan[TaskDone], stop: StopSignal
 ) -> None:
-    """Serve *inbox* and *ends* until *stop*, then until the services, which
-    the cancel reached with it, have ended: each after those depending on it."""
-    book = Book(lg, scope, respawn)
+    """Serve *inbox* and *ends* until *stop*, then until the services of
+    *book*, whose scope the cancel reached too, have ended."""
     try:
         _serve(book, inbox, ends, stop)
         book.stop_restarts()
-        _end(book, inbox, ends, stop)
+        _end(book, inbox, ends)
     finally:
         inbox.close()
         _drain(inbox)
@@ -62,41 +53,29 @@ def _serve(
             continue
         except StoppedError:
             return
-        _take(book, value, inbox, stop)
+        _take(book, value, inbox)
 
 
-def _end(
-    book: Book, inbox: Chan[Message], ends: Chan[TaskDone], stop: StopSignal
-) -> None:
+def _end(book: Book, inbox: Chan[Message], ends: Chan[TaskDone]) -> None:
     """Take messages and ends until every run taken has ended."""
     cases = (ChanRecv(inbox), ChanRecv(ends))
     while book.running():
         _, value = select(*cases)
-        _take(book, value, inbox, stop)
+        _take(book, value, inbox)
 
 
-def _take(
-    book: Book, value: Message | TaskDone, inbox: Chan[Message], stop: StopSignal
-) -> None:
+def _take(book: Book, value: Message | TaskDone, inbox: Chan[Message]) -> None:
     """Take *value*, a message or an end, into *book*."""
     if isinstance(value, TaskDone):
         # The messages buffered first: the task's own were sent before it ended
         while True:
             try:
-                _take_one(book, inbox.recv(timeout=0), stop)
+                _take_message(book, inbox.recv(timeout=0))
             except TimeoutError:
                 break
         book.ended(value)
     else:
-        _take_one(book, value, stop)
-
-
-def _take_one(book: Book, msg: Message, stop: StopSignal) -> None:
-    """Take *msg*, the stop looked at first: set before any service's, so a
-    run it stopped, asking to finalize, is held."""
-    if stop.is_set():
-        book.stop_restarts()
-    _take_message(book, msg)
+        _take_message(book, value)
 
 
 def _take_message(book: Book, msg: Message) -> None:
@@ -111,15 +90,13 @@ def _take_message(book: Book, msg: Message) -> None:
         book.remove(msg)
     elif isinstance(msg, Stopped):
         book.stopped(msg)
-    elif isinstance(msg, Finalizing):
-        book.finalizing(msg)
     else:
         book.ready(msg)
 
 
 def _drain(inbox: Chan[Message]) -> None:
-    """Answer the lookups, removals and finalize asks left in the closed
-    *inbox*: no run follows, and each run asking finalizes at once."""
+    """Answer the lookups and removals left in the closed *inbox*: no run
+    follows."""
     # A spawn left there is not taken: the scope's cancel stops its task
     while True:
         try:
@@ -128,5 +105,3 @@ def _drain(inbox: Chan[Message]) -> None:
             return
         if isinstance(msg, Current | Remove):
             msg.reply.answer(None)
-        elif isinstance(msg, Finalizing):
-            msg.reply.answer(None)  # it finalizes at once

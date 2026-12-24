@@ -23,7 +23,7 @@ from ..runtime import (
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Finalizing, Message, Readiness, Ready, Stopped
+from .messages import Message, Readiness, Ready, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -74,16 +74,13 @@ async def run(
             closing = loop_closing()
             raise
         finally:
-            await _finalize(service, steps, closing, inbox)
+            await _finalize(service, steps, closing)
     finally:
         _tell_if_stopped(service, inbox)
 
 
-async def _finalize(
-    service: Service, steps: Steps, closing: bool, inbox: Chan[Message]
-) -> None:
-    """Call finalize(), unless the runtime's loop is *closing*: with its stop
-    set, once the services depending on *service* have ended."""
+async def _finalize(service: Service, steps: Steps, closing: bool) -> None:
+    """Call finalize(), unless the runtime's loop is *closing*."""
     if closing:
         # The loop's last wait has no bound: a finalize() now could hold it
         # for good, and a sync run() may still be running on its thread
@@ -92,18 +89,8 @@ async def _finalize(
             "finalize skipped: the runtime closed during run()", extra=extra
         )
         return
-    me = this_task()
-
-    async def end() -> None:
-        if service.stopping.is_set():
-            with contextlib.suppress(ChanClosedError):  # the Services has stopped
-                await inbox.acall(lambda reply: Finalizing(me.id, reply))
-        with _finalizing(service):
-            await me.call(steps(service.finalize))
-
-    # One call through the cancel that stopped it: the cancel is raised as
-    # its first such call ends
-    await me.call(end, uninterrupted=True)
+    with _finalizing(service):  # through the cancel that stopped it
+        await this_task().call(steps(service.finalize), uninterrupted=True)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:

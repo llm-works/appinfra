@@ -5,15 +5,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 from appinfra.runtime import Promise, Target, TaskDone
 from appinfra.service import RestartPolicy, Service
 from appinfra.service.book import Book
 from appinfra.service.messages import Launch, Readiness, Ready, Spawned
+from appinfra.service.scope import ServicesScope
 
 
 class FakeScope:
@@ -34,6 +35,39 @@ class FakeScope:
     def end(self, task_id: int) -> TaskDone:
         del self.tasks[task_id]
         return TaskDone(task_id, "svc", None, None)
+
+
+class FakeCancel:
+    """A ScopeCancel as on_cancel() uses it, its tasks by id: those held, each
+    with those it is held below, and those told."""
+
+    def __init__(self) -> None:
+        self.held: dict[int, list[int]] = {}
+        self.told: list[int] = []
+
+    def hold(self, task: Any, *, below: Iterable[Any] = ()) -> None:
+        self.held[task.id] = [other.id for other in below]
+
+    def tell(self, task: Any) -> None:
+        self.told.append(task.id)
+
+
+class Cancelled(ServicesScope):
+    """The scope of *book*'s services, its tasks those of *tasks*: no more of
+    a Scope than on_cancel() uses."""
+
+    def __init__(self, book: Book, tasks: Any) -> None:
+        self.book, self._fake = book, tasks
+
+    def task(self, task_id: int) -> Any:
+        return self._fake.task(task_id)
+
+
+def cancel(book: Book, tasks: Any) -> FakeCancel:
+    """A cancel that comes to the scope of *book*'s services."""
+    came = FakeCancel()
+    Cancelled(book, tasks).on_cancel(came)  # type: ignore[arg-type]
+    return came
 
 
 class Run:

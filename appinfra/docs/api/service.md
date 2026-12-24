@@ -1,7 +1,7 @@
 # Service Module
 
 Long-running work, each service a task of [`appinfra.runtime`](runtime.md): started in dependency
-order, watched until ready, and finalized in reverse order within a time bound.
+order, watched until ready, and stopped in reverse order within a time bound.
 
 ## Overview
 
@@ -15,10 +15,10 @@ order, watched until ready, and finalized in reverse order within a time bound.
 - **Readiness**: a service is ready as `run()` begins, or once it calls `ready()` itself; its
   start takes as long as it takes, and a wait on it is bounded by the waiter
 - **Dependencies**: a service names the services it needs in `depends_on`; it starts once each
-  of them is ready and finalizes before them
+  of them is ready and is stopped before them
 - **An ordered, bounded stop**: `Services.cancel()`, or a stop of the runtime, stops every
-  service; each finalizes after the services depending on it, and the runtime kills one that has
-  not ended within the cancel's timeout
+  service, each once the services depending on it have ended; the runtime kills one that has not
+  ended within its share of the cancel's timeout
 - **Where services run**: in a worker of a `Scheduler` by default, in the caller's process with
   `Target.LOCAL`, or in a process of its own with `Target.ISOLATED`
 - **Restarts**: a service spawned with a `RestartPolicy` runs again after its run ends
@@ -194,37 +194,36 @@ service's task has ended and no restart of it is due.
 
 A service's own `task.cancel()` stops it alone, at once, whatever depends on it.
 
-The services run in a scope the `Services` task owns. `services.cancel(timeout)` stops them all,
-and so does a stop of the runtime the `Services` is on: the cancel reaches the `Services` and its
-services as it reaches any task and the scope it owns (see the runtime's
-[Stopping](runtime.md#stopping)). Every service is told to stop at once. They end in reverse
-dependency order: a service whose `run()` has ended calls `finalize()` only once every service
-depending on it has ended. A dependency leaves its `run()` at the same stop as its dependents, so
-from the stop on nothing serves them: what a dependent's stop or `finalize()` does cannot count on
-a dependency's `run()`. What the order guarantees is that a dependency has not finalized yet, so
-what its `setup()` made is still there for its dependents' `finalize()`.
+`services.cancel(timeout)` stops all services, and so does a stop of the runtime the `Services`
+is on (see the runtime's [Stopping](runtime.md#stopping)). They stop in reverse dependency order:
+a service is told to stop once every service depending on it has ended, `finalize()` included.
+Until then its `run()` goes on and serves them, so a dependent can still use it in its own
+`finalize()`. Services that do not depend on each other stop at the same time. From the cancel on,
+no service is started or restarted.
 
-The order holds while the services end within the cancel's timeout. All of them share its
-deadline: a service that overruns it is lost, and so are those held for it. Each of them then
-finalizes, if it can, on a thread nothing waits for, as the ends come in. Their `finalize()`
-calls may overlap, and may still run after `services.join()` returns.
+The runtime kills a service that has not ended in its time. That time comes from the cancel's
+policy (see [A cancel's timeout](runtime.md#a-cancels-timeout)), with each service a level below
+those it depends on, and one that depends on none a level below the `Services`. It counts from the
+cancel, not from when the service is told to stop. The default policy gives each level 0.7 of the
+time of the one above, so the first to stop is also the first due:
 
 ```
-web depends on api, api on db; all three are told to stop at once
+web depends on api, api on db; rt.cancel() at the defaults (stop_timeout 5 s)
 
-web: finalizes as its run() ends
-api: finalizes once web has ended
-db:  finalizes once api has ended
+       told to stop            killed, counted from the cancel
+web    at once                 after 1.0 s
+api    once web has ended      after 1.7 s
+db     once api has ended      after 2.9 s
 ```
 
-The cancel's timeout bounds the stop, and the runtime does the kills: the services have what the
-cancel's policy gives a level down (see [A cancel's timeout](runtime.md#a-cancels-timeout)), and
-the `Services` task the rest. A cancel given no timeout has the runtime's `stop_timeout`: at the
-defaults, the services get 2.9 s to end. Past that they are killed: a `Service` on a thread is
-lost at once, since nothing can interrupt it; an `AsyncService` or an `ISOLATED` service gets
-0.6 s more to end.
-`services.cancel(30.0)`, `rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config
-gives them more. A service killed counts as ended, and those it depended on go on.
+A service that hangs is killed at its own time, which leaves those it depends on the rest of
+theirs: a service killed counts as ended. A `Service` on a thread is lost at once, since nothing
+can interrupt it; an `AsyncService` or an `ISOLATED` one has a moment more to end.
+
+The deeper the graph, the less time its first to stop have. `services.cancel(30.0)`,
+`rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config gives every level more: of
+30 s, `web` above has 9.3 s. `Flat` gives each level the whole time, and so none a time of its
+own: one that hangs uses up that of the services it depends on.
 
 Ctrl-C in a terminal is such a stop: it leaves the `with Runtime(lg) as rt:` block, whose cancel
 ends the services in this order, `ISOLATED` and Scheduler ones included, since a child process
@@ -237,14 +236,18 @@ systemd that takes `KillMode=mixed` (see the runtime's
 A kill is `Task.kill()`. A `Service` on a thread that ignores its stop cannot be ended: its task
 is lost at the kill, with a warning, and its thread is left running. An `AsyncService` is
 interrupted where it awaits, and an `ISOLATED` one is sent SIGKILL: each has the cancel's
-`kill_timeout` to end before it is lost. The cancel reaches what else is in the scope too: a
-spawn the manager had not taken yet, and tasks the services spawned through `this_task()`.
+`kill_timeout` to end before it is lost.
 
 ## Tasks a service spawns
 
 A task that a service's `run()` spawns through `this_task()` is a sibling of the service, not a
-child: it runs on when the service stops, and is stopped with the `Services`, as its services
-are. A task that must end with the service runs in a `Scope` opened in `run()`:
+child: it runs on when the service ends, and has no place in the order of a stop. A stop of the
+`Services` tells it to stop at once, while its service may still serve those depending on it, and
+one spawned from then on is refused with `StoppedError` or stopped right away.
+
+A task that must run as long as the service, and end with it, runs in a `Scope` opened in `run()`.
+That scope takes tasks until the service itself is told to stop, so a service that runs a task per
+request spawns them there:
 
 ```python
 from appinfra.log import Logger

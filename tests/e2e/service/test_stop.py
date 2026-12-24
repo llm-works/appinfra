@@ -115,8 +115,8 @@ def stop_ordered(
 def test_a_signal_stops_the_services_in_dependency_order(
     tmp_path: Path, stop: Callable[[Program], None], code: int
 ) -> None:
-    """Under the App framework: each service finalizes after its dependents,
-    those in child processes and a Scheduler worker included."""
+    """Under the App framework: each service runs until its dependents have
+    finalized, those in child processes and a Scheduler worker included."""
     exit_code, marked = stop_ordered("tests.e2e.service.ordered", tmp_path, stop)
     assert marked == dict.fromkeys(SERVICES, "in order")
     assert exit_code == code
