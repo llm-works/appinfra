@@ -307,6 +307,26 @@ def test_one_retired_from_another_thread_ends_its_wait_and_returns(
     assert first.state is TaskState.SUCCEEDED
 
 
+@pytest.mark.parametrize("raised", [None, StoppedError()])
+@pytest.mark.parametrize("step", ["setup", "run"])
+def test_one_cancelled_once_it_has_retired_is_stopped(
+    services: Services, lg: Logger, step: str, raised: Exception | None
+) -> None:
+    """However the step it retired in then ends, as any run cancelled in it."""
+    told: Chan[str] = Chan(None)
+    go: Chan[None] = Chan(None)
+    ends = {"setup_error" if step == "setup" else "value": raised}
+    probe = Probe(lg, "api", told, retires_in=step, go=go, **ends)
+    task = services.spawn(probe, target=LOCAL)
+    while told.recv(timeout=DUE) != step:
+        pass
+    assert probe.stopping.wait(DUE)  # it has retired
+    task.cancel()
+    go.send(None)
+    assert task.join(DUE)
+    assert task.state is TaskState.STOPPED
+
+
 def test_one_failed_before_it_retires_stays_so(services: Services, lg: Logger) -> None:
     """On another task's stop, and retired by its finalize()."""
     raised = StoppedError("another's")

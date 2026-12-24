@@ -1347,8 +1347,9 @@ result = reply.recv(timeout=5.0)
   is dropped instead. For a sender that must know its value arrived, `send()` or `asend()`
 - `flush()` on a proxy waits until what its process posted is written to the link, so that it
   arrives though the process then dies. It is not told of a value the home drops, and raises
-  `ChanClosedError` if the link ends first. Any thread may call it: on an event loop's thread it
-  blocks the loop, some 50 µs, or as long as the link is backed up. In the home it does nothing
+  `ChanClosedError` if the link ends first. Any thread may call it but the runtime's I/O thread: on
+  an event loop's thread it blocks the loop, some 50 µs, or as long as the link is backed up. In
+  the home it does nothing
 - limits of `post()`: as any send on an unbounded channel it has no back-pressure, so values a
   receiver does not keep up with pile up in the home's memory. A bounded channel of another
   process has no send that never waits: `send(v, timeout=0)` still waits for the home's answer,

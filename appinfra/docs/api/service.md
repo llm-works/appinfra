@@ -216,7 +216,7 @@ It is not a cancel: nothing bounds the time the run takes to end, a `run()` that
 its result, and an `AsyncService` is not interrupted. That one returns after the call, or awaits
 `self.stopping.stopped()` where it waits. Retired in `setup()`, the service never runs, and
 `finalize()` follows. A run that ends with a `StoppedError` once it has retired counts as one that
-returned `None`: its task's `state` is `SUCCEEDED`, also if a cancel came after the call.
+returned `None`: its task's `state` is `SUCCEEDED`, or `STOPPED` if it was cancelled too.
 
 `services.cancel(timeout)` stops all services, and so does a stop of the runtime the `Services`
 is on (see the runtime's [Stopping](runtime.md#stopping)). They stop in reverse dependency order:

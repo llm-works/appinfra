@@ -30,7 +30,7 @@ class Probe(Service):
     "setup" or "run", which ends its worker's process; in run(), once a value
     comes on *go*. *hold*: finalize() then waits for a value on it, so the task
     does not end before. *retires_in*: "setup", "run" or "finalize", which calls
-    retire().
+    retire(), then waits for a value on *go*, if given.
     """
 
     def __init__(
@@ -64,10 +64,16 @@ class Probe(Service):
     def name(self) -> str:
         return self._name
 
+    def _retires(self, step: str) -> None:
+        """Retire, if it does so in *step*."""
+        if self._retires_in == step:
+            self.retire()
+            if self._go is not None:
+                self._go.recv(timeout=DUE)
+
     def setup(self) -> None:
         self._steps.send("setup", timeout=DUE)
-        if self._retires_in == "setup":
-            self.retire()
+        self._retires("setup")
         if self._dies_in == "setup":
             os._exit(1)
         if self._setup_waits:
@@ -77,8 +83,7 @@ class Probe(Service):
 
     def run(self) -> Any:
         self._steps.send("run", timeout=DUE)
-        if self._retires_in == "run":
-            self.retire()
+        self._retires("run")
         announces = self.announces_ready and not self._never_ready
         if announces and not isinstance(self._value, BaseException):
             self.ready()
@@ -94,8 +99,7 @@ class Probe(Service):
 
     def finalize(self) -> None:
         self._steps.send("finalize", timeout=DUE)
-        if self._retires_in == "finalize":
-            self.retire()
+        self._retires("finalize")
         if self._hold is not None:
             self._hold.recv(timeout=DUE)
         if self._finalize_error is not None:

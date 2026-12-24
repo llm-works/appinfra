@@ -83,15 +83,23 @@ async def run(
     except BaseException as e:
         # Before finalize(): a retire() in there did not bring this error
         retired = news.retired and isinstance(e, StoppedError)
-        # The cancel that stopped it, raised by the call once finalize()
-        # has ended, would replace the error
-        with contextlib.suppress(asyncio.CancelledError):
-            await _finalize(service, steps)
-        if retired:
+        cancelled = await _finalize_failed(service, steps)
+        if retired and not cancelled:
             return None
         raise
     await _finalize(service, steps)
     return result
+
+
+async def _finalize_failed(service: Service, steps: Steps) -> bool:
+    """_finalize(), run() having raised; True if a cancel stopped the service."""
+    try:
+        await _finalize(service, steps)
+    except asyncio.CancelledError:
+        # That cancel, raised by the call once finalize() has ended: it would
+        # replace run()'s error
+        return True
+    return False
 
 
 async def _finalize(service: Service, steps: Steps) -> None:
