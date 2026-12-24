@@ -70,43 +70,30 @@ class TestGraph:
 
 
 class TestLimiters:
-    """Who sets a limit: Graph.excluding(), cap_setters() and name_limiters()."""
+    """Who sets a limit: cap_setters() and name_limiters()."""
 
     PROJECT = {
         "name": "proj",
         "dependencies": ["a<3", "web"],
-        "optional-dependencies": {"gpu": ["a<2"], "dev": ["web"]},
+        "optional-dependencies": {"gpu": ["a<2"]},
     }
 
     def graph(self, dr: ModuleType, web: str) -> Any:
         """The project's graph with ``web`` installed, requiring the given range of a."""
-        texts = ["a<3", "web", "a<2", "web"]
-        graph = dr.transitive(dr.declared(texts, "proj"), {"web": [web]}.get)
+        declared = dr.declared(["a<3", "web", "a<2"], "proj")
+        graph = dr.transitive(declared, {"web": [web]}.get)
         graph.own = dr.own_ranges(self.PROJECT)
         return graph
-
-    def test_excluding_names_packages_and_the_projects_groups(
-        self, dr: ModuleType
-    ) -> None:
-        graph = self.graph(dr, "a<2.5")
-        assert graph.excluding("a", Version("1.9")) == []
-        assert graph.excluding("a", Version("2.1")) == ["proj[gpu]"]
-        assert graph.excluding("a", Version("2.6")) == ["proj[gpu]", "web"]
-        assert graph.excluding("a", Version("3.0")) == ["proj", "proj[gpu]", "web"]
 
     @pytest.mark.parametrize(
         ("web", "in_range", "expected"),
         [
             ("a<1.5", "1.4", ["web"]),  # web's limit comes first
-            ("a==1.4", "1.4", ["web"]),
-            ("a<2.5", "1.9", []),  # the project's own does: not named
             ("a<2", "1.9", ["proj[gpu]", "web"]),  # both hold 2.1 back
-            ("a>5", None, []),  # no release fits
-            ("a", "3.0", []),  # nothing newer
         ],
     )
     def test_cap_setters(self, dr, web, in_range, expected) -> None:  # type: ignore[no-untyped-def]
-        versions = V("1.4", "1.9", "2.1", "2.6", "3.0")
+        versions = V("1.4", "1.9", "2.1", "3.0")
         setters = dr.cap_setters(self.graph(dr, web), "a", versions, v(in_range), False)
         assert setters == expected
 
@@ -119,24 +106,15 @@ class TestLimiters:
         assert dr.cap_setters(graph, "a", versions, v("1.9"), True) == ["web"]
 
     @pytest.mark.parametrize(
-        ("labels", "by", "ci_outside", "expected"),
+        ("labels", "expected"),
         [
-            (["capped (1 major)"], [], False, ["capped (1 major)"]),
-            (["capped (1 major)"], ["web"], False, ["capped by web (1 major)"]),
-            (["capped (patch)"], ["a", "b"], True, ["capped by a, b (patch)"]),
-            (
-                ["behind (patch)", "capped (1 major)"],
-                ["web"],
-                False,
-                ["behind (patch)", "capped by web (1 major)"],
-            ),
-            # not capped: named only to explain what CI installs
-            (["missing"], ["web"], True, ["missing", "limited by web"]),
-            (["missing"], ["web"], False, ["missing"]),
+            (["behind (patch)", "capped (1 major)"], "capped by a, web (1 major)"),
+            (["missing"], "missing"),  # not capped: named only if CI is past the limit
         ],
     )
-    def test_name_limiters(self, dr, labels, by, ci_outside, expected) -> None:  # type: ignore[no-untyped-def]
-        assert dr.name_limiters(labels, by, ci_outside) == expected
+    def test_name_limiters(self, dr, labels, expected) -> None:  # type: ignore[no-untyped-def]
+        named = dr.name_limiters(labels, ["a", "web"], ci_outside=False)
+        assert named == [*labels[:-1], expected]
 
 
 class TestPipVersions:

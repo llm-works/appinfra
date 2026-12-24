@@ -109,10 +109,10 @@ class Graph:
 
     def excluding(self, name: str, release: Version) -> list[str]:
         """Who requires ``name`` in a range without ``release``, by distribution or ``own`` key."""
-        installed = {who: r for who, r in self.edges.items() if who != self.root}
+        # own has the root's key too: its base dependencies, in place of all it requires
         return sorted(
             who
-            for who, ranges in {**installed, **self.own}.items()
+            for who, ranges in {**self.edges, **self.own}.items()
             if name in ranges and not ranges[name].contains(release, prereleases=True)
         )
 

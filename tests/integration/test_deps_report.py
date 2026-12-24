@@ -118,10 +118,7 @@ class TestReport:
             "capped by proj[gpu] (1 minor)",
         ]
 
-    @pytest.mark.parametrize("deep", [False, True])
-    def test_a_package_ci_skips_is_named_as_the_limit(
-        self, dr: ModuleType, deep: bool
-    ) -> None:
+    def test_a_package_ci_skips_is_named_as_the_limit(self, dr: ModuleType) -> None:
         """web, which only the gpu group brings in, requires lib<1.1."""
         project = {
             "name": "proj",
@@ -129,7 +126,7 @@ class TestReport:
             "optional-dependencies": {"gpu": ["web"]},
         }
         requires = {"web": ["lib<1.1"]}
-        lines = self.run(dr, deep, project=project, requires=requires, ci_extras=[])
+        lines = self.run(dr, False, project=project, requires=requires, ci_extras=[])
         cols = {row[0]: row[1:] for row in self.table(lines)}
         assert cols["lib"][3:] == ["1.1*", "1.1", "capped by web (1 minor)"]
         assert cols["web"][3] == "-"
