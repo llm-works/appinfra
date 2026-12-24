@@ -300,7 +300,7 @@ class TestCycle:
         assert isinstance(run.refusal, DependencyCycleError)
         assert run.refusal.cycle == ["a", "a"]
 
-    def test_a_cycle_through_a_run_whose_end_is_not_taken_is_refused(
+    def test_one_that_has_ended_closes_no_cycle(
         self, book: Book, scope: FakeScope
     ) -> None:
         ready(book, 1, spawn(book, scope, 1, name="x"))
@@ -309,8 +309,8 @@ class TestCycle:
         book.ended(scope.end(1))
         scope.end(2)  # ended; its TaskDone not taken yet
         x = spawn(book, scope, 4, name="x", depends_on=("a",))
-        assert isinstance(x.refusal, DependencyCycleError)
-        assert x.refusal.cycle == ["x", "a", "d", "x"]
+        assert x.refusal is None and x.let_go
+        assert cancel(book, scope).held == {3: [], 4: [3]}
 
     def test_a_shared_dependency_is_no_cycle(
         self, book: Book, scope: FakeScope

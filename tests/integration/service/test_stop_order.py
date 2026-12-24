@@ -52,6 +52,7 @@ class Held(Tier):
 
     def run(self) -> None:
         super().run()
+        assert self.stopping.is_set()
         self._steps.send(f"{self._name} stopped", timeout=DUE)
         if self._held is not None:
             self._held.wait(DUE)
@@ -191,6 +192,24 @@ def test_a_further_cancel_goes_down_the_same_order(
     assert [tasks[name].lost for name in ("web", "api", "db")] == [True, False, False]
 
 
+def test_one_removed_during_the_stop_ends_at_once(
+    rt: Runtime, steps: Chan[str]
+) -> None:
+    """Its removal is a cancel of its own, which waits for none depending on it."""
+    held: Promise[None] = Promise()
+    services = Services.start(rt, Config(target=Target.LOCAL))
+    tasks = tiers(rt.lg, services, steps, held)
+    take(steps, 6)
+    services.cancel(DUE)
+    assert take(steps, 1) == ["web stopped"]
+    assert services.remove("db", timeout=DUE) is tasks["db"]
+    assert take(steps, 2) == ["db stopped", "db finalize"]
+    assert not stopped(tasks["api"])
+    held.settle(None)
+    assert take(steps, 3) == ["web finalize", "api stopped", "api finalize"]
+    assert services.join(DUE)
+
+
 class Asks(Tier):
     """Tier whose finalize() needs an answer on *asked* first."""
 
@@ -255,7 +274,7 @@ class Helped(Held):
 
 def helper(steps: Chan[str]) -> None:
     """Report the stop on *steps*."""
-    this_task().stop.wait(DUE)
+    assert this_task().stop.wait(DUE)
     steps.send("helper stopped", timeout=DUE)
 
 

@@ -198,8 +198,8 @@ A service's own `task.cancel()` stops it alone, at once, whatever depends on it.
 is on (see the runtime's [Stopping](runtime.md#stopping)). They stop in reverse dependency order:
 a service is told to stop once every service depending on it has ended, `finalize()` included.
 Until then its `run()` goes on and serves them, so a dependent can still use it in its own
-`finalize()`. Services that do not depend on each other stop at the same time. From the cancel on,
-no service is started or restarted.
+`finalize()`. One that none depends on is told at once, and no service waits for one that does not
+depend on it. From the cancel on, no service is started or restarted.
 
 The runtime kills a service that has not ended in its time. That time comes from the cancel's
 policy (see [A cancel's timeout](runtime.md#a-cancels-timeout)), with each service a level below
@@ -217,13 +217,20 @@ db     once api has ended      after 2.9 s
 ```
 
 A service that hangs is killed at its own time, which leaves those it depends on the rest of
-theirs: a service killed counts as ended. A `Service` on a thread is lost at once, since nothing
-can interrupt it; an `AsyncService` or an `ISOLATED` one has a moment more to end.
+theirs. Once killed it has its share of the cancel's `kill_timeout` to end, 0.2 s for `web` above,
+and is lost if it does not: either way it has ended for those it depends on.
 
-The deeper the graph, the less time its first to stop have. `services.cancel(30.0)`,
-`rt.cancel(30.0)` or a longer `stop_timeout` in the runtime's config gives every level more: of
-30 s, `web` above has 9.3 s. `Flat` gives each level the whole time, and so none a time of its
-own: one that hangs uses up that of the services it depends on.
+The deeper the graph, the less time its first to stop have: of 5 s, 1.0 s in a chain of three
+services, 0.3 s in one of five and 0.02 s in one of ten. Two settings give them more:
+
+- **A longer timeout**, which gives every level more: `services.cancel(30.0)`, `rt.cancel(30.0)` or
+  `stop_timeout` in the runtime's config. Of 30 s, `web` above has 9.3 s.
+- **A larger share**, for a deep graph: `stop_share` in the runtime's config, or
+  `rt.cancel(Reduced(5.0, share=0.9))`. With 0.9, the first of ten has 0.28 s of 5 s. The services
+  they depend on have less left after them.
+
+`Flat` gives each level the whole time, and so none a time of its own: one that hangs uses up that
+of the services it depends on.
 
 Ctrl-C in a terminal is such a stop: it leaves the `with Runtime(lg) as rt:` block, whose cancel
 ends the services in this order, `ISOLATED` and Scheduler ones included, since a child process
@@ -233,10 +240,9 @@ order where the program maps it to `KeyboardInterrupt`, as the App framework doe
 systemd that takes `KillMode=mixed` (see the runtime's
 [Ctrl-C and SIGTERM](runtime.md#ctrl-c-and-sigterm)).
 
-A kill is `Task.kill()`. A `Service` on a thread that ignores its stop cannot be ended: its task
-is lost at the kill, with a warning, and its thread is left running. An `AsyncService` is
-interrupted where it awaits, and an `ISOLATED` one is sent SIGKILL: each has the cancel's
-`kill_timeout` to end before it is lost.
+A kill is `Task.kill()`. An `AsyncService` is interrupted where it awaits, and an `ISOLATED`
+service is sent SIGKILL. A `Service` on a thread cannot be interrupted: if it ignores its stop, its
+task is lost once the `kill_timeout` is up, with a warning, and its thread is left running.
 
 ## Tasks a service spawns
 

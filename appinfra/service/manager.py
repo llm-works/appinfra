@@ -33,7 +33,7 @@ def manage(
     finally:
         inbox.close()
         _drain(inbox)
-        book.closed()
+        book.close_lookups()
 
 
 def _serve(

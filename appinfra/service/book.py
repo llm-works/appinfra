@@ -11,7 +11,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..log import Logger
 from ..runtime import (
@@ -146,9 +146,17 @@ def _is_settled_ready(ready: Readiness) -> bool:
     return True
 
 
+class Node(NamedTuple):
+    """A service in the dependency graph: its run's task id, and the names it
+    depends on."""
+
+    task_id: int
+    depends_on: tuple[str, ...]
+
+
 class Book:
-    """The state of a Services' runs, its manager's alone but for close();
-    it spawns their restarts."""
+    """The state of a Services' runs, its manager's alone but for
+    stop_starts(); it spawns their restarts."""
 
     def __init__(self, lg: Logger, scope: Scope[Any], respawn: Respawn) -> None:
         self._lg = lg
@@ -156,28 +164,27 @@ class Book:
         self._respawn = respawn
         self._restarts: Restarts[_Next] = Restarts()
         self._lookups = _Lookups()
-        # Held to change the three below, and by close() to read them
+        # Held to change the three below, and by stop_starts() to read them
         self._lock = threading.Lock()
-        self._closed = False  # no run is taken, let go or restarted any more
+        self._stopping = False  # no run is taken, let go or restarted any more
         self._runs: dict[int, _Run] = {}  # each run taken, by task id
         self._names: dict[str, int] = {}  # the task id holding each name
         self._held = _Held()
 
-    def close(self) -> dict[str, tuple[int, tuple[str, ...]]]:
-        """Start no run from now on; the services by name, each with its run's
-        task id and the names it depends on. From any thread, as a cancel
-        comes."""
+    def stop_starts(self) -> dict[str, Node]:
+        """Start no run from now on; the services there are, by name. From any
+        thread, as a cancel comes."""
         with self._lock:
-            self._closed = True
+            self._stopping = True
             return {
-                name: (task_id, self._runs[task_id].depends_on)
+                name: Node(task_id, self._runs[task_id].depends_on)
                 for name, task_id in self._names.items()
             }
 
     def spawned(self, msg: Spawned) -> bool:
         """Take *msg*'s task under its name, held for its dependencies; or
         refuse it. True if taken."""
-        if self._closed or self._scope.task(msg.task_id) is None:
+        if self._stopping or self._scope.task(msg.task_id) is None:
             return False  # cancelled with the Services, or ended while pending
         # A name is held through a restart due, as by its run
         if self._holder(msg.name) is not None or self._restarts.pending(msg.name):
@@ -190,7 +197,7 @@ class Book:
             return False
         run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch)
         with self._lock:
-            if self._closed:  # meanwhile: the cancel, not knowing it, tells it
+            if self._stopping:  # meanwhile: the cancel, not knowing it, tells it
                 return False
             self._names[msg.name] = msg.task_id
             self._runs[msg.task_id] = run
@@ -253,7 +260,7 @@ class Book:
 
     def expire(self, now: float) -> float | None:
         """Spawn the restarts due by *now*; the next one due, if any."""
-        return None if self._closed else self._restart(now)
+        return None if self._stopping else self._restart(now)
 
     def remove(self, msg: Remove) -> None:
         """End service *msg.name* for good: cancel its run as
@@ -282,14 +289,14 @@ class Book:
 
     def stop_restarts(self) -> None:
         """Restart nothing from now on; those waiting on a restart fail."""
-        self.close()  # no cancel has, if no service ran
+        self.stop_starts()  # no cancel has, if no service ran
         for name, (_, error) in self._restarts.cancel():
             self._give_up(name, error)
         for name in self._lookups.names():
             self._answer(name)
 
-    def closed(self) -> None:
-        """The manager has stopped: no run follows any lookup still waiting."""
+    def close_lookups(self) -> None:
+        """Answer each lookup still waiting with None: no run follows."""
         self._lookups.close()
 
     def running(self) -> bool:
@@ -301,7 +308,7 @@ class Book:
     ) -> RestartPolicy | None:
         """*run*'s restart policy if it restarts after an end with *error*, else None."""
         policy = run.launch.restart
-        if policy is None or self._closed or run.refused or run.removed:
+        if policy is None or self._stopping or run.refused or run.removed:
             return None
         if isinstance(error, TaskLostError):
             return None
@@ -396,10 +403,10 @@ class Book:
 
     def _release(self, task_id: int) -> None:
         """Let *task_id*'s task go if held and its dependencies are ready; once
-        closed no more, as its stop is on its way."""
+        stopping no more, as its stop is on its way."""
         run = self._runs[task_id]
         go = run.go
-        if go is None or self._closed:
+        if go is None or self._stopping:
             return
         if not all(map(self._is_ready, run.depends_on)):
             return
@@ -456,8 +463,7 @@ class Book:
             dep, path = stack.pop()
             if dep == name:
                 return path
-            # As the stop orders them: a run ended, its end yet to come, too
-            holder = self._names.get(dep)
+            holder = self._holder(dep)
             if dep in seen or holder is None:
                 continue
             seen.add(dep)

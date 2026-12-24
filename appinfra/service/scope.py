@@ -10,7 +10,7 @@ from graphlib import TopologicalSorter
 from itertools import chain
 
 from ..runtime import Scope, ScopeCancel, Task
-from .book import Book
+from .book import Book, Node
 from .task import ServiceTask
 
 
@@ -25,7 +25,10 @@ class ServicesScope(Scope[ServiceTask]):
         """Hold each service below those it depends on, and tell the ones none
         depends on. What is in no dependency is told as this returns, and so is
         what the services spawned beside them."""
-        tasks, needs = self._graph()
+        # With none running, no cancel comes here: the manager stops the starts
+        # then, in stop_restarts()
+        nodes = self.book.stop_starts()
+        tasks, needs = self._graph(nodes)
         held: dict[str, Task] = {}
         for name in TopologicalSorter(needs).static_order():
             below = [held[needed] for needed in needs.get(name, ())]
@@ -36,14 +39,15 @@ class ServicesScope(Scope[ServiceTask]):
             if name not in depended_on:
                 cancel.tell(task)
 
-    def _graph(self) -> tuple[dict[str, Task], dict[str, list[str]]]:
-        """The task of each service still running, by name, and of those that
-        depend on another of them, the names of these."""
-        runs = self.book.close()
-        found = {name: self.task(task_id) for name, (task_id, _) in runs.items()}
+    def _graph(
+        self, nodes: dict[str, Node]
+    ) -> tuple[dict[str, Task], dict[str, list[str]]]:
+        """The task of each service of *nodes* still running, by name, and of
+        those that depend on another of them, the names of these."""
+        found = {name: self.task(node.task_id) for name, node in nodes.items()}
         tasks = {name: task for name, task in found.items() if task is not None}
         needs: dict[str, list[str]] = {}
         for name in tasks:
-            if needed := [other for other in runs[name][1] if other in tasks]:
+            if needed := [n for n in nodes[name].depends_on if n in tasks]:
                 needs[name] = needed
         return tasks, needs

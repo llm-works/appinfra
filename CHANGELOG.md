@@ -152,9 +152,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** a `Services` owns its services' scope, so a stop of the runtime stops them as
   `services.cancel(timeout)` does: each once the services depending on it have ended.
   `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop, the
-  runtime's `stop_timeout` (5 s) if none is given. Each level of `depends_on` has a share of the
-  one it depends on, so a chain of services may need a longer one. `Services.start()` returns once
-  its task runs; `timeout` and `stop` bound that wait.
+  runtime's `stop_timeout` (5 s) if none is given. At 5 s, the first to stop in a chain of three
+  has 1.0 s, where the former `Manager` gave each service 5 s: a longer drain needs a longer one.
+  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
 - `Runtime.join()` closes the runtime once its tasks have ended, in stages of 200 ms and what those
   before left: its spawner with the workers, which `cancel()` leaves running until then (one that
   takes over 150 ms to exit is killed), the ends still on their way, the event loop, the I/O and the
