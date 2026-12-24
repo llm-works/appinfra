@@ -686,6 +686,32 @@ def test_an_interrupt_in_on_cancel_leaves_none_uncancelled(rt: Runtime) -> None:
     assert task.join(DUE) and beside.join(DUE)
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_one_held_is_told_if_an_on_cancel_raises_as_rt_io_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another scope's, past Exception: both that and the failure are logged."""
+    rt = Runtime(quiet_lg(), local_config())
+    monkeypatch.setattr(rt.lg, "warning", warning := MagicMock())
+    monkeypatch.setattr(rt.lg, "error", error := MagicMock())
+    rt.start()
+    fails, scope = Fails(rt), Ordered(rt)
+    fails.error = SystemExit()
+    for each in (fails, scope):
+        each.order = {each.spawn(waits, Said(None), "task", target=LOCAL): []}
+    assert rt._io is not None  # Private
+    rt._io.call_soon(die)
+    try:
+        with pytest.raises(RuntimeFailedError):
+            rt.join(DUE)
+        warning.assert_called_once()
+        assert warning.call_args.kwargs["extra"] == {"exception": fails.error}
+        error.assert_called_once()
+        assert error.call_args.args == ("runtime failed",)
+    finally:
+        rt.kill()
+
+
 class Asks(Scope[Any]):
     """Calls *ask* with its cancel."""
 

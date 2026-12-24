@@ -31,6 +31,7 @@ from .args import _lg_suffix, _task_name, _task_target
 from .callables import _check_has_result, _makes_coroutine
 from .cancel.node import Branch, was_reached
 from .cancel.reach import Reach
+from .cancel.steps import Step, run_each
 from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
 from .delivery import Delivery
@@ -795,20 +796,27 @@ class _Runtime:
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
         *cancel*, log the failure, then see each task end or be lost."""
+        steps: list[Step] = [self._cancel_untold]
+        if cancel and self._begin_end(self._tree.default):
+            steps.insert(0, functools.partial(self._cancel_tree, self._tree.default))
         try:
-            if cancel and self._begin_end(self._tree.default):
-                self._cancel_tree(self._tree.default)
-            with self._lock:  # and those still held, as no timer tells them
-                walked = self._tree.others()  # or a tree that disagrees misses
-            self._tree.cancel_strays(walked, self._end_policy)
-        finally:  # also before start() marked the runtime started: no task
-            self._wake_join()
+            run_each(steps)
+        except BaseException as e:  # an on_cancel()'s: no caller to raise it to
+            self._lg.warning("cancel failed", extra={"exception": e})
+        self._wake_join()  # also before start() marked the runtime started: no task
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )
         # rt-io's timers may be gone, and a join() that began before one still
         # held was told waits for it without a bound
         self._tasks_ended(math.inf)
+
+    def _cancel_untold(self) -> None:
+        """Cancel each task no cancel has reached: one still held, as no timer
+        tells it, and one that a tree that disagrees misses."""
+        with self._lock:
+            walked = self._tree.others()
+        self._tree.cancel_strays(walked, self._end_policy)
 
     def _not_running(self) -> NotRunningError:
         """What spawn() raises on a runtime not running; under the lock."""
