@@ -114,11 +114,20 @@ it). The manager runs, as one task:
    `SetupError` caused by what was raised. `finalize()` does not follow a failed `setup()`: undo
    partial work in it
 2. `run()`: the service's work. What it returns is the task's result; what it raises, the task's
-   error. A run that was stopped ends the task stopped, of either kind, whatever it returned
+   error, once stopped too. That includes the error of a task it waits on, unless it catches it
+   (see [Tasks a service spawns](#tasks-a-service-spawns)). Once stopped, the task ends stopped
+   instead if `run()` returns, whatever it returned, ends on its cancel (an `AsyncService`), or
+   raises a `StoppedError`, its own or another task's. An `AsyncService` that catches that cancel
+   and returns ends with its result
 3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
    the service was stopped before it began. A raise from it is logged as a warning, and the run's
    outcome stands. It is not called once the runtime closes while `run()` runs, a `run()` that
    ignored its stop and was lost: that is logged as a warning instead
+
+The `Services` logs how each run ended. One that failed, in `setup()` or `run()`, is a
+`service failed` warning with its exception, restarted or not. One that returned, was stopped,
+never started or was lost is logged at debug; the runtime warns of a loss itself (`task lost`).
+Each names the service and its `task_id`, which tells one run of a name from another.
 
 The stop reaches each kind in its own way:
 
@@ -249,7 +258,8 @@ task is lost once the `kill_timeout` is up, with a warning, and its thread is le
 A task that a service's `run()` spawns through `this_task()` is a sibling of the service, not a
 child: it runs on when the service ends, and has no place in the order of a stop. A stop of the
 `Services` tells it to stop at once, while its service may still serve those depending on it, and
-one spawned from then on is refused with `StoppedError` or stopped right away.
+one spawned from then on is refused with `StoppedError` or stopped right away. A `run()` that
+waits on one then fails with it, ahead of its turn.
 
 A task that must run as long as the service, and end with it, runs in a `Scope` opened in `run()`.
 That scope takes tasks until the service itself is told to stop, so a service that runs a task per
@@ -288,6 +298,12 @@ the service in `run()` until its deadline kills it. A cancel that stopped the se
 fetchers too, a level down, and set that deadline (a share of its timeout); else it is the
 config's `stop_timeout`. A `fetchers.cancel(t)` in the block gives one too, and the earliest
 holds. A thread is lost, not ended (see the runtime's [Scope](runtime.md#scope)).
+
+The `Services` watches none of these tasks: what the end of one means is the service's to decide.
+`task.wait()` raises a task's error in `run()`, and one not caught there fails the service. A
+service with many tasks takes their ends from a `done=` channel instead, where an error is a
+value, and goes on, tries again or gives up on each; `examples/13_runtime/service_jobs.py` does
+that for jobs that fail, run out of time and are lost.
 
 ## Where services run
 
@@ -379,10 +395,12 @@ attribute, used when `spawn()` is given none.
 | `max_delay` | `60.0` | seconds the delay grows to at most |
 
 A run that ended with its stop set (its own `cancel()`, `remove()`, or the `Services`' stop),
-however it ended, that was refused, or whose task was lost is not run again. While a restart is
-due, the services waiting on the name keep waiting; once none is left, they fail with
-`DependencyError` caused by how the last run ended, and `wait_ready(name)` raises `NotReadyError`.
-Services already running are left as they are.
+however it ended, that was refused, or whose task was lost is not run again. Nor is one that
+failed with the `StoppedError` or `TaskLostError` of a task it waited on, or with a `SetupError`
+caused by one, its own or that of a service it ran. While a restart is due, the services waiting
+on the name keep waiting; once none is left, they fail with `DependencyError` caused by how the
+last run ended, and `wait_ready(name)` raises `NotReadyError`. Services already running are left
+as they are.
 
 ## Configuration
 

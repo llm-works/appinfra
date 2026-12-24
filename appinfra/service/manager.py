@@ -79,7 +79,7 @@ def _take(book: Book, value: Message | TaskDone, inbox: Chan[Message]) -> None:
 
 
 def _take_message(book: Book, msg: Message) -> None:
-    """Take a spawn, a readiness, a stop, a lookup or a removal into *book*."""
+    """Take *msg*, a spawn's, a run's, a lookup's or a removal's, into *book*."""
     if isinstance(msg, Spawned):
         book.spawned(msg)
     elif isinstance(msg, Current):

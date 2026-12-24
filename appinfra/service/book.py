@@ -22,8 +22,14 @@ from ..runtime import (
     Task,
     TaskDone,
     TaskLostError,
+    TaskState,
 )
-from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
+from .errors import (
+    DependencyCycleError,
+    DependencyError,
+    DuplicateServiceError,
+    SetupError,
+)
 from .messages import (
     READY,
     Current,
@@ -53,6 +59,7 @@ class _Run:
     ready: Readiness
     go: Promise[None] | None
     launch: Launch  # what a restart spawns again
+    task: Task
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
     stopped: bool = False  # it ended with its stop set: never restarted
@@ -184,7 +191,8 @@ class Book:
     def spawned(self, msg: Spawned) -> bool:
         """Take *msg*'s task under its name, held for its dependencies; or
         refuse it. True if taken."""
-        if self._stopping or self._scope.task(msg.task_id) is None:
+        task = self._scope.task(msg.task_id)
+        if self._stopping or task is None:
             return False  # cancelled with the Services, or ended while pending
         # A name is held through a restart due, as by its run
         if self._holder(msg.name) is not None or self._restarts.pending(msg.name):
@@ -195,7 +203,7 @@ class Book:
             # Never taken: those waiting on its name wait on, as for one not spawned
             self._refuse(msg, DependencyCycleError(cycle), "service dependency cycle")
             return False
-        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch)
+        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch, task)
         with self._lock:
             if self._stopping:  # meanwhile: the cancel, not knowing it, tells it
                 return False
@@ -232,6 +240,7 @@ class Book:
 
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: free its name, restart it or fail those held for it."""
+        self._log_end(done)
         if done.overdue is not None:
             return  # a lost task's second end: the first one counted
         run, named = self._drop(done.task_id)
@@ -247,6 +256,29 @@ class Book:
             self._answer(run.name)
         else:
             self._give_up(run.name, done.error)
+
+    def _log_end(self, done: TaskDone) -> None:
+        """Log how a run ended: a warning if it failed, else at debug."""
+        error, run = done.error, self._runs.get(done.task_id)
+        # Another task's StoppedError, raised by its run, fails it
+        failed = run is not None and run.task.state is TaskState.FAILED
+        own_stop = isinstance(error, StoppedError) and not failed
+        extra: dict[str, Any] = {"service": done.name, "task_id": done.task_id}
+        if error is not None and not own_stop:
+            extra["exception"] = error
+        if done.overdue is not None:
+            self._lg.debug("lost service ended", extra=extra)
+        elif error is None:
+            self._lg.debug("service ended", extra=extra)
+        elif own_stop:
+            # Taken, and let go to start
+            started = run is not None and run.go is None and not run.refused
+            message = "service stopped" if started else "service never started"
+            self._lg.debug(message, extra=extra)
+        elif isinstance(error, TaskLostError) and error.task_id == done.task_id:
+            self._lg.debug("service lost", extra=extra)  # the runtime warns of it
+        else:
+            self._lg.warning("service failed", extra=extra)
 
     def _drop(self, task_id: int) -> tuple[_Run | None, bool]:
         """Drop the run of *task_id*, and its name unless a later run has it:
@@ -310,9 +342,9 @@ class Book:
         policy = run.launch.restart
         if policy is None or self._stopping or run.refused or run.removed:
             return None
-        if isinstance(error, TaskLostError):
-            return None
-        if run.stopped or isinstance(error, StoppedError):
+        # A SetupError, its own or that of a service it ran, stands for its cause
+        raised = error.__cause__ if isinstance(error, SetupError) else error
+        if run.stopped or isinstance(raised, (StoppedError, TaskLostError)):
             return None
         return policy if error is not None or policy.on == "always" else None
 

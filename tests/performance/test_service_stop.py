@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from appinfra.runtime import TaskDone
+from appinfra.runtime import TaskDone, TaskState
 from appinfra.service.book import Book
 from appinfra.service.messages import Ready
 from tests.helpers.book import Run, cancel, told
@@ -28,7 +28,8 @@ class Scope:
 
     def __init__(self) -> None:
         ids = range(1, SERVICES + 1)
-        self.alive = {task_id: SimpleNamespace(id=task_id) for task_id in ids}
+        done = TaskState.SUCCEEDED  # as the Book reads it, once each has ended
+        self.alive = {i: SimpleNamespace(id=i, state=done) for i in ids}
 
     def task(self, task_id: int) -> SimpleNamespace | None:
         return self.alive.get(task_id)

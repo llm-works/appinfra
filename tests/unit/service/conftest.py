@@ -19,5 +19,10 @@ def scope() -> FakeScope:
 
 
 @pytest.fixture
-def book(scope: FakeScope) -> Book:
-    return Book(MagicMock(), scope, respawn=respawn(scope))  # type: ignore[arg-type]
+def lg() -> MagicMock:
+    return MagicMock()
+
+
+@pytest.fixture
+def book(lg: MagicMock, scope: FakeScope) -> Book:
+    return Book(lg, scope, respawn=respawn(scope))  # type: ignore[arg-type]

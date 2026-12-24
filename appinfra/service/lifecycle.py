@@ -66,31 +66,44 @@ async def run(
     try:
         with _setting_up(service):
             await me.call(steps(service.setup))
-        closing = False
         try:
             _started(service)
-            return await me.call(steps(service.run))
+            result = await me.call(steps(service.run))
         except asyncio.CancelledError:
-            closing = loop_closing()
+            if loop_closing():
+                _skip_finalize(service)
+            else:
+                await _finalize(service, steps)
             raise
-        finally:
-            await _finalize(service, steps, closing)
+        except BaseException:
+            # The cancel that stopped it, raised by the call once finalize()
+            # has ended, would replace the error
+            with contextlib.suppress(asyncio.CancelledError):
+                await _finalize(service, steps)
+            raise
+        await _finalize(service, steps)
+        return result
     finally:
         _tell_if_stopped(service, inbox)
 
 
-async def _finalize(service: Service, steps: Steps, closing: bool) -> None:
-    """Call finalize(), unless the runtime's loop is *closing*."""
-    if closing:
-        # The loop's last wait has no bound: a finalize() now could hold it
-        # for good, and a sync run() may still be running on its thread
-        extra = {"service": service.name}
-        service.lg.warning(
-            "finalize skipped: the runtime closed during run()", extra=extra
-        )
-        return
-    with _finalizing(service):  # through the cancel that stopped it
-        await this_task().call(steps(service.finalize), uninterrupted=True)
+async def _finalize(service: Service, steps: Steps) -> None:
+    """Call finalize(), through the cancel that stopped the service."""
+
+    async def finalize() -> None:
+        # Logged in here: the call of this one raises that cancel in its place
+        with _finalizing(service):
+            await this_task().call(steps(service.finalize))
+
+    await this_task().call(finalize, uninterrupted=True)
+
+
+def _skip_finalize(service: Service) -> None:
+    """Log that finalize() is not called: the runtime's loop is closing."""
+    # The loop's last wait has no bound: a finalize() now could hold it for
+    # good, and a sync run() may still be running on its thread
+    extra = {"service": service.name}
+    service.lg.warning("finalize skipped: the runtime closed during run()", extra=extra)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:

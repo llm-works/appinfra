@@ -6,6 +6,7 @@ those depending on it have ended, and has the time its place there gives it."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -23,6 +24,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskKind,
+    TaskState,
     TimeoutContext,
     TimeoutPolicy,
     this_task,
@@ -293,6 +295,39 @@ def test_a_task_a_service_spawned_beside_it_is_told_at_once(
     assert sorted(take(steps, 2)) == ["helper stopped", "web stopped"]
     held.settle(None)
     assert take(steps, 3) == ["web finalize", "db stopped", "db finalize"]
+
+
+class Waits(Tier):
+    """Tier that waits on a task beside it, not in a scope of its own."""
+
+    def run(self) -> None:
+        self._steps.send(f"{self._name} run", timeout=DUE)
+        this_task().spawn(idle, target=Target.LOCAL).wait(DUE)
+
+
+async def idle() -> None:
+    """Sleep on, until stopped."""
+    await asyncio.sleep(DUE)
+
+
+@pytest.mark.parametrize("target", list(Target))
+def test_one_waiting_on_a_task_beside_it_fails_ahead_of_its_turn(
+    rt: Runtime, steps: Chan[str], caplog: pytest.LogCaptureFixture, target: Target
+) -> None:
+    """With that task's stop as its error, which the log tells."""
+    held: Promise[None] = Promise()
+    services = Services.start(rt, Config(target=target))
+    web = services.spawn(Held(rt.lg, "web", steps, ("db",), held))
+    db = services.spawn(Waits(rt.lg, "db", steps))
+    web.wait_ready(DUE)
+    take(steps, 4)
+    services.cancel(DUE)
+    with pytest.raises(StoppedError):
+        db.wait(DUE)
+    assert db.state is TaskState.FAILED and web.alive()
+    held.settle(None)
+    assert services.join(DUE)
+    assert caplog.messages.count("service failed") == 1
 
 
 def test_none_starts_once_the_stop_has_come(rt: Runtime, steps: Chan[str]) -> None:

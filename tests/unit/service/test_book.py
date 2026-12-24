@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import gc
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, TaskDone
+from appinfra.runtime import Chan, StoppedError, TaskDone, TaskLostError, TaskState
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -69,6 +69,83 @@ class TestNames:
         book.spawned(told(1, "svc", (), run))  # not in the scope
         assert not run.go.is_settled()
         assert spawn(book, scope, 2).let_go  # the name was never held
+
+
+class TestEndLogged:
+    CRASH = RuntimeError("crash")
+    ENDED = {"service": "svc", "task_id": 1}
+
+    @pytest.mark.parametrize(
+        ("error", "overdue", "level", "message"),
+        [
+            (CRASH, None, "warning", "service failed"),
+            (TaskLostError(1), None, "debug", "service lost"),
+            (TaskLostError(2), None, "warning", "service failed"),  # another task's
+            (CRASH, 1.0, "debug", "lost service ended"),
+        ],
+    )
+    def test_an_end_with_an_error_is_logged_once_with_it(
+        self,
+        book: Book,
+        scope: FakeScope,
+        lg: MagicMock,
+        error: Exception,
+        overdue: float | None,
+        level: str,
+        message: str,
+    ) -> None:
+        spawn(book, scope, 1)
+        book.ended(TaskDone(1, "svc", None, error, overdue))
+        extra = {**self.ENDED, "exception": error}
+        assert lg.mock_calls == [getattr(call, level)(message, extra=extra)]
+
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [(StoppedError(), "service stopped"), (None, "service ended")],
+    )
+    def test_any_other_end_is_logged_once(
+        self,
+        book: Book,
+        scope: FakeScope,
+        lg: MagicMock,
+        error: Exception | None,
+        message: str,
+    ) -> None:
+        spawn(book, scope, 1)
+        book.ended(TaskDone(1, "svc", None, error))
+        assert lg.mock_calls == [call.debug(message, extra=self.ENDED)]
+
+    def test_another_task_s_stop_its_run_raised_is_a_failure(
+        self, book: Book, scope: FakeScope, lg: MagicMock
+    ) -> None:
+        spawn(book, scope, 1)
+        scope.tasks[1].state = TaskState.FAILED
+        error = StoppedError("another's")
+        book.ended(TaskDone(1, "svc", None, error))
+        extra = {**self.ENDED, "exception": error}
+        assert lg.mock_calls == [call.warning("service failed", extra=extra)]
+
+    @pytest.mark.parametrize("why", ["duplicate", "waiting", "dependency ended"])
+    def test_one_ended_before_it_started_is_logged_as_such(
+        self, book: Book, scope: FakeScope, lg: MagicMock, why: str
+    ) -> None:
+        """Not as a stop, which would read as that of the one running."""
+        spawn(book, scope, 1, name="svc" if why == "duplicate" else "db")
+        spawn(book, scope, 2, depends_on=() if why == "duplicate" else ("db",))
+        if why == "dependency ended":
+            book.ended(scope.end(1))
+        book.ended(TaskDone(2, "svc", None, StoppedError()))
+        extra = {"service": "svc", "task_id": 2}
+        assert lg.mock_calls[-1] == call.debug("service never started", extra=extra)
+
+    def test_a_failure_is_logged_though_its_name_has_a_successor(
+        self, book: Book, scope: FakeScope, lg: MagicMock
+    ) -> None:
+        spawn(book, scope, 1)
+        del scope.tasks[1]  # ended; its TaskDone not yet taken
+        spawn(book, scope, 2)
+        book.ended(TaskDone(1, "svc", None, self.CRASH))
+        lg.warning.assert_called_once()
 
 
 class TestStart:
