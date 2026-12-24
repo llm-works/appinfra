@@ -112,6 +112,11 @@ class Branch(Generic[H]):
         lock, each once the scope says so."""
         raise NotImplementedError
 
+    def _told_there(self) -> bool:
+        """Whether another process, where it was made, has the cancel that came
+        and passes it on."""
+        return False
+
     def _spawn_on(self, on: Any, call: tuple[Any, ...]) -> H:
         """Have *on* spawn *call*, _spawn_for()'s arguments past its binding,
         and hold the task, which spawns through the scope."""

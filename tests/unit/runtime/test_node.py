@@ -6,12 +6,13 @@ go, and what a walk reaches."""
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Flat, TaskKind
+from appinfra.runtime import Config, Flat, TaskKind
 from appinfra.runtime.chan.stop import StopSignal
 from appinfra.runtime.core.cancel.node import (
     Branch,
@@ -95,6 +96,17 @@ def test_a_scope_in_one_that_tells_is_untold_until_its_owner_is_told(
     else:
         owner.stop.set()
     assert not Tree.untold(tree, scope)
+
+
+def test_dropping_a_task_leaves_another_of_its_id() -> None:
+    """As in the child of an async function: its call, and the task on the
+    loop that runs it, which may outlast it."""
+    lg, ending, call_at = MagicMock(), MagicMock(), MagicMock()
+    tree = Tree(lg, threading.Lock(), Config(), ending, call_at, _never)
+    call, running = _T(1), _T(1)
+    tree.add(running, None, last=False)
+    assert not tree.drop(call) and tree.runs(running)
+    assert tree.drop(running) and not tree.runs(running)
 
 
 def test_a_scope_with_neither_owner_nor_outer_is_held_by_the_root() -> None:

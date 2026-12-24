@@ -114,12 +114,15 @@ class Tree:
     def takes(self, scope: Branch[Any] | None) -> bool:
         """Whether a task owns *scope*, or the nearest scope around it that one
         does, and no cancel has reached that task yet: the cancel under way
-        then finds what joins the scope. With the lock held."""
+        then finds what joins the scope. Or whether another process has the
+        cancel, and tells the scope's tasks. With the lock held."""
         while scope is not None:
             owner = scope._owner_task()
             if owner is not None:
                 held = self.runs(owner) or owner.held_in is not None
                 return held and not was_reached(owner)
+            if scope._told_there():
+                return True
             scope = scope._outer()
         return False
 
@@ -143,8 +146,9 @@ class Tree:
     def drop(self, t: _Task) -> bool:
         """Take *t* out, as it ends; with the lock held. False if it was no
         longer there."""
-        if self._tasks.pop(t.id, None) is not t:
+        if not self.runs(t):  # a child's call has the id of its loop task
             return False
+        del self._tasks[t.id]
         # Out of _tasks first: runs() then says an owner it leaves has ended
         remove_under(self._last if self._is_last(t) else self._node, t, t.held_by)
         return True

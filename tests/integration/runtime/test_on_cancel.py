@@ -145,7 +145,9 @@ PLACES = [(i, *places) for i, places in enumerate(itertools.product(Target, Targ
     [
         (owner, member, (LOCAL, ISOLATED)[i % 2], ("runtime", "owner")[i // 2 % 2])
         for i, owner, member in PLACES
-    ],
+    ]
+    # The main process is asked for the helper of a task it was never told of
+    + [(ISOLATED, LOCAL, helper, "runtime") for helper in (SCHED, ISOLATED)],
 )
 def test_one_held_runs_and_spawns_until_it_is_told(
     rt: Runtime, owner: Target, member: Target, helper: Target, cancel: str

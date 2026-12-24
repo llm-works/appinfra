@@ -610,16 +610,24 @@ class _Mirror(MadeElsewhere):
     def _pass_on(self, cancel: Reach) -> None:
         """Branch._pass_on(): the child tells the tasks, while the task that
         takes the cancel there runs; what it leaves is told here."""
-        owner = self._owner_task()
-        # None: the owner has ended, or is one this runtime was never told of.
-        # The child has the cancel then if its process task was reached; a
-        # worker's is not, as only its jobs are
-        by = self._process if owner is None else owner
+        by = self._reached()
         tell = functools.partial(self._cancel_all, cancel)
-        if (tree := self._tree()) is not None and was_reached(by):
+        if (tree := self._tree()) is not None and by is not None:
             tree.once_ended(by, tell)
         else:
             tell()
+
+    def _told_there(self) -> bool:
+        """Branch._told_there()."""
+        return self._passes_on() and self._reached() is not None
+
+    def _reached(self) -> _Task | None:
+        """The task that took the cancel to the child, None if none did: the
+        owner, or if that has ended, or this runtime was never told of it, the
+        process task. A worker's is never reached, as only its jobs are."""
+        owner = self._owner_task()
+        by = self._process if owner is None else owner
+        return by if was_reached(by) else None
 
 
 def _mirrors(scope: Scope | None) -> Iterator[_Mirror]:
