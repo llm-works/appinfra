@@ -23,7 +23,7 @@ from ..runtime import (
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Failed, Message, Readiness, Ready, Stopped
+from .messages import Message, Readiness, Ready, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -75,9 +75,7 @@ async def run(
             else:
                 await _finalize(service, steps)
             raise
-        except BaseException as e:
-            if isinstance(e, StoppedError) and not service.stopping.is_set():
-                _tell(inbox, Failed(me.id))  # its end would read as its own stop
+        except BaseException:
             # The cancel that stopped it, raised by the call once finalize()
             # has ended, would replace the error
             with contextlib.suppress(asyncio.CancelledError):

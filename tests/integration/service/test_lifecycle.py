@@ -257,6 +257,25 @@ def test_another_task_s_stop_or_loss_run_raises_fails_it_for_good(
     assert caplog.messages.count("service failed") == 1
 
 
+@pytest.mark.parametrize("target", list(Target))
+def test_a_stop_during_finalize_is_logged_as_one_whatever_run_raised(
+    services: Services, lg: Logger, caplog: pytest.LogCaptureFixture, target: Target
+) -> None:
+    """In a worker too, which its stop may not have reached as the run ends."""
+    steps: Chan[str] = Chan(None)
+    hold: Chan[None] = Chan(None)
+    probe = Probe(lg, "svc", steps, value=StoppedError("a child's"), hold=hold)
+    task = services.spawn(probe, target=target)
+    assert recv_all(steps, 3) == ["setup", "run", "finalize"]
+    task.cancel()
+    hold.send(None, timeout=DUE)
+    assert task.join(DUE)
+    assert task.state is TaskState.STOPPED
+    # Answered once the manager has taken the end, and logged it
+    assert services.current("svc", after=task, timeout=DUE) is None
+    assert "service failed" not in caplog.messages
+
+
 _set_up: contextvars.ContextVar[str] = contextvars.ContextVar("set_up", default="no")
 
 

@@ -60,14 +60,6 @@ class Stopped:
 
 
 @dataclass(frozen=True)
-class Failed:
-    """The run of task *task_id* raised a StoppedError, its own stop not set:
-    another task's, which its end alone does not tell."""
-
-    task_id: int
-
-
-@dataclass(frozen=True)
 class Current:
     """Asks for the task holding *name*, or the next after task id *after*."""
 
@@ -96,4 +88,4 @@ class Forget:
 
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Ready | Stopped | Failed | Current | Forget | Remove
+Message = Spawned | Ready | Stopped | Current | Forget | Remove

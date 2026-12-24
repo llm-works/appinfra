@@ -22,6 +22,7 @@ from ..runtime import (
     Task,
     TaskDone,
     TaskLostError,
+    TaskState,
 )
 from .errors import (
     DependencyCycleError,
@@ -32,7 +33,6 @@ from .errors import (
 from .messages import (
     READY,
     Current,
-    Failed,
     Forget,
     Launch,
     Readiness,
@@ -59,10 +59,10 @@ class _Run:
     ready: Readiness
     go: Promise[None] | None
     launch: Launch  # what a restart spawns again
+    task: Task
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
     stopped: bool = False  # it ended with its stop set: never restarted
-    failed: bool = False  # the StoppedError it raised is another task's
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
 
@@ -191,7 +191,8 @@ class Book:
     def spawned(self, msg: Spawned) -> bool:
         """Take *msg*'s task under its name, held for its dependencies; or
         refuse it. True if taken."""
-        if self._stopping or self._scope.task(msg.task_id) is None:
+        task = self._scope.task(msg.task_id)
+        if self._stopping or task is None:
             return False  # cancelled with the Services, or ended while pending
         # A name is held through a restart due, as by its run
         if self._holder(msg.name) is not None or self._restarts.pending(msg.name):
@@ -202,7 +203,7 @@ class Book:
             # Never taken: those waiting on its name wait on, as for one not spawned
             self._refuse(msg, DependencyCycleError(cycle), "service dependency cycle")
             return False
-        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch)
+        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch, task)
         with self._lock:
             if self._stopping:  # meanwhile: the cancel, not knowing it, tells it
                 return False
@@ -237,12 +238,6 @@ class Book:
         if run is not None:
             run.stopped = True
 
-    def failed(self, msg: Failed) -> None:
-        """The run of *msg* raised another task's StoppedError."""
-        run = self._runs.get(msg.task_id)
-        if run is not None:
-            run.failed = True
-
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: free its name, restart it or fail those held for it."""
         self._log_end(done)
@@ -265,8 +260,9 @@ class Book:
     def _log_end(self, done: TaskDone) -> None:
         """Log how a run ended: a warning if it failed, else at debug."""
         error, run = done.error, self._runs.get(done.task_id)
-        # Not another task's, which its run raised
-        own_stop = isinstance(error, StoppedError) and not (run and run.failed)
+        # Another task's StoppedError, raised by its run, fails it
+        failed = run is not None and run.task.state is TaskState.FAILED
+        own_stop = isinstance(error, StoppedError) and not failed
         extra: dict[str, Any] = {"service": done.name, "task_id": done.task_id}
         if error is not None and not own_stop:
             extra["exception"] = error

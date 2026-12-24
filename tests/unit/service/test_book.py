@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, StoppedError, TaskDone, TaskLostError
+from appinfra.runtime import Chan, StoppedError, TaskDone, TaskLostError, TaskState
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -21,7 +21,7 @@ from appinfra.service import (
 )
 from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
-from appinfra.service.messages import Failed, Message, Ready
+from appinfra.service.messages import Message, Ready
 from tests.helpers.book import FakeScope, Run, cancel, ready, spawn, told
 
 
@@ -115,11 +115,11 @@ class TestEndLogged:
         book.ended(TaskDone(1, "svc", None, error))
         assert lg.mock_calls == [call.debug(message, extra=self.ENDED)]
 
-    def test_a_stop_its_run_told_is_another_task_s_is_a_failure(
+    def test_another_task_s_stop_its_run_raised_is_a_failure(
         self, book: Book, scope: FakeScope, lg: MagicMock
     ) -> None:
         spawn(book, scope, 1)
-        book.failed(Failed(1))
+        scope.tasks[1].state = TaskState.FAILED
         error = StoppedError("another's")
         book.ended(TaskDone(1, "svc", None, error))
         extra = {**self.ENDED, "exception": error}
