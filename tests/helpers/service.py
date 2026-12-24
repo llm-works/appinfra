@@ -6,6 +6,7 @@ Scheduler's workers, and reporting their steps on a process Chan."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import os
 import threading
@@ -126,6 +127,23 @@ class AsyncProbe(AsyncService):
 
     async def finalize(self) -> None:
         await self._steps.asend("finalize")
+
+
+class TurnsCancel(AsyncProbe):
+    """Retires in *value*, "setup" or "run", and raises the cancel it then
+    waits for as a StoppedError."""
+
+    async def setup(self) -> None:
+        if self._value == "setup":
+            await self.run()
+
+    async def run(self) -> None:
+        self.retire()
+        try:
+            await self._steps.asend("retired")
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise StoppedError() from None
 
 
 class Ticks(ScheduledService):

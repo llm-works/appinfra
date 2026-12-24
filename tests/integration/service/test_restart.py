@@ -34,6 +34,7 @@ from tests.helpers.service import (
     Crashes,
     CrashesAlone,
     Probe,
+    TurnsCancel,
     Vanishes,
 )
 
@@ -324,6 +325,17 @@ def test_one_cancelled_once_it_has_retired_is_stopped(
     task.cancel()
     go.send(None)
     assert task.join(DUE)
+    assert task.state is TaskState.STOPPED
+
+
+@pytest.mark.parametrize("step", ["setup", "run"])
+def test_so_is_an_async_one_that_raises_its_cancel_as_a_stop(
+    services: Services, lg: Logger, step: str
+) -> None:
+    told: Chan[str] = Chan(None)
+    task = services.spawn(TurnsCancel(lg, "api", told, step), target=LOCAL)
+    told.recv(timeout=DUE)
+    assert task.cancel().join(DUE)
     assert task.state is TaskState.STOPPED
 
 
