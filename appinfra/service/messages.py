@@ -53,6 +53,14 @@ class Ready:
 
 
 @dataclass(frozen=True)
+class Retired:
+    """Service *name* ends for good, says its run of task *task_id*."""
+
+    name: str
+    task_id: int
+
+
+@dataclass(frozen=True)
 class Current:
     """Asks for the task holding *name*, or the next after task id *after*."""
 
@@ -81,4 +89,4 @@ class Forget:
 
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Ready | Current | Forget | Remove
+Message = Spawned | Ready | Retired | Current | Forget | Remove

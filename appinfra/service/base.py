@@ -38,8 +38,9 @@ class Service(ABC):
     stopping: StopSignal
     """Set when the service is to stop; set on the object as its run begins."""
 
-    # Settles the current run's readiness: set on the object as its run begins
+    # The current run's own, set on the object as it begins: see lifecycle.py
     _announce: Callable[[], None]
+    _retire: Callable[[], None]
 
     @property
     def lg(self) -> Logger:
@@ -68,10 +69,20 @@ class Service(ABC):
 
     def ready(self) -> None:
         """Announce the service ready, from its run; a later call does nothing."""
-        announce = getattr(self, "_announce", None)
-        if announce is None:
+        self._of_its_run("_announce")()
+
+    def retire(self) -> None:
+        """End the service for good, from its run or any thread beside it: set
+        ``stopping``, and have it not restarted, however its run then ends.
+        Nothing bounds how long that takes. A later call does nothing."""
+        self._of_its_run("_retire")()
+
+    def _of_its_run(self, call: str) -> Callable[[], None]:
+        """The current run's *call*; RuntimeError if none has begun on this object."""
+        found: Callable[[], None] | None = getattr(self, call, None)
+        if found is None:
             raise RuntimeError(f"service '{self.name}' is not running here")
-        announce()
+        return found
 
 
 class AsyncService(Service):

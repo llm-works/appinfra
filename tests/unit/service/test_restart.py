@@ -32,7 +32,7 @@ from appinfra.service import (
 )
 from appinfra.service.book import Book
 from appinfra.service.manager import _serve, manage
-from appinfra.service.messages import Current, Forget, Message, Remove
+from appinfra.service.messages import Current, Forget, Message, Remove, Retired
 from tests.helpers.book import FakeScope, cancel, ready, respawn, spawn, stub
 
 ONCE = RestartPolicy(delay=1.0, max_restarts=1)
@@ -400,6 +400,43 @@ class TestRemove:
         spawn(book, scope, 1)
         remove(book, timeout=None)
         scope.tasks[1].cancel.assert_called_once_with(None)
+
+
+class TestRetireOnceEnded:
+    """A run's Retired that comes after its end: from another thread, as it crashed."""
+
+    def test_the_restart_due_is_dropped(self, book: Book, scope: FakeScope) -> None:
+        spawn(book, scope, 1, restart=ONCE)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.retired(Retired("svc", 1))
+        assert lookup(book).wait(0) is None
+        book.expire(5.0)
+        assert scope.respawned == []
+
+    def test_the_restart_spawned_is_cancelled(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """Held for a dependency, say: its run has not begun."""
+        spawn(book, scope, 1, restart=NOW)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        ((task_id, _),) = scope.respawned
+        book.retired(Retired("svc", 1))
+        scope.tasks[task_id].cancel.assert_called_once_with(None)
+
+    def test_another_service_of_its_name_is_left_alone(
+        self, book: Book, scope: FakeScope
+    ) -> None:
+        """Running, and with a restart due."""
+        spawn(book, scope, 1)
+        book.ended(fail(scope, 1, None))
+        spawn(book, scope, 2, restart=NOW)
+        book.retired(Retired("svc", 1))
+        scope.tasks[2].cancel.assert_not_called()
+        book.ended(fail(scope, 2, RuntimeError()))
+        book.retired(Retired("svc", 1))
+        book.expire(0.0)
+        assert len(scope.respawned) == 1
 
 
 @pytest.mark.parametrize("given", [None, 2.0, 0.0], ids=["default", "given", "0"])

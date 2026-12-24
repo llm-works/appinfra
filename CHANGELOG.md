@@ -41,6 +41,8 @@ For API stability guarantees and deprecation policy, see
   service as its policy says, each run under its name, which `services.wait_ready(name)` follows;
   `spawn()` also takes a factory, for a new service per run, `services.remove(name)` ends one for
   good, and `Target.ISOLATED` runs it in a process of its own.
+- `Service.retire()`: a service ends itself for good, from its run or another thread. It sets
+  `stopping`, and the service is not restarted, whatever its `RestartPolicy` and however it ends.
 - `Chan.post(value)`: send on an unbounded channel without waiting, from any thread or event loop,
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises

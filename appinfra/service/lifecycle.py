@@ -17,13 +17,14 @@ from ..runtime import (
     Chan,
     ChanClosedError,
     StoppedError,
+    TaskContext,
     loop_closing,
     sync_lane,
     this_task,
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Message, Readiness, Ready
+from .messages import Message, Readiness, Ready, Retired
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -104,25 +105,44 @@ def _skip_finalize(service: Service) -> None:
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
-    """Begin a run of *service*, telling *inbox* as it is ready."""
+    """Begin a run of *service*, which tells *inbox* of its readiness and its
+    retirement."""
     me = this_task()
     service.stopping = me.stop
+    news = _News(me, ready, inbox)
+    service._announce, service._retire = news.announce, news.retire
 
-    def announce() -> None:
+
+class _News:
+    """What a run tells its Services' manager."""
+
+    # One slotted object, not a closure per call: an idle service keeps it
+    __slots__ = ("_me", "_ready", "_inbox")
+
+    def __init__(self, me: TaskContext, ready: Handoff, inbox: Chan[Message]) -> None:
+        self._me, self._ready, self._inbox = me, ready, inbox
+
+    def announce(self) -> None:
+        """Tell the service is ready, the first time."""
         try:
             # Let go once settled: in a worker, its export is released with it
-            ready.pop().settle(None)
+            self._ready.pop().settle(None)
         except IndexError:  # announced already
             return
-        _tell(inbox, Ready(me.id))
+        self._tell(Ready(self._me.id))
 
-    service._announce = announce
+    def retire(self) -> None:
+        """Tell the service ends for good, then set the run's stop."""
+        name = self._me.name
+        assert name is not None, "a service's task is named after it"
+        # In this order: the manager has it before the end the stop brings
+        self._tell(Retired(name, self._me.id))
+        self._me.stop.set()
 
-
-def _tell(inbox: Chan[Message], msg: Message) -> None:
-    """Tell the manager *msg*, without waiting; dropped once it has stopped."""
-    with contextlib.suppress(ChanClosedError):  # the Services is stopping
-        inbox.post(msg)
+    def _tell(self, msg: Message) -> None:
+        """Tell the manager *msg*, without waiting; dropped once it has stopped."""
+        with contextlib.suppress(ChanClosedError):  # the Services is stopping
+            self._inbox.post(msg)
 
 
 @contextlib.contextmanager

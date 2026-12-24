@@ -7,7 +7,6 @@ Scheduler's workers, and reporting their steps on a process Chan."""
 from __future__ import annotations
 
 import gc
-import inspect
 import os
 import threading
 import weakref
@@ -30,7 +29,7 @@ class Probe(Service):
     waits for its stop. *setup_error*, *finalize_error*: raised there. *dies_in*:
     "setup" or "run", which ends its worker's process; in run(), once a value
     comes on *go*. *hold*: finalize() then waits for a value on it, so the task
-    does not end before.
+    does not end before. *retires_in*: "setup" or "run", which calls retire().
     """
 
     def __init__(
@@ -49,6 +48,7 @@ class Probe(Service):
         dies_in: str | None = None,
         go: Chan[None] | None = None,
         hold: Chan[None] | None = None,
+        retires_in: str | None = None,
     ) -> None:
         self._lg, self._name, self._steps = lg, name, steps
         self._value, self._park = value, park
@@ -57,7 +57,7 @@ class Probe(Service):
         self._never_ready = never_ready
         self._setup_waits, self._setup_error = setup_waits, setup_error
         self._finalize_error, self._dies_in, self._go = finalize_error, dies_in, go
-        self._hold = hold
+        self._hold, self._retires_in = hold, retires_in
 
     @property
     def name(self) -> str:
@@ -65,6 +65,8 @@ class Probe(Service):
 
     def setup(self) -> None:
         self._steps.send("setup", timeout=DUE)
+        if self._retires_in == "setup":
+            self.retire()
         if self._dies_in == "setup":
             os._exit(1)
         if self._setup_waits:
@@ -74,6 +76,8 @@ class Probe(Service):
 
     def run(self) -> Any:
         self._steps.send("run", timeout=DUE)
+        if self._retires_in == "run":
+            self.retire()
         announces = self.announces_ready and not self._never_ready
         if announces and not isinstance(self._value, BaseException):
             self.ready()
@@ -195,7 +199,7 @@ class LetsGo(Service):
         return self._name
 
     def setup(self) -> None:
-        handoff = inspect.getclosurevars(self._announce).nonlocals["ready"]
+        handoff = self._announce.__self__._ready  # type: ignore[attr-defined]
         # Its channel, in a worker the proxy whose end releases the export
         self._readiness = weakref.ref(handoff[0]._chan)
         self._report()

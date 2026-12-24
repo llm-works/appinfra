@@ -22,6 +22,7 @@ from appinfra.runtime import (
     Target,
     Task,
     TaskKind,
+    TaskState,
     this_task,
 )
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
@@ -255,6 +256,37 @@ def test_a_service_removed_ends_and_is_not_restarted(
     assert services.remove("api") is task
     assert task.join(DUE)
     assert services.current("api", timeout=DUE) is None
+
+
+@TARGETS
+def test_one_that_retires_is_not_restarted(
+    services: Services, lg: Logger, target: Target
+) -> None:
+    """Though its run then fails, under a policy that restarts it either way."""
+    fails = RuntimeError("its own")
+    probe = Probe(lg, "api", Chan(None), retires_in="run", value=fails)
+    first = services.spawn(probe, target=target, restart=ALWAYS)
+    assert services.current("api", after=first, timeout=DUE) is None
+    assert first.state is TaskState.FAILED
+
+
+def test_one_retired_from_another_thread_ends_its_wait_and_returns(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    api = Crashes(lg, "api", steps, go)
+    first = services.spawn(api, target=LOCAL, restart=ALWAYS)
+    steps.recv(timeout=DUE)
+    api.retire()
+    assert services.current("api", after=first, timeout=DUE) is None
+    assert first.state is TaskState.SUCCEEDED
+
+
+def test_one_that_retires_in_setup_never_runs(services: Services, lg: Logger) -> None:
+    told: Chan[str] = Chan(None)
+    probe = Probe(lg, "api", told, retires_in="setup")
+    first = services.spawn(probe, target=ISOLATED, restart=ALWAYS)
+    assert services.current("api", after=first, timeout=DUE) is None
+    assert [told.recv(timeout=DUE) for _ in range(2)] == ["setup", "finalize"]
 
 
 def test_a_factory_makes_the_service_of_each_run(

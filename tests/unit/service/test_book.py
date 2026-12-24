@@ -21,7 +21,7 @@ from appinfra.service import (
 )
 from appinfra.service.book import Book, _Run
 from appinfra.service.manager import _take
-from appinfra.service.messages import Message, Ready
+from appinfra.service.messages import Message, Ready, Retired
 from tests.helpers.book import FakeScope, Run, cancel, ready, spawn, told
 
 
@@ -124,6 +124,16 @@ class TestEndLogged:
         book.ended(TaskDone(1, "svc", None, error))
         extra = {**self.ENDED, "exception": error}
         assert lg.mock_calls == [call.warning("service failed", extra=extra)]
+
+    def test_a_retired_run_s_own_stop_is_not_a_failure(
+        self, book: Book, scope: FakeScope, lg: MagicMock
+    ) -> None:
+        """Though its task reads as failed: its stop was set in its process."""
+        spawn(book, scope, 1)
+        book.retired(Retired("svc", 1))
+        scope.tasks[1].state = TaskState.FAILED
+        book.ended(TaskDone(1, "svc", None, StoppedError()))
+        assert lg.mock_calls == [call.debug("service stopped", extra=self.ENDED)]
 
     @pytest.mark.parametrize("why", ["duplicate", "waiting", "dependency ended"])
     def test_one_ended_before_it_started_is_logged_as_such(
