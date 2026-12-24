@@ -115,9 +115,10 @@ it). The manager runs, as one task:
    partial work in it
 2. `run()`: the service's work. What it returns is the task's result; what it raises, the task's
    error, once stopped too. That includes the error of a task it waits on, unless it catches it
-   (see [Tasks a service spawns](#tasks-a-service-spawns)). A run that was stopped ends the task
-   stopped, of either kind, if it returns, whatever it returned, or raises a `StoppedError`, its
-   own or another task's
+   (see [Tasks a service spawns](#tasks-a-service-spawns)). Once stopped, the task ends stopped
+   instead if `run()` returns, whatever it returned, ends on its cancel (an `AsyncService`), or
+   raises a `StoppedError`, its own or another task's. An `AsyncService` that catches that cancel
+   and returns ends with its result
 3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
    the service was stopped before it began. A raise from it is logged as a warning, and the run's
    outcome stands. It is not called once the runtime closes while `run()` runs, a `run()` that
@@ -395,10 +396,10 @@ attribute, used when `spawn()` is given none.
 
 A run that ended with its stop set (its own `cancel()`, `remove()`, or the `Services`' stop),
 however it ended, that was refused, or whose task was lost is not run again. Nor is one that
-failed with the `StoppedError` or `TaskLostError` of a task it waited on. While a restart is due,
-the services waiting on the name keep waiting; once none is left, they fail with
-`DependencyError` caused by how the last run ended, and `wait_ready(name)` raises `NotReadyError`.
-Services already running are left as they are.
+failed with the `StoppedError` or `TaskLostError` of a task it waited on, in `setup()` or `run()`.
+While a restart is due, the services waiting on the name keep waiting; once none is left, they
+fail with `DependencyError` caused by how the last run ended, and `wait_ready(name)` raises
+`NotReadyError`. Services already running are left as they are.
 
 ## Configuration
 

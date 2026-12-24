@@ -156,10 +156,15 @@ def _started(service: Service) -> None:
 
 
 def _finalizer(service: Service) -> Step:
-    """finalize(); a sync one's failure is logged within its call, which drops
-    it to raise the cancel that stopped the service."""
+    """finalize(), its failure logged within its call: one that raises the
+    cancel that stopped the service drops it."""
     if isinstance(service, AsyncService):
-        return service.finalize
+
+        async def afinalize() -> None:
+            with _finalizing(service):
+                await service.finalize()
+
+        return afinalize
 
     def finalize() -> None:
         with _finalizing(service):

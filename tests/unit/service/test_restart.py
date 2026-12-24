@@ -26,6 +26,7 @@ from appinfra.service import (
     RestartPolicy,
     Service,
     Services,
+    SetupError,
 )
 from appinfra.service.book import Book
 from appinfra.service.manager import _serve, manage
@@ -107,6 +108,10 @@ class TestRestart:
             (None, "always", True),
             (StoppedError(), "always", False),
             (TaskLostError("lost"), "always", False),
+            # Raised by setup()
+            (SetupError.of("svc", StoppedError()), "always", False),
+            (SetupError.of("svc", TaskLostError("lost")), "always", False),
+            (SetupError.of("svc", OSError()), "failure", True),
         ],
     )
     def test_which_ends_restart(

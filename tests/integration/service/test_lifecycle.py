@@ -7,9 +7,10 @@ finalize(), and its readiness."""
 from __future__ import annotations
 
 import contextvars
+import functools
 import threading
-from collections.abc import Iterator
-from typing import Any, cast
+from collections.abc import Callable, Iterator
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,6 +26,7 @@ from appinfra.runtime import (
     TaskKind,
     TaskLostError,
     TaskState,
+    this_task,
 )
 from appinfra.service import (
     Config,
@@ -162,29 +164,54 @@ class _Tells:
         self._steps = steps
 
     def warning(self, msg: str, extra: dict[str, Any]) -> None:
-        self._steps.send(f"{msg}: {extra['exception']}", timeout=DUE)
+        # Not send(), which an event loop's thread may not call
+        self._steps.post(f"{msg}: {extra['exception']}")
+
+
+class _InCall(AsyncProbe):
+    """AsyncProbe that waits for its stop in a plain function it calls, and
+    whose finalize() fails."""
+
+    async def run(self) -> Any:
+        await this_task().call(self._park)
+        if isinstance(self._value, Exception):
+            raise self._value
+        return self._value
+
+    def _park(self) -> None:
+        self._steps.send("run", timeout=DUE)
+        self.stopping.wait(DUE)
+
+    async def finalize(self) -> None:  # type: ignore[override]
+        await super().finalize()
+        raise OSError("not closed")
+
+
+_FAILS = functools.partial(Probe, park=True, finalize_error=OSError("not closed"))
 
 
 @pytest.mark.parametrize("target", list(Target))
+@pytest.mark.parametrize("make", [_FAILS, _InCall], ids=["sync", "async in a call"])
 @pytest.mark.parametrize(
     ("value", "state"),
     [(None, TaskState.STOPPED), (OSError("not flushed"), TaskState.FAILED)],
     ids=["returns", "raises"],
 )
 def test_a_failed_finalize_is_logged_once_stopped_too(
-    services: Services, value: Any, state: TaskState, target: Target
+    services: Services,
+    value: Any,
+    state: TaskState,
+    make: Callable[..., Service],
+    target: Target,
 ) -> None:
     """The stop's cancel, raised after finalize(), does not take its error along."""
     steps: Chan[str] = Chan(None)
-    lg, error = cast(Logger, _Tells(steps)), OSError("not closed")
-    probe = Probe(lg, "svc", steps, value=value, park=True, finalize_error=error)
-    task = services.spawn(probe, target=target)
-    task.wait_ready(DUE)
+    task = services.spawn(make(_Tells(steps), "svc", steps, value=value), target=target)
+    assert recv_all(steps, 2) == ["setup", "run"]
     task.cancel()
     assert task.join(DUE)
     assert task.state is state
-    told = ["setup", "run", "finalize", "finalize failed: not closed"]
-    assert recv_all(steps, 4) == told
+    assert recv_all(steps, 2) == ["finalize", "finalize failed: not closed"]
 
 
 @pytest.mark.parametrize("target", list(Target))

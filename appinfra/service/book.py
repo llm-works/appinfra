@@ -23,7 +23,12 @@ from ..runtime import (
     TaskDone,
     TaskLostError,
 )
-from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
+from .errors import (
+    DependencyCycleError,
+    DependencyError,
+    DuplicateServiceError,
+    SetupError,
+)
 from .messages import (
     READY,
     Current,
@@ -341,9 +346,9 @@ class Book:
         policy = run.launch.restart
         if policy is None or self._stopping or run.refused or run.removed:
             return None
-        if isinstance(error, TaskLostError):
-            return None
-        if run.stopped or isinstance(error, StoppedError):
+        # What setup() raised, or run()
+        raised = error.__cause__ if isinstance(error, SetupError) else error
+        if run.stopped or isinstance(raised, (StoppedError, TaskLostError)):
             return None
         return policy if error is not None or policy.on == "always" else None
 
