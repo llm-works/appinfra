@@ -127,7 +127,15 @@ class _Job:
 class _JobTask(_Task):
     """The handle of a job: no thread and no coroutine of its own."""
 
-    __slots__ = ("_events", "_job", "_done", "_sent", "_settled", "kind")
+    __slots__ = (
+        "_events",
+        "_job",
+        "_sched_stopped",
+        "_done",
+        "_sent",
+        "_settled",
+        "kind",
+    )
 
     # Killed before a worker has the job (begin()), it ends as stopped
     claims_start = True
@@ -143,16 +151,19 @@ class _JobTask(_Task):
         lg: Logger,
         events: Chan[Any],
         job: _Job,
+        sched_stopped: Callable[[], bool],
         on_end: Callable[[_Task], None],
         task_id: int,
         stop: StopSignal,
     ) -> None:
-        """The handle of *job*, not yet submitted on *events*; see _Task."""
+        """The handle of *job*, not yet submitted on *events*; see _Task.
+        *sched_stopped*: whether its scheduler was told to stop, or failed."""
         super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
         # Its function's, in its worker, on one of its own (isolated) too
         self.kind = TaskKind.LOOP if job.coroutine else TaskKind.THREAD
         self._events = events
         self._job = job
+        self._sched_stopped = sched_stopped
         job.handle, job.task_id = self, task_id
         self._done = threading.Event()  # set once the handle has ended
         self._sent = 0  # the hardest stop sent: TOLD_CANCEL or TOLD_KILL
@@ -182,6 +193,10 @@ class _JobTask(_Task):
     def lost_at_kill(self) -> bool:
         """Never: its worker is told first, whatever it runs as there."""
         return False
+
+    def cancelled_so_far(self) -> bool:
+        """Also once its scheduler stopped or failed, which ends all it has."""
+        return super().cancelled_so_far() or self._sched_stopped()
 
     def _tell(self, level: int) -> None:
         """Send the stop *level*, once, a cancel with the cancel that reached

@@ -48,7 +48,7 @@ def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _
     stop = StopSignal()
     if stop_set:
         stop.set()
-    task = _JobTask(MagicMock(), events, job, on_end, 42, stop)
+    task = _JobTask(MagicMock(), events, job, lambda: False, on_end, 42, stop)
     task.bind(MagicMock(), run_as_rt_io)
     return task, events, on_end, job
 
@@ -158,7 +158,8 @@ class TestSettle:
     def test_it_lets_go_of_the_jobs_call(self) -> None:
         """Its bytes, and the channels in its arguments."""
         job = job_on(Chan(None))
-        task = _JobTask(MagicMock(), MagicMock(), job, MagicMock(), 42, StopSignal())
+        shared = MagicMock(), MagicMock(), job, lambda: False
+        task = _JobTask(*shared, MagicMock(), 42, StopSignal())
         task.settle(1, None)
         assert job.call == (b"", ()) and task.result == 1
 

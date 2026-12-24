@@ -18,7 +18,7 @@ from ..runtime import (
     select,
 )
 from .book import Book
-from .messages import Current, Forget, Message, Remove, Spawned, Stopped
+from .messages import Current, Forget, Message, Remove, Spawned
 
 
 def manage(
@@ -88,8 +88,6 @@ def _take_message(book: Book, msg: Message) -> None:
         book.forget(msg)
     elif isinstance(msg, Remove):
         book.remove(msg)
-    elif isinstance(msg, Stopped):
-        book.stopped(msg)
     else:
         book.ready(msg)
 

@@ -164,7 +164,7 @@ class ChildHandle(Handle):
         if isinstance(frame, TaskAccepted):
             self._told(ACCEPTED)
         elif isinstance(frame, TaskEnd):
-            self._told(self._decoded(frame, child_endpoint()))
+            self._told_end(frame, child_endpoint())
         else:
             raise unknown(frame)
 

@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import threading
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 
@@ -21,14 +23,17 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    Scope,
     StoppedError,
     Target,
     Task,
     TaskDone,
+    TaskKind,
     TaskLostError,
     aselect,
     select,
     this_task,
+    uninterrupted,
 )
 from tests.helpers.runtime import local_config
 
@@ -150,8 +155,105 @@ class TestTheEnd:
                 done = end.wait(DUE)
         finally:
             release.set()
-        assert isinstance(done.error, TaskLostError)
+        assert isinstance(done.error, TaskLostError) and done.cancelled
         assert done.overdue is None  # the first end, not the late one
+
+
+def deaf(up: Chan[None], gate: Chan[None]) -> int:
+    """Return 7 once *gate* is closed, whatever its stop; *up* as it begins."""
+    up.send(None, timeout=DUE)
+    with contextlib.suppress(ChanClosedError):
+        gate.recv(timeout=DUE)
+    return 7
+
+
+@uninterrupted
+async def adeaf(up: Chan[None], gate: Chan[None]) -> int:
+    """deaf(), on the loop."""
+    await up.asend(None, timeout=DUE)
+    with contextlib.suppress(ChanClosedError):
+        await gate.arecv(timeout=DUE)
+    return 7
+
+
+def cancels_its_own(up: Chan[None], gate: Chan[None], ids: Chan[int]) -> bool:
+    """Spawn a deaf() here and cancel it as it runs; whether it ended in time."""
+    task = this_task().spawn(deaf, up, gate, target=Target.LOCAL)
+    up.recv(timeout=DUE)
+    task.cancel(DUE)
+    ids.send(task.id, timeout=DUE)
+    return task.join(DUE)
+
+
+class TestCancelled:
+    """TaskDone.cancelled: a cancel or a kill came before the end."""
+
+    @pytest.mark.parametrize("cancels", [True, False])
+    @pytest.mark.parametrize(
+        ("fn", "target"),
+        [
+            (deaf, Target.LOCAL),
+            (adeaf, Target.LOCAL),
+            (deaf, Target.ISOLATED),
+            (deaf, Target.SCHED),
+        ],
+    )
+    def test_is_told_of_one_that_returned_all_the_same(
+        self, rt: Runtime, fn: Callable[..., Any], target: Target, cancels: bool
+    ) -> None:
+        up, gate, done = Chan[None](1), Chan[None](0), Chan[TaskDone](1)
+        spawner = rt
+        if target is Target.SCHED:
+            spawner = Scheduler(rt, SchedulerPolicy(max_workers=1))
+        task = spawner.spawn(fn, up, gate, done=done, target=target)
+        up.recv(timeout=DUE)
+        if cancels:
+            task.cancel(DUE)
+        gate.close()
+        end = done.recv(timeout=DUE)
+        assert (end.result, end.error, end.cancelled) == (7, None, cancels)
+        assert end_of(task) == end
+
+    def test_is_told_of_one_that_was_stopped(self, rt: Runtime) -> None:
+        task = rt.spawn(gated, Chan(0, process=False))
+        assert end_of(task.cancel()).cancelled
+
+    def test_is_told_of_one_killed(self, rt: Runtime) -> None:
+        up: Chan[None] = Chan(1)
+        task = rt.spawn(deaf, up, Chan[None](0), target=Target.ISOLATED)
+        up.recv(timeout=DUE)
+        assert end_of(task.kill()).cancelled
+
+    @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.PROCESS])
+    def test_is_told_of_one_whose_scheduler_was_stopped(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        up, gate = Chan[None](1), Chan[None](0)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
+        task = sched.spawn(deaf, up, gate)
+        up.recv(timeout=DUE)
+        sched.cancel(DUE)
+        gate.close()
+        end = end_of(task)
+        assert (end.result, end.error, end.cancelled) == (7, None, True)
+
+    @pytest.mark.parametrize("fn", [fails, os.getpid])
+    def test_is_not_told_of_a_cancel_after_the_end(
+        self, rt: Runtime, fn: Callable[[], Any]
+    ) -> None:
+        task = rt.spawn(fn)
+        assert task.join(DUE)
+        assert not end_of(task.cancel()).cancelled
+
+    def test_is_told_of_a_cancel_in_the_process_it_runs_in(self, rt: Runtime) -> None:
+        up, gate, ids = Chan[None](1), Chan[None](0), Chan[int](1)
+        with Scope(rt) as scope:
+            child = scope.spawn(cancels_its_own, up, gate, ids, target=Target.ISOLATED)
+            task_id = ids.recv(timeout=DUE)
+            (task,) = [t for t in scope.tasks if t.id == task_id]
+            gate.close()  # only now: it runs until this has its handle
+            assert end_of(task).cancelled
+            assert child.wait(DUE)
 
 
 class TestTheBlock:

@@ -130,6 +130,13 @@ class Handle(_Task):
             self.exception, self.exception_tb = error, error.__traceback__
         self._complete()
 
+    @on_io
+    def _told_end(self, frame: TaskEnd, endpoint: Endpoint) -> None:
+        """rt-io: _told() what *frame* tells; a cancel that came there, through
+        another handle of the task, counts here too."""
+        self.ended_cancelled = self.ended_cancelled or frame.cancelled
+        self._told(self._decoded(frame, endpoint))
+
     def _decoded(self, frame: TaskEnd, endpoint: Endpoint) -> Told:
         """What *frame* tells, its error noted with the traceback sent apart;
         one that does not decode here is logged, and told as a failure that

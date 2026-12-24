@@ -135,6 +135,19 @@ def failed_with_a_long_trace() -> MagicMock:
 
 
 class TestATaskEnd:
+    @pytest.mark.parametrize("cancelled", [True, False])
+    def test_a_cancel_after_the_end_is_not_told(self, cancelled: bool) -> None:
+        """Of a task followed once it has ended: what its end settled is."""
+        side, task = Side(), MagicMock()
+        task._t.lost, task._t.ended, task._t.exception = False, True, None
+        task._t.ended_cancelled = cancelled
+        task._t.cancelled_so_far.return_value = True  # one came since
+        task._when_returned.side_effect = lambda fn: fn()  # at once, as it has
+        side.link.endpoint.encode_handed.return_value = b"", MagicMock()
+        runner_on(side).follow(task)
+        [end] = side.sent
+        assert isinstance(end, TaskEnd) and end.cancelled is cancelled
+
     def test_its_trace_is_cut_to_the_room_its_end_leaves(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

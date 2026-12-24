@@ -224,7 +224,8 @@ class TestAThreadTaskLost:
             assert isinstance(lost.error, TaskLostError) and lost.overdue is None
             clock.sleep(2.5)
             deaf.release.set()
-            assert done.recv(DUE) == TaskDone(task.id, "deaf", "late", None, 2.5)
+            late_end = TaskDone(task.id, "deaf", "late", None, 2.5, cancelled=True)
+            assert done.recv(DUE) == late_end
         assert len(ends) == 1  # told of the loss, and of nothing after
         late: list[TaskDone] = []
         task._on_end(late.append)  # at once: it has ended

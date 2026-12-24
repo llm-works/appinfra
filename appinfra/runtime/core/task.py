@@ -41,7 +41,7 @@ from ..chan.stop import StopSignal
 from ..chan.waiter import StopLike
 from ..errors import StoppedError
 from . import calls
-from .cancel.node import Branch, Member
+from .cancel.node import Branch, Member, was_reached
 from .cancel.reach import Reach
 from .cancel.timeout import TimeoutContext, TimeoutPolicy
 from .kind import TaskKind
@@ -330,6 +330,9 @@ class TaskDone:
     the call raised, or StoppedError when its stop ended it without a result.
     A lost task's has a TaskLostError; if its call ends after all, *done* gets
     a second one, with how, and *overdue* set: the seconds since the loss.
+    *cancelled*: a cancel or a kill reached the task before it ended, or its
+    Scheduler stopped or failed, whatever its outcome: it may have returned or
+    raised all the same.
     """
 
     task_id: int
@@ -337,6 +340,7 @@ class TaskDone:
     result: Any
     error: BaseException | None
     overdue: float | None = None
+    cancelled: bool = False
 
 
 class TaskState(enum.Enum):
@@ -785,6 +789,7 @@ class _Task(Member, ABC):
         "exception",
         "exception_tb",
         "stopped",
+        "ended_cancelled",
         "ended",
         "lost",
         "lost_at",
@@ -815,7 +820,8 @@ class _Task(Member, ABC):
     claims_start: ClassVar[bool] = False
 
     # Whether its end comes with what the call returned or raised; a kind
-    # told only that it ended, and whether it was stopped, says not
+    # told only that it ended, whether it was stopped and whether a cancel
+    # had reached it, says not
     tells_outcome: ClassVar[bool] = True
 
     # Whether it is placed where it runs: None while it is not, then True,
@@ -823,6 +829,10 @@ class _Task(Member, ABC):
     acceptance: Literal[True] | BaseException | None
     # What is called once that is decided, with None or that error
     on_accepted: list[Callable[[BaseException | None], None]] | None
+
+    # TaskDone.cancelled: settled as it is marked ended, or True before, as it
+    # is lost or the process it runs in told so
+    ended_cancelled: bool
 
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
@@ -856,7 +866,7 @@ class _Task(Member, ABC):
         self.exception: BaseException | None = None
         # The exception's own traceback: each wait raises it from there
         self.exception_tb: TracebackType | None = None
-        self.stopped = False
+        self.stopped = self.ended_cancelled = False
         # The runtime's
         self.ended = False  # the task has ended: its call has, or it is lost
         self.lost = self.late_due = False  # past its hard stop; see Ending._send_late()
@@ -1003,6 +1013,11 @@ class _Task(Member, ABC):
         """Whether one still running after hard_stop() is lost at once: a
         thread, which nothing ends; else once its kill_timeout has passed."""
         return self.kind is TaskKind.THREAD
+
+    def cancelled_so_far(self) -> bool:
+        """Whether a cancel or kill has reached the task, here or where it
+        runs. Not for one that has ended: ended_cancelled says so then."""
+        return self.ended_cancelled or was_reached(self)
 
     @abstractmethod
     def join(self, timeout: float | None = None) -> bool:

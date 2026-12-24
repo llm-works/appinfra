@@ -39,7 +39,6 @@ from .messages import (
     Ready,
     Remove,
     Spawned,
-    Stopped,
 )
 from .restart import RestartPolicy, Restarts, counter
 
@@ -62,7 +61,6 @@ class _Run:
     task: Task
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
-    stopped: bool = False  # it ended with its stop set: never restarted
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
 
@@ -232,12 +230,6 @@ class Book:
         for task_id in self._held.on(run.name):
             self._release(task_id)
 
-    def stopped(self, msg: Stopped) -> None:
-        """The run of *msg* ended with its stop set, though it may have returned."""
-        run = self._runs.get(msg.task_id)
-        if run is not None:
-            run.stopped = True
-
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: free its name, restart it or fail those held for it."""
         self._log_end(done)
@@ -249,7 +241,7 @@ class Book:
         self._held.let_go(done.task_id, run.depends_on)
         if not named:
             return
-        policy = self._restart_policy(run, done.error)
+        policy = self._restart_policy(run, done)
         if policy is not None:
             counted = counter(policy) if run.counted is None else run.counted
             self._restarts.want(run.name, policy, counted, (run.launch, done.error))
@@ -335,16 +327,17 @@ class Book:
         """True while a run taken has not ended."""
         return bool(self._runs)
 
-    def _restart_policy(
-        self, run: _Run, error: BaseException | None
-    ) -> RestartPolicy | None:
-        """*run*'s restart policy if it restarts after an end with *error*, else None."""
+    def _restart_policy(self, run: _Run, done: TaskDone) -> RestartPolicy | None:
+        """*run*'s restart policy if it restarts after its end, *done*, else None."""
         policy = run.launch.restart
         if policy is None or self._stopping or run.refused or run.removed:
             return None
+        if done.cancelled:  # though it may have returned, or raised its own
+            return None
+        error = done.error
         # A SetupError, its own or that of a service it ran, stands for its cause
         raised = error.__cause__ if isinstance(error, SetupError) else error
-        if run.stopped or isinstance(raised, (StoppedError, TaskLostError)):
+        if isinstance(raised, (StoppedError, TaskLostError)):
             return None
         return policy if error is not None or policy.on == "always" else None
 
@@ -407,7 +400,9 @@ class Book:
             self._lg.warning(
                 "service not restarted", extra={"service": name, "exception": e}
             )
-            self._give_up(name, e)
+            # The last run's error, as wherever a restart is given up; the
+            # refusal stands in for a run that returned
+            self._give_up(name, e if error is None else error)
             return
         if self.spawned(msg):
             self._runs[msg.task_id].counted = counted

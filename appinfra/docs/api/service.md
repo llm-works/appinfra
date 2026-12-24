@@ -394,13 +394,14 @@ attribute, used when `spawn()` is given none.
 | `backoff` | `2.0` | factor the delay grows by with each further restart counted |
 | `max_delay` | `60.0` | seconds the delay grows to at most |
 
-A run that ended with its stop set (its own `cancel()`, `remove()`, or the `Services`' stop),
-however it ended, that was refused, or whose task was lost is not run again. Nor is one that
-failed with the `StoppedError` or `TaskLostError` of a task it waited on, or with a `SetupError`
-caused by one, its own or that of a service it ran. While a restart is due, the services waiting
-on the name keep waiting; once none is left, they fail with `DependencyError` caused by how the
-last run ended, and `wait_ready(name)` raises `NotReadyError`. Services already running are left
-as they are.
+A run cancelled before it ended (its own `cancel()` or `kill()`, `remove()`, the `Services`' stop,
+or the stop or failure of the `Scheduler` it runs on), however it ended and also in `finalize()`,
+that was refused, or whose task was lost is not run again. Nor is one that failed with the
+`StoppedError` or `TaskLostError` of a task it waited on, or with a `SetupError` caused by one, its
+own or that of a service it ran. A `cancel()` of a run that has ended does not call off its restart;
+`remove()` does. While a restart is due, the services waiting on the name keep waiting; once none is
+left, they fail with `DependencyError`, caused by the last run's error if it had one, and
+`wait_ready(name)` raises `NotReadyError`. Services already running are left as they are.
 
 ## Configuration
 

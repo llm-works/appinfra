@@ -39,10 +39,12 @@ class TaskStop(TaskFrame):
 class TaskEnd(TaskFrame):
     """Either way: how task *key*, which this side runs, ended, or that it
     was lost: a Told, encoded for the link as *data*; its error's traceback
-    *trace*, if sent apart."""
+    *trace*, if sent apart; and *cancelled*, as TaskDone's, on this side:
+    apart from the outcome, which may not encode."""
 
     data: bytes
     trace: str | None
+    cancelled: bool
 
 
 @dataclass(frozen=True, slots=True)

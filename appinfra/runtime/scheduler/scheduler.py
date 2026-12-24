@@ -222,7 +222,7 @@ class Scheduler(Task):
         )
         # No call of its own here: a handle, which submits the job as an event.
         # Bound to the Scope it is in, for Runtime._scope_of() to find
-        make = functools.partial(_JobTask, rt.lg, self._events, job)
+        make = functools.partial(_JobTask, rt.lg, self._events, job, self._stopped)
         task = rt._admit(make, task_id, done, binding if scope is not None else rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
