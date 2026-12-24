@@ -413,14 +413,17 @@ class TestRetireOnceEnded:
         book.expire(5.0)
         assert scope.respawned == []
 
+    @pytest.mark.parametrize("restarts", [1, 2])
     def test_the_restart_spawned_is_cancelled(
-        self, book: Book, scope: FakeScope
+        self, book: Book, scope: FakeScope, restarts: int
     ) -> None:
         """Though it runs: it knows nothing of the decision to end."""
         spawn(book, scope, 1, restart=NOW)
-        book.ended(fail(scope, 1, RuntimeError()))
-        book.expire(0.0)
-        ((task_id, _),) = scope.respawned
+        task_id = 1
+        for _ in range(restarts):
+            book.ended(fail(scope, task_id, RuntimeError()))
+            book.expire(0.0)
+            task_id, _ = scope.respawned[-1]
         book.retired(Retired("svc", 1))
         scope.tasks[task_id].cancel.assert_called_once_with(None)
 

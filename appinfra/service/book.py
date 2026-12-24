@@ -48,11 +48,11 @@ Respawn = Callable[[Launch], Spawned]
 
 
 class _Next(NamedTuple):
-    """A restart to come: what it spawns again, and the run it follows."""
+    """A restart to come: what it spawns again, and after which runs."""
 
     launch: Launch
-    error: BaseException | None  # how that run ended
-    after: int  # its task id
+    error: BaseException | None  # how the last run ended
+    first: int  # the task id of the first, the one spawned
 
 
 @dataclass(slots=True)
@@ -65,11 +65,11 @@ class _Run:
     go: Promise[None] | None
     launch: Launch  # what a restart spawns again
     task: Task
+    first: int  # the task id of the run spawned, its own if it is no restart
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed, or retired: never restarted
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
-    after: int | None = None  # the task id of the run it restarts
 
 
 class _Held:
@@ -208,7 +208,9 @@ class Book:
             # Never taken: those waiting on its name wait on, as for one not spawned
             self._refuse(msg, DependencyCycleError(cycle), "service dependency cycle")
             return False
-        run = _Run(msg.name, msg.depends_on, msg.ready, msg.go, msg.launch, task)
+        run = _Run(
+            msg.name, msg.depends_on, msg.ready, msg.go, msg.launch, task, task.id
+        )
         with self._lock:
             if self._stopping:  # meanwhile: the cancel, not knowing it, tells it
                 return False
@@ -251,7 +253,7 @@ class Book:
         policy = self._restart_policy(run, done)
         if policy is not None:
             counted = counter(policy) if run.counted is None else run.counted
-            follows = _Next(run.launch, done.error, done.task_id)
+            follows = _Next(run.launch, done.error, run.first)
             self._restarts.want(run.name, policy, counted, follows)
             self._answer(run.name)
         else:
@@ -305,7 +307,10 @@ class Book:
         run = self._runs.get(msg.task_id)
         if run is not None:
             run.removed = True  # not cancelled: it ends in its own time
-        elif self._follows(msg.name) == msg.task_id:
+            return
+        first = self._first(msg.name)
+        # Its service still: ids grow, and a name is one service's at a time
+        if first is not None and first <= msg.task_id:
             self._remove(msg.name, None)
 
     def _remove(self, name: str, timeout: float | None) -> Task | None:
@@ -323,13 +328,13 @@ class Book:
             self._give_up(name, dropped.error)
         return None
 
-    def _follows(self, name: str) -> int | None:
-        """The task id of the run that *name*'s restart, spawned or due, follows."""
+    def _first(self, name: str) -> int | None:
+        """The task id *name* was spawned with, if it runs or its restart is due."""
         holder = self._names.get(name)
         if holder is not None:
-            return self._runs[holder].after
+            return self._runs[holder].first
         due = self._restarts.payload(name)
-        return None if due is None else due.after
+        return None if due is None else due.first
 
     def current(self, msg: Current) -> None:
         """Answer *msg*, at once or once its next run is spawned or none will be."""
@@ -427,7 +432,7 @@ class Book:
             return
         if self.spawned(msg):
             run = self._runs[msg.task_id]
-            run.counted, run.after = counted, follows.after
+            run.counted, run.first = counted, follows.first
             self._lg.info("service restarted", extra={"service": name})
         else:
             self._give_up(name, error)
