@@ -22,9 +22,18 @@ from appinfra.runtime import (
     StoppedError,
     Target,
     TaskKind,
+    TaskLostError,
     TaskState,
 )
-from appinfra.service import Config, NotReadyError, Service, Services, SetupError
+from appinfra.service import (
+    Config,
+    Error,
+    NotReadyError,
+    RestartPolicy,
+    Service,
+    Services,
+    SetupError,
+)
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 from tests.helpers.service import DUE, AsyncProbe, Probe, Ticks
@@ -128,6 +137,37 @@ def test_a_failed_finalize_leaves_the_outcome(services: Services, lg: Logger) ->
     task = services.spawn(probe)
     assert task.wait(DUE) == 3
     assert task.state is TaskState.SUCCEEDED
+
+
+@pytest.mark.parametrize("target", list(Target))
+def test_an_error_run_raises_once_stopped_is_the_task_s(
+    services: Services, lg: Logger, target: Target
+) -> None:
+    """finalize() is called under the stop's cancel, which does not replace it."""
+    steps: Chan[str] = Chan(None)
+    probe = Probe(lg, "svc", steps, value=OSError("not flushed"), park=True)
+    task = services.spawn(probe, target=target)
+    task.wait_ready(DUE)
+    task.cancel()
+    with pytest.raises(OSError, match="not flushed"):
+        task.wait(DUE)
+    assert task.state is TaskState.FAILED
+    assert recv_all(steps, 3) == ["setup", "run", "finalize"]
+
+
+@pytest.mark.parametrize("target", list(Target))
+@pytest.mark.parametrize("error", [StoppedError("a child's"), TaskLostError(99)])
+def test_another_task_s_stop_or_loss_raised_by_run_is_a_failure(
+    services: Services, lg: Logger, error: Exception, target: Target
+) -> None:
+    """Raised by a wait on a child, say: not the service's own, so restarted."""
+    once = RestartPolicy(delay=0.0, max_restarts=1, window=600.0)
+    probe = Probe(lg, "svc", Chan(None), value=error)
+    task = services.spawn(probe, target=target, restart=once)
+    with pytest.raises(Error, match="svc: run failed: ") as raised:
+        task.wait(DUE)
+    assert isinstance(raised.value.__cause__, type(error))
+    assert services.current("svc", after=task, timeout=DUE) is not None
 
 
 _set_up: contextvars.ContextVar[str] = contextvars.ContextVar("set_up", default="no")

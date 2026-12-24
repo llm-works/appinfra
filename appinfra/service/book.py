@@ -232,6 +232,7 @@ class Book:
 
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: free its name, restart it or fail those held for it."""
+        self._log_end(done)
         if done.overdue is not None:
             return  # a lost task's second end: the first one counted
         run, named = self._drop(done.task_id)
@@ -247,6 +248,23 @@ class Book:
             self._answer(run.name)
         else:
             self._give_up(run.name, done.error)
+
+    def _log_end(self, done: TaskDone) -> None:
+        """Log how a run ended: a warning if it failed, else at debug."""
+        error = done.error
+        extra: dict[str, Any] = {"service": done.name}
+        if error is not None and not isinstance(error, StoppedError):
+            extra["exception"] = error
+        if done.overdue is not None:
+            self._lg.debug("lost service ended", extra=extra)
+        elif error is None:
+            self._lg.debug("service ended", extra=extra)
+        elif isinstance(error, StoppedError):
+            self._lg.debug("service stopped", extra=extra)
+        elif isinstance(error, TaskLostError):  # the runtime warns of it
+            self._lg.debug("service lost", extra=extra)
+        else:
+            self._lg.warning("service failed", extra=extra)
 
     def _drop(self, task_id: int) -> tuple[_Run | None, bool]:
         """Drop the run of *task_id*, and its name unless a later run has it:

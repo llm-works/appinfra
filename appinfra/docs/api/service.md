@@ -114,11 +114,17 @@ it). The manager runs, as one task:
    `SetupError` caused by what was raised. `finalize()` does not follow a failed `setup()`: undo
    partial work in it
 2. `run()`: the service's work. What it returns is the task's result; what it raises, the task's
-   error. A run that was stopped ends the task stopped, of either kind, whatever it returned
+   error, once stopped too. A run that was stopped and raises no error of its own ends the task
+   stopped, of either kind, whatever it returned. A `StoppedError` or `TaskLostError` of another
+   task, from a wait on a child say, fails the run with an `Error` caused by it
 3. `finalize()`: once `setup()` has returned, after `run()` however it ended, or in its place if
    the service was stopped before it began. A raise from it is logged as a warning, and the run's
    outcome stands. It is not called once the runtime closes while `run()` runs, a `run()` that
    ignored its stop and was lost: that is logged as a warning instead
+
+The `Services` logs how each run ended. One that failed, in `setup()` or `run()`, is a
+`service failed` warning with its exception, restarted or not. One that returned, was stopped or
+was lost is logged at debug; the runtime warns of a loss itself (`task lost`).
 
 The stop reaches each kind in its own way:
 

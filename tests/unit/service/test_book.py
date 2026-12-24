@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import gc
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import MagicMock, call
 
 import pytest
 
 import appinfra.service
-from appinfra.runtime import Chan, TaskDone
+from appinfra.runtime import Chan, StoppedError, TaskDone, TaskLostError
 from appinfra.service import (
     DependencyCycleError,
     DependencyError,
@@ -69,6 +70,56 @@ class TestNames:
         book.spawned(told(1, "svc", (), run))  # not in the scope
         assert not run.go.is_settled()
         assert spawn(book, scope, 2).let_go  # the name was never held
+
+
+class TestEndLogged:
+    CRASH, LOST = RuntimeError("crash"), TaskLostError(1)
+
+    @pytest.mark.parametrize(
+        ("done", "logged"),
+        [
+            (
+                TaskDone(1, "svc", None, CRASH),
+                call.warning(
+                    "service failed", extra={"service": "svc", "exception": CRASH}
+                ),
+            ),
+            (
+                TaskDone(1, "svc", None, LOST),
+                call.debug("service lost", extra={"service": "svc", "exception": LOST}),
+            ),
+            (
+                TaskDone(1, "svc", None, CRASH, overdue=1.0),
+                call.debug(
+                    "lost service ended", extra={"service": "svc", "exception": CRASH}
+                ),
+            ),
+            (
+                TaskDone(1, "svc", None, StoppedError()),
+                call.debug("service stopped", extra={"service": "svc"}),
+            ),
+            (
+                TaskDone(1, "svc", 7, None),
+                call.debug("service ended", extra={"service": "svc"}),
+            ),
+        ],
+        ids=["failed", "lost", "lost, then failed", "stopped", "succeeded"],
+    )
+    def test_each_end_is_logged_once(
+        self, book: Book, scope: FakeScope, lg: MagicMock, done: TaskDone, logged: Any
+    ) -> None:
+        spawn(book, scope, 1)
+        book.ended(done)
+        assert lg.mock_calls == [logged]
+
+    def test_a_failure_is_logged_though_its_name_has_a_successor(
+        self, book: Book, scope: FakeScope, lg: MagicMock
+    ) -> None:
+        spawn(book, scope, 1)
+        del scope.tasks[1]  # ended; its TaskDone not yet taken
+        spawn(book, scope, 2)
+        book.ended(TaskDone(1, "svc", None, self.CRASH))
+        lg.warning.assert_called_once()
 
 
 class TestStart:
