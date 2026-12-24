@@ -97,7 +97,7 @@ class TestReport:
         }
         # floor, ceil, installed, ci, available, status
         assert cols["gone"][3] == "-" and cols["offline"][3] == "-"
-        assert cols["local"][3] == "-"  # not in CI: no "index" either
+        assert cols["local"][3] == "-"  # not in CI: no "?" either
         assert cols["lib"][3] == "1.1" and cols["web"][3] == "✓"
 
     def test_ci_resolves_within_its_own_ranges(self, dr: ModuleType) -> None:
@@ -109,9 +109,48 @@ class TestReport:
         }
         every = self.table(self.run(dr, False, project=project))
         ci_only = self.table(self.run(dr, False, project=project, ci_extras=[]))
-        # with gpu, a fresh install keeps lib 1.0; without it, CI gets 1.1
-        assert {r[0]: r[4] for r in every}["lib"] == "✓"
-        assert {r[0]: r[4] for r in ci_only}["lib"] == "1.1"
+        # with gpu, a fresh install keeps lib 1.0, and the cap is the project's own;
+        # without it, CI gets 1.1, which the range shown does not explain
+        assert {r[0]: r[4:] for r in every}["lib"] == ["✓", "1.1", "capped (1 minor)"]
+        assert {r[0]: r[4:] for r in ci_only}["lib"] == [
+            "1.1*",
+            "1.1",
+            "capped by proj[gpu] (1 minor)",
+        ]
+
+    @pytest.mark.parametrize("deep", [False, True])
+    def test_a_package_ci_skips_is_named_as_the_limit(
+        self, dr: ModuleType, deep: bool
+    ) -> None:
+        """web, which only the gpu group brings in, requires lib<1.1."""
+        project = {
+            "name": "proj",
+            "dependencies": ["lib>=1"],
+            "optional-dependencies": {"gpu": ["web"]},
+        }
+        requires = {"web": ["lib<1.1"]}
+        lines = self.run(dr, deep, project=project, requires=requires, ci_extras=[])
+        cols = {row[0]: row[1:] for row in self.table(lines)}
+        assert cols["lib"][3:] == ["1.1*", "1.1", "capped by web (1 minor)"]
+        assert cols["web"][3] == "-"
+
+    def test_the_limit_is_named_for_a_package_that_is_not_capped(
+        self, dr: ModuleType
+    ) -> None:
+        """Not installed, or installed past the limit: CI's version still needs its reason."""
+        project = {
+            "name": "proj",
+            "dependencies": ["gone", "lib"],
+            "optional-dependencies": {"gpu": ["gone<4", "lib<1.1"]},
+        }
+        with (
+            patch.dict(self.INDEX, {"gone": V("3.0", "4.2")}),
+            patch.dict(self.INSTALLED, {"lib": "1.1"}),
+        ):
+            lines = self.run(dr, False, project=project, ci_extras=[])
+        cols = {row[0]: row[1:] for row in self.table(lines)}
+        assert cols["gone"][3:] == ["4.2*", "", "missing, limited by proj[gpu]"]
+        assert cols["lib"][3:] == ["✓*", "", "out of range, limited by proj[gpu]"]
 
     def test_a_cap_from_another_dependency_counts_without_deep(
         self, dr: ModuleType
@@ -123,7 +162,7 @@ class TestReport:
         cols = {row[0]: row[1:] for row in self.table(lines)}
         # floor, ceil, installed, ci, available, status: the flat list shows the
         # combined range, so web's cap is the ceil, and CI gets 1.0 as installed
-        assert cols["lib"] == ["1", "1.1", "1.0", "✓", "1.1", "capped (1 minor)"]
+        assert cols["lib"] == ["1", "1.1", "1.0", "✓", "1.1", "capped by web (1 minor)"]
         # only the lines shown are looked up
         assert "core" not in asked and "lib" in asked
 
@@ -134,7 +173,7 @@ class TestReport:
         assert cols["lib"] == ["1", "", "1.0", "1.1", "1.1", "behind (1 minor)"]
         assert cols["gone"] == ["", "", "-", "?", "", "missing"]
         assert cols["offline"][3:] == ["?", "", "unknown"]
-        assert cols["local"][3:] == ["index", "", "local"]
+        assert cols["local"][3:] == ["?", "", "local"]  # what CI installs is not known
         # the framework's check tools, which make setup adds to every other project
         assert cols["appinfra"][3:] == ["✓", "", "✓"]  # CI matches, up to date
         assert "proj" not in cols and "core" not in cols
@@ -170,9 +209,11 @@ class TestReport:
             "available",
             "status",
         ]
-        assert lines[-2:] == [
+        assert lines[-3:] == [
             "ci: ✓ = CI installs the same version, - = CI does not install it, else "
             "the version it installs",
+            "    ? = not known, * = outside the limit the status names, as CI does not "
+            "install what sets it",
             "available: newest release, if newer than the installed one",
         ]
 

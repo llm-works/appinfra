@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 from types import ModuleType
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -66,6 +67,76 @@ class TestGraph:
     ) -> None:
         graph = dr.transitive(dr.declared(["ghost>=1"], "proj"), self.requires)
         assert set(graph.deps) == {"ghost"}
+
+
+class TestLimiters:
+    """Who sets a limit: Graph.excluding(), cap_setters() and name_limiters()."""
+
+    PROJECT = {
+        "name": "proj",
+        "dependencies": ["a<3", "web"],
+        "optional-dependencies": {"gpu": ["a<2"], "dev": ["web"]},
+    }
+
+    def graph(self, dr: ModuleType, web: str) -> Any:
+        """The project's graph with ``web`` installed, requiring the given range of a."""
+        texts = ["a<3", "web", "a<2", "web"]
+        graph = dr.transitive(dr.declared(texts, "proj"), {"web": [web]}.get)
+        graph.own = dr.own_ranges(self.PROJECT)
+        return graph
+
+    def test_excluding_names_packages_and_the_projects_groups(
+        self, dr: ModuleType
+    ) -> None:
+        graph = self.graph(dr, "a<2.5")
+        assert graph.excluding("a", Version("1.9")) == []
+        assert graph.excluding("a", Version("2.1")) == ["proj[gpu]"]
+        assert graph.excluding("a", Version("2.6")) == ["proj[gpu]", "web"]
+        assert graph.excluding("a", Version("3.0")) == ["proj", "proj[gpu]", "web"]
+
+    @pytest.mark.parametrize(
+        ("web", "in_range", "expected"),
+        [
+            ("a<1.5", "1.4", ["web"]),  # web's limit comes first
+            ("a==1.4", "1.4", ["web"]),
+            ("a<2.5", "1.9", []),  # the project's own does: not named
+            ("a<2", "1.9", ["proj[gpu]", "web"]),  # both hold 2.1 back
+            ("a>5", None, []),  # no release fits
+            ("a", "3.0", []),  # nothing newer
+        ],
+    )
+    def test_cap_setters(self, dr, web, in_range, expected) -> None:  # type: ignore[no-untyped-def]
+        versions = V("1.4", "1.9", "2.1", "2.6", "3.0")
+        setters = dr.cap_setters(self.graph(dr, web), "a", versions, v(in_range), False)
+        assert setters == expected
+
+    def test_a_pre_release_past_the_range_counts_only_when_asked(
+        self, dr: ModuleType
+    ) -> None:
+        graph = self.graph(dr, "a!=1.10rc1")
+        versions = V("1.9", "1.10rc1", "2.1")
+        assert dr.cap_setters(graph, "a", versions, v("1.9"), False) == []
+        assert dr.cap_setters(graph, "a", versions, v("1.9"), True) == ["web"]
+
+    @pytest.mark.parametrize(
+        ("labels", "by", "ci_outside", "expected"),
+        [
+            (["capped (1 major)"], [], False, ["capped (1 major)"]),
+            (["capped (1 major)"], ["web"], False, ["capped by web (1 major)"]),
+            (["capped (patch)"], ["a", "b"], True, ["capped by a, b (patch)"]),
+            (
+                ["behind (patch)", "capped (1 major)"],
+                ["web"],
+                False,
+                ["behind (patch)", "capped by web (1 major)"],
+            ),
+            # not capped: named only to explain what CI installs
+            (["missing"], ["web"], True, ["missing", "limited by web"]),
+            (["missing"], ["web"], False, ["missing"]),
+        ],
+    )
+    def test_name_limiters(self, dr, labels, by, ci_outside, expected) -> None:  # type: ignore[no-untyped-def]
+        assert dr.name_limiters(labels, by, ci_outside) == expected
 
 
 class TestPipVersions:
@@ -183,7 +254,7 @@ class TestStatus:
         result = dr.status(
             v(installed), SpecifierSet(spec), v(in_range), v(latest), direct
         )
-        assert result == expected
+        assert result == expected.split(", ")
 
 
 class TestBounds:
@@ -253,7 +324,7 @@ class TestAvailable:
     def test_newest_outside_the_range(
         self, dr, installed, in_range, newest, expected
     ) -> None:  # type: ignore[no-untyped-def]
-        row = dr.Row(v(installed), v(in_range), v(newest), "", "")
+        row = dr.Row(v(installed), v(in_range), v(newest), [], "", False)
         assert dr._plain(dr.available(row)) == expected
 
     @pytest.mark.parametrize(
@@ -262,39 +333,40 @@ class TestAvailable:
     def test_green_when_ci_installs_it_else_by_its_distance(
         self, dr: ModuleType, ci: str, color: str
     ) -> None:
-        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), "", ci)
+        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), [], ci, False)
         assert dr._paint(dr.available(row), color=True) == f"{color}3.0{RESET}"
 
 
 class TestCiVersion:
     @pytest.mark.parametrize(
-        ("installed", "in_range", "direct", "expected"),
+        ("installed", "in_range", "expected"),
         [
-            ("1.9", "1.9", False, "✓"),  # CI gets what is installed
-            ("1.5", "1.9", False, "1.9"),  # behind
-            ("3.0", "1.9", False, "1.9"),  # out of range
-            ("2.0rc1", "1.9", False, "1.9"),  # pre-release installed
-            (None, "1.9", False, "1.9"),  # missing
-            ("1.0", None, False, "?"),  # nothing known within the range
-            ("0.1", None, True, "index"),  # a path or URL install
+            ("1.9", "1.9", "✓"),  # CI gets what is installed
+            ("1.5", "1.9", "1.9"),  # behind
+            ("3.0", "1.9", "1.9"),  # out of range
+            ("2.0rc1", "1.9", "1.9"),  # pre-release installed
+            (None, "1.9", "1.9"),  # missing
+            ("1.0", None, "?"),  # nothing known within the range
         ],
     )
     def test_what_a_fresh_install_resolves(
-        self, dr, installed, in_range, direct, expected
+        self, dr, installed, in_range, expected
     ) -> None:  # type: ignore[no-untyped-def]
-        assert dr.ci_version(v(installed), v(in_range), direct) == expected
+        assert dr.ci_version(v(installed), v(in_range)) == expected
 
     def test_a_difference_in_bold_magenta_a_match_in_green(
         self, dr: ModuleType
     ) -> None:
-        def ci_cell(ci: str) -> str:
-            row = dr.Row(Version("1.0"), Version("1.0"), None, "✓", ci)
+        def ci_cell(ci: str, outside: bool = False) -> str:
+            row = dr.Row(Version("1.0"), Version("1.0"), None, ["✓"], ci, outside)
             tree = dr._Tree(dr.declared(["p"], "proj"), {"p": row}, deep=False)
             return dr._paint(tree.build()[0][4], color=True)
 
         assert ci_cell("1.9") == "\033[1;95m1.9\033[0m"
+        assert ci_cell("1.9", outside=True) == f"{CI}1.9{RESET}{CI}*{RESET}"
         assert ci_cell("✓") == "\033[0;32m✓\033[0m"
         assert ci_cell("-") == "\033[0;90m-\033[0m"  # not installed in CI: gray
+        assert ci_cell("?") == "\033[0;90m?\033[0m"  # not known: gray
 
 
 class TestCiProject:
@@ -453,18 +525,25 @@ class TestColor:
     ) -> None:  # type: ignore[no-untyped-def]
         installed = Version("1.5")
         status = dr.status(installed, SpecifierSet("<2"), v(in_range), v(newest), False)
-        row = dr.Row(installed, v(in_range), v(newest), status, "")
+        row = dr.Row(installed, v(in_range), v(newest), status, "", False)
         assert dr._paint(dr._status_cell(row), color=True) == expected
 
+    def test_named_limiters_keep_the_color_of_their_column(
+        self, dr: ModuleType
+    ) -> None:
+        labels = ["capped by a, web (1 major)", "limited by web"]
+        row = dr.Row(v("1.5"), v("1.9"), v("2.0"), labels, "2.0", True)
+        assert dr._paint(dr._status_cell(row), color=True) == (
+            f"{GAP1}capped by a, web (1 major){RESET}, {CI}limited by web{RESET}"
+        )
+
     def test_other_labels_keep_their_color(self, dr: ModuleType) -> None:
-        row = dr.Row(Version("3.0"), Version("1.9"), Version("3.0"), "out of range", "")
+        row = dr.Row(v("3.0"), v("1.9"), v("3.0"), ["out of range"], "", False)
         assert (
             dr._paint(dr._status_cell(row), color=True)
             == "\033[0;31mout of range\033[0m"
         )
 
     def test_plain_without_color(self, dr: ModuleType) -> None:
-        row = dr.Row(
-            Version("1.5"), Version("1.9"), Version("3.0"), "behind, capped", ""
-        )
+        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), ["behind", "capped"], "", False)
         assert dr._paint(dr._status_cell(row), color=False) == "behind, capped"

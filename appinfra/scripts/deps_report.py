@@ -17,7 +17,9 @@ the installed one, and a status:
 
 - ✓: up to date, the newest release within the range is installed
 - behind: a newer release within the range is not installed
-- capped: a newer release exists outside the range
+- capped: a newer release exists outside the range. "capped by web" names who
+  holds it back; without a name it is the project's own range
+- limited by web: not capped, but CI installs a release web's range excludes
 - out of range: the installed version does not satisfy the range
 - no release fits: no known release satisfies the range, as when two requirers'
   ranges exclude each other; a fresh install fails
@@ -38,7 +40,9 @@ range combined. Pre-releases count only with ``--include-pre``. Ends with
 The ci column assumes CI installs every optional-dependency group, as ``make
 setup`` does. ``--ci-extras dev,test`` names the groups it does install: a
 package it then does not need shows "-", and the rest resolve within the
-ranges of what CI installs.
+ranges of what CI installs. A version outside every requirer's combined range
+gets a "*", and the status names what CI lacks: a package, or ``proj[gpu]``.
+"?" is not known: a local install, or no release found.
 """
 
 from __future__ import annotations
@@ -64,6 +68,7 @@ from packaging.version import InvalidVersion, Version
 
 UP_TO_DATE = "✓"  # the status when nothing else applies
 NO_FIT = "no release fits"  # no known release satisfies every requirer's range
+CAPPED, LIMITED = "capped", "limited"  # labels naming who sets the limit
 _TIMEOUT_S = 60.0
 _WORKERS = 16
 
@@ -82,11 +87,15 @@ class Dependency:
 
 @dataclass
 class Graph:
-    """Who requires what: the project at ``root``, then each installed distribution."""
+    """Who requires what: the project at ``root``, then each installed distribution.
+
+    ``own`` splits the project's requirements by where it declares them, see own_ranges().
+    """
 
     root: str
     deps: dict[str, Dependency] = field(default_factory=dict)
     edges: dict[str, dict[str, SpecifierSet]] = field(default_factory=dict)
+    own: dict[str, dict[str, SpecifierSet]] = field(default_factory=dict)
 
     def add(self, req: Requirement, requirer: str) -> str:
         """Record that ``requirer`` requires ``req``; returns the canonical name."""
@@ -98,6 +107,15 @@ class Graph:
         edges[name] = edges.get(name, SpecifierSet()) & req.specifier
         return name
 
+    def excluding(self, name: str, release: Version) -> list[str]:
+        """Who requires ``name`` in a range without ``release``, by distribution or ``own`` key."""
+        installed = {who: r for who, r in self.edges.items() if who != self.root}
+        return sorted(
+            who
+            for who, ranges in {**installed, **self.own}.items()
+            if name in ranges and not ranges[name].contains(release, prereleases=True)
+        )
+
 
 @dataclass(frozen=True)
 class Row:
@@ -106,8 +124,9 @@ class Row:
     installed: Version | None
     in_range: Version | None
     newest: Version | None
-    status: str
+    status: list[str]  # its labels, see status() and name_limiters()
     ci: str  # what a fresh install resolves when it differs, see ci_version()
+    ci_outside: bool  # CI gets a release outside the range every requirer here allows
 
 
 # -- the dependency graph ----------------------------------------------------
@@ -126,6 +145,18 @@ def declared(requirements: Iterable[str], project: str) -> Graph:
         if _applies(req):
             graph.add(req, project)
     return graph
+
+
+def own_ranges(project: dict[str, Any]) -> dict[str, dict[str, SpecifierSet]]:
+    """What the project requires by where it says so: ``proj``, or ``proj[group]``."""
+    root = str(project["name"])
+    declarations = {root: project.get("dependencies", [])}
+    for group, requirements in project.get("optional-dependencies", {}).items():
+        declarations[f"{root}[{group}]"] = requirements
+    return {
+        where: declared(requirements, where).edges.get(where, {})
+        for where, requirements in declarations.items()
+    }
 
 
 def _child_requirements(
@@ -222,15 +253,15 @@ def status(
     in_range: Version | None,
     latest: Version | None,
     direct: bool,
-) -> str:
-    """The status; several apply at once, comma-separated."""
+) -> list[str]:
+    """The status labels that apply."""
     # releases are known, none counted satisfies the combined range. Not for an exact
     # pin: the index lists no yanked release, which pip installs pinned
     unseen = not direct and latest is not None and in_range is None
     pinned = _exact_pin(spec)
     unfit = unseen and not pinned
     if installed is None:
-        return f"missing, {NO_FIT}" if unfit else "missing"
+        return ["missing", NO_FIT] if unfit else ["missing"]
     labels = []
     if installed.is_prerelease and not direct:
         labels.append("pre-release")
@@ -248,8 +279,43 @@ def status(
         if latest > max(in_range or installed, installed) and not spec.contains(
             latest, prereleases=True
         ):
-            labels.append(_with_gap("capped", installed, latest))
-    return ", ".join(labels) or UP_TO_DATE
+            labels.append(_with_gap(CAPPED, installed, latest))
+    return labels or [UP_TO_DATE]
+
+
+def name_limiters(labels: list[str], by: list[str], ci_outside: bool) -> list[str]:
+    """``labels`` with who sets the limit: "capped by web (1 major)".
+
+    Without a capped label, "limited by web" is added if CI installs past that limit.
+    """
+    if not by:
+        return labels
+    who = ", ".join(by)
+    if any(label.startswith(CAPPED) for label in labels):
+        return [
+            f"{CAPPED} by {who}{label.removeprefix(CAPPED)}"
+            if label.startswith(CAPPED)
+            else label
+            for label in labels
+        ]
+    return [*labels, f"{LIMITED} by {who}"] if ci_outside else labels
+
+
+def cap_setters(
+    graph: Graph,
+    name: str,
+    versions: Iterable[Version],
+    in_range: Version | None,
+    include_pre: bool,
+) -> list[str]:
+    """Who excludes the first release past the range; empty if only the project does."""
+    if in_range is None:
+        return []
+    past = [
+        v for v in versions if v > in_range and (include_pre or not v.is_prerelease)
+    ]
+    by = graph.excluding(name, min(past)) if past else []
+    return [] if set(by) <= set(graph.own) else by
 
 
 def _exact_pin(spec: SpecifierSet) -> bool:
@@ -282,49 +348,65 @@ def build_rows(
     The ci value comes from ``ci_graph``, what CI installs: a name not in it gets
     NOT_IN_CI, the others the newest release within CI's own range.
     """
-    rows = {}
-    for name in names:
-        dep = graph.deps[name]
-        versions = available.get(name) or []
-        in_range = newest(versions, dep.spec, include_pre)
-        latest = newest(versions, None, include_pre)
-        have = installed(name)
-        ci_dep = ci_graph.deps.get(name)
-        ci = (
-            NOT_IN_CI
-            if ci_dep is None
-            else ci_version(
-                have, newest(versions, ci_dep.spec, include_pre), name in direct
-            )
+    return {
+        name: _row(
+            name,
+            graph,
+            ci_graph,
+            installed(name),
+            available.get(name) or [],
+            name in direct,
+            include_pre,
         )
-        rows[name] = Row(
-            have,
-            in_range,
-            latest,
-            status(have, dep.spec, in_range, latest, name in direct),
-            ci,
-        )
-    return rows
+        for name in names
+    }
+
+
+def _row(
+    name: str,
+    graph: Graph,
+    ci_graph: Graph,
+    installed: Version | None,
+    versions: list[Version],
+    direct: bool,
+    include_pre: bool,
+) -> Row:
+    """The row of ``name``, whose known releases are ``versions``."""
+    spec = graph.deps[name].spec
+    in_range = newest(versions, spec, include_pre)
+    latest = newest(versions, None, include_pre)
+    labels = status(installed, spec, in_range, latest, direct)
+    ci_dep = ci_graph.deps.get(name)
+    if ci_dep is None:
+        ci, resolved = NOT_IN_CI, None
+    else:
+        resolved = newest(versions, ci_dep.spec, include_pre)
+        ci = ci_version(installed, resolved)
+    if resolved is not None and not spec.contains(resolved, prereleases=True):
+        by, outside = graph.excluding(name, resolved), True
+    else:
+        by = cap_setters(graph, name, versions, in_range, include_pre)
+        outside = False
+    labels = name_limiters(labels, by, outside)
+    return Row(installed, in_range, latest, labels, ci, outside)
 
 
 CI_SAME = "✓"
 NOT_IN_CI = "-"  # CI does not install the package, see ci_project()
+CI_UNKNOWN = "?"
+CI_OUTSIDE = "*"  # after a version outside the range, see Row.ci_outside
 
 
-def ci_version(
-    installed: Version | None, in_range: Version | None, direct: bool
-) -> str:
+def ci_version(installed: Version | None, in_range: Version | None) -> str:
     """What a fresh install (CI) resolves when it is not what is installed; CI_SAME when it is.
 
     The newest release within every requirer's range: a different version for a
     package behind, out of range or on a pre-release, the version a missing one
-    gets. "index" for a direct install, whose index version is not compared, and
-    "?" when nothing within the range is known.
+    gets. CI_UNKNOWN when no release within the range is known, as for a direct
+    install, which is not looked up.
     """
-    if direct:
-        return "index"
     if in_range is None:
-        return "?"
+        return CI_UNKNOWN
     return CI_SAME if in_range == installed else str(in_range)
 
 
@@ -357,8 +439,8 @@ _STATUS_STYLES = {
     "local pre-release": "blue",
     "pre-release": "blue",
 }
-# The ci column: green when CI installs what is installed, gray when it installs nothing
-_CI_STYLES = {CI_SAME: "green", NOT_IN_CI: "gray"}
+# The ci column: green when CI installs what is installed, gray when nothing or not known
+_CI_STYLES = {CI_SAME: "green", NOT_IN_CI: "gray", CI_UNKNOWN: "gray"}
 
 
 MAJOR, MINOR, PATCH = 0, 1, 2
@@ -475,17 +557,17 @@ def available(row: Row) -> Cell:
 def _status_cell(row: Row) -> Cell:
     """The status, each label in the color of the column it refers to.
 
-    behind is about the ci column, so it is in the ci color; capped is about
-    available, so it is colored by the distance to that release.
+    behind and limited are about the ci column, so they are in the ci color; capped
+    is about available, so it is colored by the distance to that release.
     """
     capped = _capped(row)
     cell: Cell = []
-    for label in row.status.split(", ") if row.status else []:
+    for label in row.status:
         cell += [(", ", "")] if cell else []
-        kind = label.split(" (")[0]  # "capped (3 majors)" is a capped label
-        if kind == "behind":
+        kind = label.split(" ")[0]  # "capped by web (3 majors)" is a capped label
+        if kind in ("behind", LIMITED):
             cell.append((label, "ci"))
-        elif kind == "capped" and capped is not None and row.installed is not None:
+        elif kind == CAPPED and capped is not None and row.installed is not None:
             cell.append((label, _gap_style(row.installed, capped)))
         else:
             cell.append((label, _STATUS_STYLES.get(label, "")))
@@ -525,11 +607,12 @@ class _Tree:
         """A package's line, then its children under ``indent`` if deep."""
         row = self.rows[name]
         installed = shown_version(row.installed) if row.installed is not None else "-"
+        mark = CI_OUTSIDE if row.ci_outside else ""
         self.lines.append(
             self._range(lead, name, spec, not lead)
             + [
                 [(installed, "")],
-                [(row.ci, _CI_STYLES.get(row.ci, "ci"))],
+                [(row.ci, _CI_STYLES.get(row.ci, "ci")), (mark, "ci")],
                 available(row),
                 _status_cell(row),
             ]
@@ -557,6 +640,7 @@ class _Tree:
 _HEADER = ["package", "floor", "ceil", "installed", "ci", "available", "status"]
 _LEGEND = """\
 ci: ✓ = CI installs the same version, - = CI does not install it, else the version it installs
+    ? = not known, * = outside the limit the status names, as CI does not install what sets it
 available: newest release, if newer than the installed one"""
 
 
@@ -679,6 +763,7 @@ def ci_project(project: dict[str, Any], ci_extras: list[str]) -> dict[str, Any]:
 def _graph(project: dict[str, Any]) -> tuple[Graph, list[str]]:
     """The project's requirements and the installed tree under them; and the direct ones."""
     graph = declared(collect_deps(project), str(project["name"]))
+    graph.own = own_ranges(project)
     roots = list(graph.deps)
     return transitive(graph, _installed_requires), roots
 
