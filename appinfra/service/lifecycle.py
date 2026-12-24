@@ -23,7 +23,7 @@ from ..runtime import (
 )
 from .base import Service
 from .errors import SetupError
-from .messages import Message, Readiness, Ready, Stopped
+from .messages import Message, Readiness, Ready
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -63,28 +63,25 @@ async def run(
     run() returned."""
     _begin(service, ready, inbox)
     me = this_task()
+    with _setting_up(service):
+        await me.call(steps(service.setup))
     try:
-        with _setting_up(service):
-            await me.call(steps(service.setup))
-        try:
-            _started(service)
-            result = await me.call(steps(service.run))
-        except asyncio.CancelledError:
-            if loop_closing():
-                _skip_finalize(service)
-            else:
-                await _finalize(service, steps)
-            raise
-        except BaseException:
-            # The cancel that stopped it, raised by the call once finalize()
-            # has ended, would replace the error
-            with contextlib.suppress(asyncio.CancelledError):
-                await _finalize(service, steps)
-            raise
-        await _finalize(service, steps)
-        return result
-    finally:
-        _tell_if_stopped(service, inbox)
+        _started(service)
+        result = await me.call(steps(service.run))
+    except asyncio.CancelledError:
+        if loop_closing():
+            _skip_finalize(service)
+        else:
+            await _finalize(service, steps)
+        raise
+    except BaseException:
+        # The cancel that stopped it, raised by the call once finalize()
+        # has ended, would replace the error
+        with contextlib.suppress(asyncio.CancelledError):
+            await _finalize(service, steps)
+        raise
+    await _finalize(service, steps)
+    return result
 
 
 async def _finalize(service: Service, steps: Steps) -> None:
@@ -140,14 +137,6 @@ def _setting_up(service: Service) -> Iterator[None]:
         if stop and service.stopping.is_set():
             raise  # a wait in there ended on the stop
         raise SetupError.of(service.name, e) from e
-
-
-def _tell_if_stopped(service: Service, inbox: Chan[Message]) -> None:
-    """Tell the manager the run ended with its stop set, however it ended."""
-    # A run that polls its stop returns as one that ends on its own does, its
-    # result kept: told here, before its end, it is not restarted
-    if service.stopping.is_set():
-        _tell(inbox, Stopped(this_task().id))
 
 
 def _started(service: Service) -> None:

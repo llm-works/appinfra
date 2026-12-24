@@ -407,8 +407,9 @@ ending: a task's stop is set as its function ends), then how it ended: `SUCCEEDE
 sees its stop and returns has succeeded. A kill reads as a cancel does, `STOPPING`, until the task
 ends or is lost. Each process reads its own handle: a stop set through another process's handle
 of the task, such as the main process cancelling a task a process task's child asked for, shows
-on this one only as the task's end. A handle that is not told the outcome, a `Scheduler` worker's
-own task in a scope of the main process (see [Scope](#scope)), reads `ENDED`, or `STOPPED`.
+on this one only as the task's end, its `TaskDone` then `cancelled`. A handle that is not told the
+outcome, a `Scheduler` worker's own task in a scope of the main process (see [Scope](#scope)), reads
+`ENDED`, or `STOPPED`.
 
 A task is accepted once it is placed where it runs. A task spawned on a `Runtime` is placed as it
 is spawned. A `Scheduler`'s task is placed once a worker has it, and a task a process task's child
@@ -743,7 +744,7 @@ done = Chan[TaskDone](len(urls))
 for url in urls:
     rt.spawn(fetch, url, name=url, done=done)
 for _ in urls:
-    end = done.recv()  # TaskDone(task_id, name, result, error, overdue)
+    end = done.recv()  # TaskDone(task_id, name, result, error, overdue, cancelled)
     if end.error is not None:
         lg.warning("fetch failed", extra={"url": end.name, "exception": end.error})
 ```
@@ -761,6 +762,13 @@ while left:
         continue
     left -= 1
 ```
+
+`cancelled` is `True` if a cancel or a kill reached the task before it ended, the runtime's own stop
+included. It says nothing of the outcome, unlike asyncio's `cancelled()`: a function that sees its
+stop and returns, or that raises its own error on the way out, has its `result` or `error` as ever.
+A cancel made while the handle is `alive()` counts, and one made through a handle in another process
+if it reached the task before its end; a cancel of a task that has ended does not. A lost task's is
+always `True`. A `Scheduler`'s own cancel is not its tasks': one that it ends has `False`.
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `join()` waits for the ends still
@@ -2163,7 +2171,7 @@ turns on the scheduler's decisions alone.
 | `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
 | `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
 | `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error, overdue)`, sent on `done` |
+| `TaskDone` | `(task_id, name, result, error, overdue, cancelled)`, sent on `done` |
 | `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an `After` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |

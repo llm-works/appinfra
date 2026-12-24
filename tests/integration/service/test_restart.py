@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 
@@ -17,8 +18,11 @@ from appinfra.runtime import (
     Runtime,
     Scheduler,
     SchedulerPolicy,
+    Scope,
     Target,
+    Task,
     TaskKind,
+    this_task,
 )
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
@@ -39,11 +43,16 @@ def lg() -> Logger:
 
 
 @pytest.fixture
-def services(lg: Logger) -> Iterator[Services]:
+def rt(lg: Logger) -> Iterator[Runtime]:
     with Runtime(lg, spawner=workers) as rt:
-        services = Services.start(rt, Config(target=Target.LOCAL))
-        yield services
-        assert services.cancel().join(DUE)
+        yield rt
+
+
+@pytest.fixture
+def services(rt: Runtime) -> Iterator[Services]:
+    services = Services.start(rt, Config(target=Target.LOCAL))
+    yield services
+    assert services.cancel().join(DUE)
 
 
 @pytest.fixture
@@ -132,13 +141,95 @@ ALWAYS = RestartPolicy(on="always", delay=0.0)
 def test_a_run_cancelled_on_its_own_is_not_restarted(
     services: Services, lg: Logger, steps: Chan[int], go: Chan[str], target: Target
 ) -> None:
-    # It returns at its stop, as a polling service does: a stop all the same;
-    # in a worker or a process of its own, its telling so comes before its end too
+    # It returns at its stop, as a polling service does: a stop all the same
     first = services.spawn(Crashes(lg, "api", steps, go), target=target, restart=ALWAYS)
     go.send("ready")
     first.wait_ready(DUE)
     assert first.cancel().join(DUE)
     assert services.current("api", after=first, timeout=DUE) is None
+
+
+def runs_again(
+    services: Services,
+    lg: Logger,
+    target: Target,
+    value: Exception | None,
+    cancel: Callable[[Task], Any],
+) -> bool:
+    """Whether a run follows one that *cancel* cancels in its finalize(),
+    which then ends at once; its run() raised *value*, or returned."""
+    steps: Chan[str] = Chan(None)
+    hold: Chan[None] = Chan(None)
+    probe = Probe(lg, "api", steps, value=value, hold=hold)
+    first = services.spawn(probe, target=target, restart=ALWAYS)
+    assert [steps.recv(timeout=DUE) for _ in range(3)][-1] == "finalize"
+    cancel(first)
+    hold.send(None)
+    assert first.join(DUE)
+    after = services.current("api", after=first, timeout=DUE)
+    hold.close()  # a run that follows ends too
+    return after is not None
+
+
+HOWS = pytest.mark.parametrize("value", [RuntimeError("its own"), None], ids=repr)
+TARGETS = pytest.mark.parametrize("target", list(Target))
+
+
+@HOWS
+@TARGETS
+def test_a_run_cancelled_as_it_finalizes_is_not_restarted(
+    services: Services, lg: Logger, target: Target, value: Exception | None
+) -> None:
+    assert not runs_again(services, lg, target, value, Task.cancel)
+
+
+def in_a_child(
+    lg: Logger,
+    target: Target,
+    value: Exception | None,
+    ids: Chan[int] | None,
+    cancelled: Chan[None],
+) -> bool:
+    """A process task's call: runs_again() on a Services of its own, the run
+    cancelled here or, given *ids*, by who gets its id there."""
+
+    def elsewhere(task: Task) -> None:
+        assert ids is not None
+        ids.send(task.id)
+        cancelled.recv(timeout=DUE)
+
+    services = Services.start(this_task(), Config())
+    cancel = Task.cancel if ids is None else elsewhere
+    try:
+        return runs_again(services, lg, target, value, cancel)
+    finally:
+        services.cancel().join(DUE)
+
+
+@HOWS
+@TARGETS
+def test_nor_is_one_whose_services_is_in_a_process_task(
+    rt: Runtime, lg: Logger, target: Target, value: Exception | None
+) -> None:
+    args = (lg, target, value, None, Chan[None](1))
+    assert not rt.spawn(in_a_child, *args, target=ISOLATED).wait(DUE)
+
+
+@HOWS
+@TARGETS
+def test_nor_is_that_one_cancelled_from_the_main_process(
+    rt: Runtime, lg: Logger, target: Target, value: Exception | None
+) -> None:
+    ids: Chan[int] = Chan(1)
+    cancelled: Chan[None] = Chan(1)
+    with Scope(rt) as scope:
+        args = (lg, target, value, ids, cancelled)
+        child = scope.spawn(in_a_child, *args, target=ISOLATED)
+        run_id = ids.recv(timeout=DUE)
+        (run,) = [task for task in scope.tasks if task.id == run_id]
+        run.cancel()
+        cancelled.send(None)
+        assert not child.wait(DUE)
 
 
 def test_a_service_removed_ends_and_is_not_restarted(

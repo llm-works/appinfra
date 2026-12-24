@@ -85,7 +85,7 @@ class JoinedTask(Handle):
     def control(self, frame: TaskFrame) -> None:
         """rt-io: the child told how the task ended, or that it never spawned."""
         if isinstance(frame, TaskEnd):
-            self._told(self._decoded(frame, self._crossing.endpoint))
+            self._told_end(frame, self._crossing.endpoint)
         elif isinstance(frame, TaskUnspawned):
             self._unspawned()
         else:

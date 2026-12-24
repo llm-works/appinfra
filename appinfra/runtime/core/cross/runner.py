@@ -26,8 +26,8 @@ class Runner:
     """The side of a run's link a task runs on: it stops the task as its
     handle on the other side asks (TaskStop), and tells that handle how the
     task ended (TaskEnd): its loss first, then how its call ended, the
-    error's traceback sent apart. With *outcome* False, only whether its stop
-    ended it. *owned*, the task is cancelled once the link ends. A stop asked
+    error's traceback sent apart. With *outcome* False, neither its result nor
+    its error. *owned*, the task is cancelled once the link ends. A stop asked
     before the task is followed is kept for it."""
 
     __slots__ = (
@@ -101,38 +101,39 @@ class Runner:
 
     def refused(self, error: BaseException) -> None:
         """The task was never spawned, as *error* says: tell its handle."""
-        self._tell((None, error, False), None)
+        self._tell((None, error, False), None, cancelled=False)
 
     def unspawned(self) -> None:
         """The task was never spawned: end its handle, which tells no outcome."""
         self.unregister()
-        self._tell((None, None, False), None)
+        self._tell((None, None, False), None, cancelled=False)
 
     def _ended(self, task: Task, end: TaskDone) -> None:
         """The task ended, or is lost, on any thread: no stop reaches it any
         more, and its handle is told of a loss."""
         self.unregister()
         if task.lost:
-            self._tell(None, None)
+            self._tell(None, None, cancelled=True)
 
     def _returned(self, task: Task) -> None:
         """The task's call ended, on any thread, lost before or not: tell its
         handle how, the error as it is here, its traceback apart; without
-        *outcome*, only whether its stop ended it."""
+        *outcome*, only whether its stop ended it and whether one had come."""
         t = task._t
         if t.lost:  # set before this runs: the handle hears of the loss first
-            self._tell(None, None)
+            self._tell(None, None, cancelled=True)
+        cancelled = t.was_cancelled()
         if not self._outcome:
-            self._tell((None, None, t.stopped), None)
+            self._tell((None, None, t.stopped), None, cancelled=cancelled)
             return
         error = t.exception
         trace = None if error is None else trace_of(error)
-        self._tell((t.result, error, t.stopped), trace)
+        self._tell((t.result, error, t.stopped), trace, cancelled=cancelled)
 
-    def _tell(self, told: Told, trace: str | None) -> None:
-        """Tell the handle *told*, with its error's *trace*; dropped once the
-        link has ended. One that does not encode is logged, and told as a
-        failure that says so."""
+    def _tell(self, told: Told, trace: str | None, *, cancelled: bool) -> None:
+        """Tell the handle *told*, with its error's *trace*, and whether the
+        task was *cancelled* before; dropped once the link has ended. One that
+        does not encode is logged, and told as a failure that says so."""
         endpoint = self._side.endpoint
         try:
             data, handing = endpoint.encode_handed(told)
@@ -145,7 +146,7 @@ class Runner:
         if trace is not None:  # one frame: the room the end leaves, 4 bytes a character
             trace = bounded(trace, (MAX_PAYLOAD - len(data)) // 4)
         # Dropped once the link has ended: what it hands on goes only with it
-        self._side.send(TaskEnd(self._key, data, trace), handing)
+        self._side.send(TaskEnd(self._key, data, trace, cancelled), handing)
 
 
 @on_io

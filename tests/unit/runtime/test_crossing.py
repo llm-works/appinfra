@@ -109,7 +109,7 @@ class TestReceivers:
     def test_a_frame_of_a_type_not_taken_is_not_routed(self) -> None:
         receivers, kept = Receivers((TaskStop,)), Kept()
         receivers.add(7, kept)
-        assert not receivers.control(TaskEnd(7, b"", None))
+        assert not receivers.control(TaskEnd(7, b"", None, False))
         assert not receivers.control(("stray", 7))
         assert kept.frames == []
 

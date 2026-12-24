@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from types import SimpleNamespace
 from typing import Any, cast
@@ -127,6 +128,16 @@ class TestRestart:
         book.ended(fail(scope, 1, error))
         book.expire(0.0)
         assert bool(scope.respawned) is restarted
+
+    @pytest.mark.parametrize("error", [None, RuntimeError("its own")], ids=repr)
+    def test_one_cancelled_before_its_end_is_not_restarted(
+        self, book: Book, scope: FakeScope, error: BaseException | None
+    ) -> None:
+        spawn(book, scope, 1, restart=RestartPolicy(on="always", delay=0.0))
+        end = dataclasses.replace(fail(scope, 1, error), cancelled=True)
+        book.ended(end)
+        book.expire(0.0)
+        assert scope.respawned == []
 
     def test_restarts_in_a_row_stop_at_the_limit(
         self, book: Book, scope: FakeScope
