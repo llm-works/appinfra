@@ -400,7 +400,9 @@ class Book:
             self._lg.warning(
                 "service not restarted", extra={"service": name, "exception": e}
             )
-            self._give_up(name, e)
+            # The last run's error, as wherever a restart is given up; the
+            # refusal stands in for a run that returned
+            self._give_up(name, e if error is None else error)
             return
         if self.spawned(msg):
             self._runs[msg.task_id].counted = counted

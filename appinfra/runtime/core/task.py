@@ -330,8 +330,9 @@ class TaskDone:
     the call raised, or StoppedError when its stop ended it without a result.
     A lost task's has a TaskLostError; if its call ends after all, *done* gets
     a second one, with how, and *overdue* set: the seconds since the loss.
-    *cancelled*: a cancel or a kill reached the task before it ended, whatever
-    its outcome: it may have returned or raised all the same.
+    *cancelled*: a cancel or a kill reached the task before it ended, or its
+    Scheduler stopped or failed, whatever its outcome: it may have returned or
+    raised all the same.
     """
 
     task_id: int

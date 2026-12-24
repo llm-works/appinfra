@@ -30,6 +30,7 @@ from appinfra.runtime import (
     StoppedError,
     Target,
     Task,
+    TaskDone,
     TaskKind,
     this_task,
 )
@@ -176,6 +177,26 @@ class TestEachKind:
                 sched.spawn(pid)
         finally:
             gate.close()
+
+    def test_failed_its_tasks_end_as_cancelled(
+        self, rt: Runtime, kind: TaskKind
+    ) -> None:
+        """TaskDone.cancelled is set for the one waiting, which fails with the
+        policy's error, and for the one running, which returns all the same."""
+        policy = FailsPlacingBesideABusyOne(max_workers=1, sync_slots=2)
+        sched = Scheduler(rt, policy, kind=kind)
+        report, gate = Chan[int](None), Chan[None](0)
+        ran, waited = Chan[TaskDone](1), Chan[TaskDone](1)
+        try:
+            sched.spawn(held_deaf_to_its_stop, report, gate, done=ran)
+            drain(report, 1)
+            sched.spawn(pid, done=waited)
+            end = waited.recv(timeout=DUE)
+            assert isinstance(end.error, ValueError) and end.cancelled
+        finally:
+            gate.close()
+        end = ran.recv(timeout=DUE)
+        assert end.error is None and end.cancelled
 
     def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
         self, rt: Runtime, kind: TaskKind

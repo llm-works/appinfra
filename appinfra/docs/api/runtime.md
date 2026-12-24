@@ -770,7 +770,7 @@ A cancel made while the handle is `alive()` counts; one of a task that has ended
 crosses with the end, made in one process while the other's word that the task ended is on its way,
 may count only in the process it was made in: the `TaskDone` of the two then differ, and a `done`
 Chan gets that of the process that sends the end. A lost task's is always `True`, and so is that of
-one its `Scheduler` still has as the `Scheduler` stops.
+one its `Scheduler` still has, waiting for a worker or running, as the `Scheduler` stops or fails.
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `join()` waits for the ends still

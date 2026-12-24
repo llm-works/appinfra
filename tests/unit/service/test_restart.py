@@ -16,6 +16,7 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanReply,
+    NotRunningError,
     StoppedError,
     StopSignal,
     TaskDone,
@@ -319,6 +320,20 @@ class TestName:
         assert scope.respawned == []
         assert isinstance(api.refusal, DependencyError)
         assert api.refusal.__cause__ is crash
+
+    @pytest.mark.parametrize("crash", [RuntimeError("crash"), None], ids=repr)
+    def test_so_do_they_once_its_spawn_is_refused(
+        self, lg: MagicMock, scope: FakeScope, crash: BaseException | None
+    ) -> None:
+        """With the refusal, if the last run returned."""
+        refusal = NotRunningError("the scheduler is stopped")
+        book = Book(lg, cast(Any, scope), respawn=MagicMock(side_effect=refusal))
+        spawn(book, scope, 1, restart=RestartPolicy(on="always", delay=0.0))
+        api = spawn(book, scope, 2, name="api", depends_on=("svc",))
+        book.ended(fail(scope, 1, crash))
+        book.expire(0.0)
+        assert isinstance(api.refusal, DependencyError)
+        assert api.refusal.__cause__ is (refusal if crash is None else crash)
 
 
 class TestStopping:

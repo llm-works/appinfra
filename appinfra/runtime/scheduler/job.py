@@ -157,7 +157,7 @@ class _JobTask(_Task):
         stop: StopSignal,
     ) -> None:
         """The handle of *job*, not yet submitted on *events*; see _Task.
-        *sched_stopped*: whether its scheduler was told to stop or shut down."""
+        *sched_stopped*: whether its scheduler was told to stop, or failed."""
         super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
         # Its function's, in its worker, on one of its own (isolated) too
         self.kind = TaskKind.LOOP if job.coroutine else TaskKind.THREAD
@@ -195,7 +195,7 @@ class _JobTask(_Task):
         return False
 
     def cancelled_so_far(self) -> bool:
-        """Also by its scheduler's stop, which its worker passes on to the job."""
+        """Also once its scheduler stopped or failed, which ends all it has."""
         return super().cancelled_so_far() or self._sched_stopped()
 
     def _tell(self, level: int) -> None:
