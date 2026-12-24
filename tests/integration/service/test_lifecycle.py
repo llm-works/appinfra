@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import threading
 from collections.abc import Iterator
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -27,7 +28,6 @@ from appinfra.runtime import (
 )
 from appinfra.service import (
     Config,
-    Error,
     NotReadyError,
     RestartPolicy,
     Service,
@@ -155,19 +155,57 @@ def test_an_error_run_raises_once_stopped_is_the_task_s(
     assert recv_all(steps, 3) == ["setup", "run", "finalize"]
 
 
+class _Tells:
+    """A service's logger that tells its warnings on *steps*, from any process."""
+
+    def __init__(self, steps: Chan[str]) -> None:
+        self._steps = steps
+
+    def warning(self, msg: str, extra: dict[str, Any]) -> None:
+        self._steps.send(f"{msg}: {extra['exception']}", timeout=DUE)
+
+
+@pytest.mark.parametrize("target", list(Target))
+@pytest.mark.parametrize(
+    ("value", "state"),
+    [(None, TaskState.STOPPED), (OSError("not flushed"), TaskState.FAILED)],
+    ids=["returns", "raises"],
+)
+def test_a_failed_finalize_is_logged_once_stopped_too(
+    services: Services, value: Any, state: TaskState, target: Target
+) -> None:
+    """The stop's cancel, raised after finalize(), does not take its error along."""
+    steps: Chan[str] = Chan(None)
+    lg, error = cast(Logger, _Tells(steps)), OSError("not closed")
+    probe = Probe(lg, "svc", steps, value=value, park=True, finalize_error=error)
+    task = services.spawn(probe, target=target)
+    task.wait_ready(DUE)
+    task.cancel()
+    assert task.join(DUE)
+    assert task.state is state
+    told = ["setup", "run", "finalize", "finalize failed: not closed"]
+    assert recv_all(steps, 4) == told
+
+
 @pytest.mark.parametrize("target", list(Target))
 @pytest.mark.parametrize("error", [StoppedError("a child's"), TaskLostError(99)])
-def test_another_task_s_stop_or_loss_raised_by_run_is_a_failure(
-    services: Services, lg: Logger, error: Exception, target: Target
+def test_another_task_s_stop_or_loss_run_raises_fails_it_for_good(
+    services: Services,
+    lg: Logger,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    target: Target,
 ) -> None:
-    """Raised by a wait on a child, say: not the service's own, so restarted."""
-    once = RestartPolicy(delay=0.0, max_restarts=1, window=600.0)
+    """Raised by a wait on a task it spawned, say: logged, and not restarted."""
     probe = Probe(lg, "svc", Chan(None), value=error)
-    task = services.spawn(probe, target=target, restart=once)
-    with pytest.raises(Error, match="svc: run failed: ") as raised:
+    unlimited = RestartPolicy(max_restarts=None)
+    task = services.spawn(probe, target=target, restart=unlimited)
+    with pytest.raises(type(error), match=str(error)):
         task.wait(DUE)
-    assert isinstance(raised.value.__cause__, type(error))
-    assert services.current("svc", after=task, timeout=DUE) is not None
+    assert task.state is TaskState.FAILED
+    # Answered once the manager has taken the end: no run follows it
+    assert services.current("svc", after=task, timeout=DUE) is None
+    assert caplog.messages.count("service failed") == 1
 
 
 _set_up: contextvars.ContextVar[str] = contextvars.ContextVar("set_up", default="no")

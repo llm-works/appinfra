@@ -17,14 +17,13 @@ from ..runtime import (
     Chan,
     ChanClosedError,
     StoppedError,
-    TaskLostError,
     loop_closing,
     sync_lane,
     this_task,
 )
-from .base import Service
-from .errors import Error, SetupError, message_of
-from .messages import Message, Readiness, Ready, Stopped
+from .base import AsyncService, Service
+from .errors import SetupError
+from .messages import Failed, Message, Readiness, Ready, Stopped
 
 # A run's readiness, handed to its task in a list the run empties as it
 # announces: the call's own arguments are held until the call returns
@@ -67,44 +66,41 @@ async def run(
     try:
         with _setting_up(service):
             await me.call(steps(service.setup))
-        closing = failed = False
         try:
             _started(service)
-            return await me.call(steps(service.run))
+            result = await me.call(steps(service.run))
         except asyncio.CancelledError:
-            closing = loop_closing()
+            if loop_closing():
+                _skip_finalize(service)
+            else:
+                await _finalize(service, steps)
             raise
         except BaseException as e:
-            failed = True
-            _raise_if_another_task_s(service, e)
+            if isinstance(e, StoppedError) and not service.stopping.is_set():
+                _tell(inbox, Failed(me.id))  # its end would read as its own stop
+            # The cancel that stopped it, raised by the call once finalize()
+            # has ended, would replace the error
+            with contextlib.suppress(asyncio.CancelledError):
+                await _finalize(service, steps)
             raise
-        finally:
-            await _finalize(service, steps, closing, failed)
+        await _finalize(service, steps)
+        return result
     finally:
         _tell_if_stopped(service, inbox)
 
 
-async def _finalize(
-    service: Service, steps: Steps, closing: bool, failed: bool
-) -> None:
-    """Call finalize(), unless the runtime's loop is *closing*; if run()
-    *failed*, its error is the one to be raised."""
-    if closing:
-        # The loop's last wait has no bound: a finalize() now could hold it
-        # for good, and a sync run() may still be running on its thread
-        extra = {"service": service.name}
-        service.lg.warning(
-            "finalize skipped: the runtime closed during run()", extra=extra
-        )
-        return
-    try:
-        with _finalizing(service):  # through the cancel that stopped it
-            await this_task().call(steps(service.finalize), uninterrupted=True)
-    except asyncio.CancelledError:
-        # That cancel, raised by the call once finalize() has ended: from here
-        # it would replace the error run() raised
-        if not failed:
-            raise
+async def _finalize(service: Service, steps: Steps) -> None:
+    """Call finalize(), through the cancel that stopped the service."""
+    with _finalizing(service):
+        await this_task().call(steps(_finalizer(service)), uninterrupted=True)
+
+
+def _skip_finalize(service: Service) -> None:
+    """Log that finalize() is not called: the runtime's loop is closing."""
+    # The loop's last wait has no bound: a finalize() now could hold it for
+    # good, and a sync run() may still be running on its thread
+    extra = {"service": service.name}
+    service.lg.warning("finalize skipped: the runtime closed during run()", extra=extra)
 
 
 def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
@@ -143,16 +139,6 @@ def _setting_up(service: Service) -> Iterator[None]:
         raise SetupError.of(service.name, e) from e
 
 
-def _raise_if_another_task_s(service: Service, error: BaseException) -> None:
-    """Raise an Error caused by *error*, from run(), if it is another task's
-    stop or loss: as it is, it would read as the service's own."""
-    stopped = isinstance(error, StoppedError) and not service.stopping.is_set()
-    # Its own loss is never raised in it: the runtime reports that
-    if stopped or isinstance(error, TaskLostError):
-        why = f"{service.name}: run failed: {message_of(error)}"
-        raise Error(why) from error
-
-
 def _tell_if_stopped(service: Service, inbox: Chan[Message]) -> None:
     """Tell the manager the run ended with its stop set, however it ended."""
     # A run that polls its stop returns as one that ends on its own does, its
@@ -167,6 +153,19 @@ def _started(service: Service) -> None:
         raise StoppedError()
     if not service.announces_ready:
         service.ready()
+
+
+def _finalizer(service: Service) -> Step:
+    """finalize(); a sync one's failure is logged within its call, which drops
+    it to raise the cancel that stopped the service."""
+    if isinstance(service, AsyncService):
+        return service.finalize
+
+    def finalize() -> None:
+        with _finalizing(service):
+            service.finalize()
+
+    return finalize
 
 
 @contextlib.contextmanager

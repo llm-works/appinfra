@@ -129,3 +129,20 @@ order, wherever each runs. Press it again while they stop, and what still runs i
 ```bash
 python ctrl_c.py
 ```
+
+## `service_jobs.py`
+
+A service that runs many tasks and handles those that go wrong. A `Services` restarts a service
+whose own `run()` failed, never for a task under it: the service spawns its jobs in a `Scope` of
+its own, takes how each ended from one done channel, and decides.
+
+| Job | What the service does |
+|-----|-----------------------|
+| ends with a result | logs it |
+| fails | tries it again, and gives up after the third time |
+| runs out of time | cancels it |
+| ignores its stop, and is lost | logs it, and starts no second one beside its thread |
+
+```bash
+python service_jobs.py
+```

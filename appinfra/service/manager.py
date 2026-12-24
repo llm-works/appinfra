@@ -18,7 +18,7 @@ from ..runtime import (
     select,
 )
 from .book import Book
-from .messages import Current, Forget, Message, Remove, Spawned, Stopped
+from .messages import Current, Failed, Forget, Message, Remove, Spawned, Stopped
 
 
 def manage(
@@ -79,7 +79,7 @@ def _take(book: Book, value: Message | TaskDone, inbox: Chan[Message]) -> None:
 
 
 def _take_message(book: Book, msg: Message) -> None:
-    """Take a spawn, a readiness, a stop, a lookup or a removal into *book*."""
+    """Take *msg*, a spawn's, a run's, a lookup's or a removal's, into *book*."""
     if isinstance(msg, Spawned):
         book.spawned(msg)
     elif isinstance(msg, Current):
@@ -90,6 +90,8 @@ def _take_message(book: Book, msg: Message) -> None:
         book.remove(msg)
     elif isinstance(msg, Stopped):
         book.stopped(msg)
+    elif isinstance(msg, Failed):
+        book.failed(msg)
     else:
         book.ready(msg)
 

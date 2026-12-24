@@ -27,6 +27,7 @@ from .errors import DependencyCycleError, DependencyError, DuplicateServiceError
 from .messages import (
     READY,
     Current,
+    Failed,
     Forget,
     Launch,
     Readiness,
@@ -56,6 +57,7 @@ class _Run:
     refused: bool = False  # stopped before it started: never restarted
     removed: bool = False  # its service removed: never restarted
     stopped: bool = False  # it ended with its stop set: never restarted
+    failed: bool = False  # the StoppedError it raised is another task's
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
 
@@ -230,6 +232,12 @@ class Book:
         if run is not None:
             run.stopped = True
 
+    def failed(self, msg: Failed) -> None:
+        """The run of *msg* raised another task's StoppedError."""
+        run = self._runs.get(msg.task_id)
+        if run is not None:
+            run.failed = True
+
     def ended(self, done: TaskDone) -> None:
         """The task of *done* has ended: free its name, restart it or fail those held for it."""
         self._log_end(done)
@@ -251,18 +259,23 @@ class Book:
 
     def _log_end(self, done: TaskDone) -> None:
         """Log how a run ended: a warning if it failed, else at debug."""
-        error = done.error
-        extra: dict[str, Any] = {"service": done.name}
-        if error is not None and not isinstance(error, StoppedError):
+        error, run = done.error, self._runs.get(done.task_id)
+        # Not another task's, which its run raised
+        own_stop = isinstance(error, StoppedError) and not (run and run.failed)
+        extra: dict[str, Any] = {"service": done.name, "task_id": done.task_id}
+        if error is not None and not own_stop:
             extra["exception"] = error
         if done.overdue is not None:
             self._lg.debug("lost service ended", extra=extra)
         elif error is None:
             self._lg.debug("service ended", extra=extra)
-        elif isinstance(error, StoppedError):
-            self._lg.debug("service stopped", extra=extra)
-        elif isinstance(error, TaskLostError):  # the runtime warns of it
-            self._lg.debug("service lost", extra=extra)
+        elif own_stop:
+            # Taken, and let go to start
+            started = run is not None and run.go is None and not run.refused
+            message = "service stopped" if started else "service never started"
+            self._lg.debug(message, extra=extra)
+        elif isinstance(error, TaskLostError) and error.task_id == done.task_id:
+            self._lg.debug("service lost", extra=extra)  # the runtime warns of it
         else:
             self._lg.warning("service failed", extra=extra)
 
