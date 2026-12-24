@@ -73,8 +73,9 @@ class Service(ABC):
 
     def retire(self) -> None:
         """End the service for good, from its run or any thread beside it: set
-        ``stopping``, and have it not restarted, however its run then ends.
-        Nothing bounds how long that takes. A later call does nothing."""
+        ``stopping``, and have it not restarted, however its run then ends. It
+        is no cancel: nothing bounds how long that takes, and an AsyncService
+        must return, or await ``stopping.stopped()``. A later call does nothing."""
         self._of_its_run("_retire")()
 
     def _of_its_run(self, call: str) -> Callable[[], None]:
@@ -87,7 +88,8 @@ class Service(ABC):
 
 class AsyncService(Service):
     """Service whose setup(), run() and finalize() are coroutines on an event
-    loop; a stop cancels setup() or run(), not finalize(). None may block."""
+    loop; a cancel interrupts setup() or run(), not finalize(). None may
+    block."""
 
     # Coroutines, unlike Service's: they run on an event loop
     @abstractmethod

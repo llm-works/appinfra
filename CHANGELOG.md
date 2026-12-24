@@ -47,6 +47,8 @@ For API stability guarantees and deprecation policy, see
   a channel of another process included. There the value is not answered: one the home has closed
   for, or cannot unpickle, is dropped without telling the sender. A bounded channel raises
   `TypeError`.
+- `Chan.flush()`: on a channel of another process, wait until what was posted is written to the
+  link, so that it arrives though the sender's process then dies.
 - `IPCConfig.reply_capacity` (`with_reply_capacity()`): the unread values a FastAPI IPC stream's
   reply Chan holds; `None` makes it unbounded.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`

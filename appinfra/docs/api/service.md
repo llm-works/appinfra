@@ -205,14 +205,18 @@ A service's own `task.cancel()` stops it alone, at once, whatever depends on it.
 
 A service that decides by itself to end calls `self.retire()`, from its run, `setup()` and
 `finalize()` included, or from another thread of its process. It sets `self.stopping`, and the
-service is not restarted, whatever its `RestartPolicy` and however the run then ends. A later call
-does nothing; on a service object no run has begun on, it raises `RuntimeError`, as `ready()` does.
+service is not restarted, whatever its `RestartPolicy` and however the run then ends, its process
+dying included. For that the call returns once the manager's message is written to the link, which
+blocks the event loop of an `AsyncService` for some 50 µs, longer if the link is backed up. A later
+call does nothing; on a service object no run has begun on, it raises `RuntimeError`, as `ready()`
+does. One that comes once its run has ended, from a thread the run left, ends the service too: it
+calls off the restart, or cancels the run that has replaced it.
 
 It is not a cancel: nothing bounds the time the run takes to end, a `run()` that returns ends with
 its result, and an `AsyncService` is not interrupted. That one returns after the call, or awaits
 `self.stopping.stopped()` where it waits. Retired in `setup()`, the service never runs, and
-`finalize()` follows. A run that ends on its stop with a `StoppedError` is logged as stopped, though
-in a worker or a process of its own its task's `state` is `FAILED`.
+`finalize()` follows. A run that ends with a `StoppedError` once it has retired counts as one that
+returned `None`: its task's `state` is `SUCCEEDED`, also if a cancel came after the call.
 
 `services.cancel(timeout)` stops all services, and so does a stop of the runtime the `Services`
 is on (see the runtime's [Stopping](runtime.md#stopping)). They stop in reverse dependency order:
@@ -411,8 +415,8 @@ that called `retire()` (see [Stopping](#stopping)), that was refused, or whose t
 run again. Nor is one that failed with the `StoppedError` or `TaskLostError` of a task it waited on,
 or with a `SetupError` caused by one, its own or that of a service it ran. A `cancel()` of a run
 that has ended does not call off its restart; `remove()` does, and so does a `retire()` that comes
-as the run ends. While a restart is due, the services waiting on the name keep waiting; once none is
-left, they fail with `DependencyError`, caused by the last run's error if it had one, and
+once the run has ended. While a restart is due, the services waiting on the name keep waiting; once
+none is left, they fail with `DependencyError`, caused by the last run's error if it had one, and
 `wait_ready(name)` raises `NotReadyError`. Services already running are left as they are.
 
 ## Configuration

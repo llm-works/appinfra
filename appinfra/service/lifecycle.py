@@ -61,11 +61,16 @@ async def run(
     service: Service, ready: Handoff, inbox: Chan[Message], steps: Steps
 ) -> Any:
     """The lifecycle, each step called as *steps* gives it; returns what
-    run() returned."""
-    _begin(service, ready, inbox)
+    run() returned, or None if it retired and ended on its stop."""
+    news = _begin(service, ready, inbox)
     me = this_task()
-    with _setting_up(service):
-        await me.call(steps(service.setup))
+    try:
+        with _setting_up(service):
+            await me.call(steps(service.setup))
+    except StoppedError:
+        if news.retired:
+            return None
+        raise
     try:
         _started(service)
         result = await me.call(steps(service.run))
@@ -75,11 +80,15 @@ async def run(
         else:
             await _finalize(service, steps)
         raise
-    except BaseException:
+    except BaseException as e:
+        # Before finalize(): a retire() in there did not bring this error
+        retired = news.retired and isinstance(e, StoppedError)
         # The cancel that stopped it, raised by the call once finalize()
         # has ended, would replace the error
         with contextlib.suppress(asyncio.CancelledError):
             await _finalize(service, steps)
+        if retired:
+            return None
         raise
     await _finalize(service, steps)
     return result
@@ -104,23 +113,25 @@ def _skip_finalize(service: Service) -> None:
     service.lg.warning("finalize skipped: the runtime closed during run()", extra=extra)
 
 
-def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> None:
-    """Begin a run of *service*, which tells *inbox* of its readiness and its
-    retirement."""
+def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> _News:
+    """Begin a run of *service*; returns what tells *inbox* of its readiness
+    and its retirement."""
     me = this_task()
     service.stopping = me.stop
     news = _News(me, ready, inbox)
     service._announce, service._retire = news.announce, news.retire
+    return news
 
 
 class _News:
     """What a run tells its Services' manager."""
 
     # One slotted object, not a closure per call: an idle service keeps it
-    __slots__ = ("_me", "_ready", "_inbox")
+    __slots__ = ("_me", "_ready", "_inbox", "retired")
 
     def __init__(self, me: TaskContext, ready: Handoff, inbox: Chan[Message]) -> None:
         self._me, self._ready, self._inbox = me, ready, inbox
+        self.retired = False  # True once retire() sets the stop
 
     def announce(self) -> None:
         """Tell the service is ready, the first time."""
@@ -135,8 +146,12 @@ class _News:
         """Tell the service ends for good, then set the run's stop."""
         name = self._me.name
         assert name is not None, "a service's task is named after it"
-        # In this order: the manager has it before the end the stop brings
+        # In this order: the manager is told before the end the stop brings, and
+        # though this process dies next, with no end of its own to tell
         self._tell(Retired(name, self._me.id))
+        with contextlib.suppress(ChanClosedError):
+            self._inbox.flush()
+        self.retired = True  # before the stop, which may end the run at once
         self._me.stop.set()
 
     def _tell(self, msg: Message) -> None:

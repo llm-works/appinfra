@@ -19,6 +19,7 @@ from appinfra.runtime import (
     Scheduler,
     SchedulerPolicy,
     Scope,
+    StoppedError,
     Target,
     Task,
     TaskKind,
@@ -27,7 +28,14 @@ from appinfra.runtime import (
 )
 from appinfra.service import Config, NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
-from tests.helpers.service import DUE, Crashes, CrashesAlone, Probe
+from tests.helpers.service import (
+    DUE,
+    AsyncVanishes,
+    Crashes,
+    CrashesAlone,
+    Probe,
+    Vanishes,
+)
 
 NOW = RestartPolicy(delay=0.0)
 ISOLATED = Target.ISOLATED
@@ -258,16 +266,34 @@ def test_a_service_removed_ends_and_is_not_restarted(
     assert services.current("api", timeout=DUE) is None
 
 
+@pytest.mark.parametrize(
+    ("raised", "state"),
+    [
+        (RuntimeError("its own"), TaskState.FAILED),
+        (StoppedError(), TaskState.SUCCEEDED),
+    ],
+)
 @TARGETS
 def test_one_that_retires_is_not_restarted(
-    services: Services, lg: Logger, target: Target
+    services: Services,
+    lg: Logger,
+    target: Target,
+    raised: Exception,
+    state: TaskState,
 ) -> None:
-    """Though its run then fails, under a policy that restarts it either way."""
-    fails = RuntimeError("its own")
-    probe = Probe(lg, "api", Chan(None), retires_in="run", value=fails)
+    """Though its run then fails; one that ends on its stop has not failed."""
+    probe = Probe(lg, "api", Chan(None), retires_in="run", value=raised)
     first = services.spawn(probe, target=target, restart=ALWAYS)
     assert services.current("api", after=first, timeout=DUE) is None
-    assert first.state is TaskState.FAILED
+    assert first.state is state
+
+
+@pytest.mark.parametrize("vanishes", [Vanishes, AsyncVanishes])
+def test_nor_is_one_whose_process_dies_as_it_has_retired(
+    services: Services, lg: Logger, vanishes: type[Vanishes]
+) -> None:
+    first = services.spawn(vanishes(lg, "api"), target=ISOLATED, restart=ALWAYS)
+    assert services.current("api", after=first, timeout=DUE) is None
 
 
 def test_one_retired_from_another_thread_ends_its_wait_and_returns(
@@ -281,12 +307,27 @@ def test_one_retired_from_another_thread_ends_its_wait_and_returns(
     assert first.state is TaskState.SUCCEEDED
 
 
-def test_one_that_retires_in_setup_never_runs(services: Services, lg: Logger) -> None:
-    told: Chan[str] = Chan(None)
-    probe = Probe(lg, "api", told, retires_in="setup")
+def test_one_failed_before_it_retires_stays_so(services: Services, lg: Logger) -> None:
+    """On another task's stop, and retired by its finalize()."""
+    raised = StoppedError("another's")
+    probe = Probe(lg, "api", Chan(None), retires_in="finalize", value=raised)
     first = services.spawn(probe, target=ISOLATED, restart=ALWAYS)
     assert services.current("api", after=first, timeout=DUE) is None
-    assert [told.recv(timeout=DUE) for _ in range(2)] == ["setup", "finalize"]
+    assert first.state is TaskState.FAILED
+
+
+@pytest.mark.parametrize(
+    ("raised", "steps"), [(None, ["setup", "finalize"]), (StoppedError(), ["setup"])]
+)
+def test_one_that_retires_in_setup_never_runs(
+    services: Services, lg: Logger, raised: Exception | None, steps: list[str]
+) -> None:
+    told: Chan[str] = Chan(None)
+    probe = Probe(lg, "api", told, retires_in="setup", setup_error=raised)
+    first = services.spawn(probe, target=ISOLATED, restart=ALWAYS)
+    assert services.current("api", after=first, timeout=DUE) is None
+    assert [told.recv(timeout=DUE) for _ in steps] == steps
+    assert first.state is TaskState.SUCCEEDED
 
 
 def test_a_factory_makes_the_service_of_each_run(

@@ -116,6 +116,15 @@ class Chan(Generic[T]):
         """post(), its channel unbounded: here, send()."""
         self.send(value)
 
+    def flush(self) -> None:
+        """On a channel of another process, wait until what this process posted
+        there is written to the link: it arrives though this process then dies.
+        Waits on an event loop's thread too, which it blocks. Else does nothing.
+
+        Raises:
+            ClosedError: On a proxy, if its link ended first.
+        """
+
     def _bounded(self) -> bool:
         """True if the channel has a capacity, 0 included."""
         return self._state.capacity is not None

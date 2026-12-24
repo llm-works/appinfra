@@ -260,12 +260,9 @@ class Book:
     def _log_end(self, done: TaskDone) -> None:
         """Log how a run ended: a warning if it failed, else at debug."""
         error, run = done.error, self._runs.get(done.task_id)
-        # Another task's StoppedError, raised by its run, fails it, unless its
-        # own stop was set: a retired run sets that in its own process only,
-        # and its task reads as failed here
+        # Another task's StoppedError, raised by its run, fails it
         failed = run is not None and run.task.state is TaskState.FAILED
-        retired = run is not None and run.removed
-        own_stop = isinstance(error, StoppedError) and (retired or not failed)
+        own_stop = isinstance(error, StoppedError) and not failed
         extra: dict[str, Any] = {"service": done.name, "task_id": done.task_id}
         if error is not None and not own_stop:
             extra["exception"] = error
@@ -303,7 +300,8 @@ class Book:
 
     def retired(self, msg: Retired) -> None:
         """The service of *msg* ends for good: the run that says so is not
-        restarted, or if it has ended, its restart is removed."""
+        restarted; if it has ended, its restart is dropped, or cancelled if it
+        runs already."""
         run = self._runs.get(msg.task_id)
         if run is not None:
             run.removed = True  # not cancelled: it ends in its own time

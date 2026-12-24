@@ -416,7 +416,7 @@ class TestRetireOnceEnded:
     def test_the_restart_spawned_is_cancelled(
         self, book: Book, scope: FakeScope
     ) -> None:
-        """Held for a dependency, say: its run has not begun."""
+        """Though it runs: it knows nothing of the decision to end."""
         spawn(book, scope, 1, restart=NOW)
         book.ended(fail(scope, 1, RuntimeError()))
         book.expire(0.0)

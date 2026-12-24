@@ -29,7 +29,8 @@ class Probe(Service):
     waits for its stop. *setup_error*, *finalize_error*: raised there. *dies_in*:
     "setup" or "run", which ends its worker's process; in run(), once a value
     comes on *go*. *hold*: finalize() then waits for a value on it, so the task
-    does not end before. *retires_in*: "setup" or "run", which calls retire().
+    does not end before. *retires_in*: "setup", "run" or "finalize", which calls
+    retire().
     """
 
     def __init__(
@@ -93,6 +94,8 @@ class Probe(Service):
 
     def finalize(self) -> None:
         self._steps.send("finalize", timeout=DUE)
+        if self._retires_in == "finalize":
+            self.retire()
         if self._hold is not None:
             self._hold.recv(timeout=DUE)
         if self._finalize_error is not None:
@@ -163,6 +166,28 @@ class Crashes(Service):
             if order == "fail":
                 raise RuntimeError("told to fail")
             self.ready()
+
+
+class Vanishes(Service):
+    """Retires, and ends its process at once."""
+
+    def __init__(self, lg: Logger, name: str) -> None:
+        self._lg, self._name = lg, name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        self.retire()
+        os._exit(1)
+
+
+class AsyncVanishes(Vanishes, AsyncService):
+    """Vanishes on its event loop."""
+
+    async def run(self) -> None:  # type: ignore[override]
+        Vanishes.run(self)
 
 
 class CrashesAlone(Crashes):

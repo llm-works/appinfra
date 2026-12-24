@@ -7,6 +7,7 @@ as references, over a link made for the run, and work there as here."""
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -65,6 +66,12 @@ def ask(requests: Chan[tuple[str, Chan[str]]]) -> str:
 
 def wait_forever(inbox: Chan[Any]) -> None:
     inbox.recv()
+
+
+def post_and_die(out: Chan[int]) -> None:
+    out.post(1)
+    out.flush()
+    os._exit(1)
 
 
 def close_it(chan: Chan[Any]) -> None:
@@ -395,6 +402,13 @@ class TestPost:
         t = rt.spawn(post_from_the_loop, out, target=Target.ISOLATED)
         assert [out.recv(timeout=DUE) for _ in range(2)] == [1, 2]
         t.wait(timeout=DUE)
+
+    def test_what_a_child_flushed_arrives_though_it_dies(self, rt: Runtime) -> None:
+        out: Chan[int] = Chan(None)
+        t = rt.spawn(post_and_die, out, target=Target.ISOLATED)
+        with pytest.raises(ProcessExitError):
+            t.wait(timeout=DUE)
+        assert out.recv(timeout=0) == 1
 
     def test_a_child_cannot_post_on_a_bounded_chan(self, rt: Runtime) -> None:
         out: Chan[int] = Chan(4)
