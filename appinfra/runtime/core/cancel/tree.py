@@ -9,7 +9,7 @@ import functools
 import itertools
 import threading
 import time
-from collections.abc import Callable, Iterable, Set
+from collections.abc import Callable, Container, Iterable, Set
 from typing import Any
 
 from ....log import Logger
@@ -24,6 +24,7 @@ from .node import (
     Found,
     Member,
     Node,
+    Passing,
     find,
     find_from,
     find_joined,
@@ -113,14 +114,28 @@ class Tree:
     def takes(self, scope: Branch[Any] | None) -> bool:
         """Whether a task owns *scope*, or the nearest scope around it that one
         does, and no cancel has reached that task yet: the cancel under way
-        then finds what joins the scope. With the lock held."""
+        then finds what joins the scope. Or whether another process has the
+        cancel, and tells the scope's tasks. With the lock held."""
         while scope is not None:
             owner = scope._owner_task()
             if owner is not None:
                 held = self.runs(owner) or owner.held_in is not None
                 return held and not was_reached(owner)
+            if scope._told_there():
+                return True
             scope = scope._outer()
         return False
+
+    def untold(self, scope: Branch[Any] | None) -> bool:
+        """Whether the tasks of *scope* are still to be told by a scope around
+        them that passes a cancel on (Branch._passes_on()): no strays. Not
+        once the task nearest around them was. Without the lock too."""
+        while scope is not None and not scope._passes_on():
+            owner: Any = scope._owner_task()
+            if owner is not None and (was_reached(owner) or owner.stop.is_set()):
+                return False
+            scope = scope._outer()
+        return scope is not None
 
     def add(self, t: _Task, scope: Branch[Any] | None, *, last: bool) -> None:
         """Take *t*, in *scope* if not None, or with *last* among those that
@@ -131,8 +146,9 @@ class Tree:
     def drop(self, t: _Task) -> bool:
         """Take *t* out, as it ends; with the lock held. False if it was no
         longer there."""
-        if self._tasks.pop(t.id, None) is not t:
+        if not self.runs(t):  # a child's call has the id of its loop task
             return False
+        del self._tasks[t.id]
         # Out of _tasks first: runs() then says an owner it leaves has ended
         remove_under(self._last if self._is_last(t) else self._node, t, t.held_by)
         return True
@@ -188,11 +204,54 @@ class Tree:
         else:
             self._cancel_one(t, cancel)
 
-    def cancel_scope(self, scope: Branch[Any], cancel: Reach, rest: Rest) -> None:
+    def cancel_scope(
+        self, scope: Branch[Any], cancel: Reach, rest: Rest, but: Container[int] = ()
+    ) -> None:
         """Cancel every task beneath *scope*, its own as *cancel* itself, as a
-        scope is no level; then take the steps *rest* gives."""
-        marked = self._marked(lambda: find([scope._node], cancel))
-        self._tell(self._cancel, marked, rest)
+        scope is no level, except its running ones of the ids *but* and what
+        those own; then take the steps *rest* gives."""
+
+        def walk(passing: Passing) -> Found[_Task]:
+            return find(
+                [without(scope._node, but) if but else scope._node], cancel, passing
+            )
+
+        self._tell(self._cancel, self._marked(walk), rest)
+
+    def close(self, scope: Branch[Any], cancel: Reach) -> None:
+        """Have *scope* take no more tasks, *cancel* having come to it."""
+        with self._lock:
+            scope._node.cancelled = scope._node.cancelled or cancel
+
+    # What a ScopeCancel (scope_cancel.py) needs for the tasks it holds
+
+    def give(
+        self,
+        held: list[tuple[_Task, TimeoutContext]],
+        interrupt: BaseException | None,
+    ) -> BaseException | None:
+        """Give each task *held* its time, an owner before what is below it,
+        for cancels still to come; *interrupt* as for give_times()."""
+        with self._lock:  # what each owns too, for its height alone
+            found = [c for t, ctx in held for c in find_from(t, ctx).contexts]
+        set_heights(found)
+        return self._give_times([ctx for _, ctx in held], interrupt)
+
+    def call_at(self, when: float, fn: Callable[[], None]) -> Timer | None:
+        """Call *fn* on rt-io at *when*, as _Runtime._call_at()."""
+        return self._call_at(when, fn)
+
+    def once_ended(self, t: _Task, fn: Callable[[], None]) -> Callable[[], None]:
+        """Call *fn* on rt-io as *t* ends; returns what unregisters it."""
+
+        def ended() -> None:
+            self._call_at(time.monotonic(), fn)
+
+        return self._ending.at_end(t, ended)
+
+    def log_failed(self, message: str, e: Exception) -> None:
+        """Log that a caller's code failed with *e*, which stops no cancel."""
+        self._lg.warning(message, extra={"exception": e})
 
     def cancel_strays(
         self, tasks: Iterable[_Task], policy: TimeoutPolicy | None
@@ -207,17 +266,22 @@ class Tree:
         """Cancel every task but those stop_last() stops as *policy* reaches
         each from the top: all marked, *first* called, then each told."""
         cancel = Reach.of(policy, self.default)
-        self._stop_each(self._marked(lambda: find([self._node], cancel)), (first,))
+        marked = self._marked(lambda passing: find([self._node], cancel, passing))
+        self._stop_each(marked, (first,))
 
     def stop_last(self, policy: TimeoutPolicy) -> None:
         """Cancel the tasks kept for the last, with *policy*."""
         cancel = Reach.of(policy, self.default)
-        self._stop_each(self._marked(lambda: find([self._last], cancel)))
+        self._stop_each(
+            self._marked(lambda passing: find([self._last], cancel, passing))
+        )
 
     def stop_beneath(self, call: int, ctx: TimeoutContext) -> None:
         """In a child: cancel every task as its process task's cancel, *ctx*,
         reaches it (_beneath_call()); *call* is the id of that one's call."""
-        self._stop_each(self._marked(lambda: self._beneath_call(call, ctx)))
+        self._stop_each(
+            self._marked(lambda passing: self._beneath_call(call, ctx, passing))
+        )
 
     def stop_unmarked(self) -> None:
         """In a child whose link has ended: cancel every task, as no cancel
@@ -258,18 +322,20 @@ class Tree:
     ) -> None:
         """Cancel *t* and what it owns, as _marked() marks them."""
         ctx = cancel if isinstance(cancel, TimeoutContext) else cancel.context(t)
-        marked = self._marked(lambda: find_from(t, ctx), interrupt)
+        marked = self._marked(lambda passing: find_from(t, ctx, passing), interrupt)
         self._tell(self._cancel, marked)
 
-    def _beneath_call(self, call: int, ctx: TimeoutContext) -> Found[_Task]:
+    def _beneath_call(
+        self, call: int, ctx: TimeoutContext, passing: Passing
+    ) -> Found[_Task]:
         """Under the lock: the call, if held here, as *ctx*, whatever it runs
         as; every other task beneath it, a level down: those of its scopes and
         the rest of the tree alike."""
         t = self._tasks.get(call)
-        rest = find([without(self._node, t)], Reach.beneath(ctx))
+        rest = find([without(self._node, (call,))], Reach.beneath(ctx), passing)
         if t is None:
             return rest
-        found = find_from(t, ctx)
+        found = find_from(t, ctx, passing)
         return Found(found.tasks + rest.tasks, found.nodes + rest.nodes)
 
     def _cancel(self, t: _Task) -> None:
@@ -282,8 +348,8 @@ class Tree:
         """Call *first*, mark each stop of the *marked* tasks, then cancel
         each, then set each stop: sending a cancel lets other threads run, and
         a task not begun by then must find its own stop set."""
-        running, interrupt = marked
-        stops = [*first, *(t.stop._mark for t in running)]
+        running, interrupt, pass_on = marked
+        stops = [*first, *pass_on, *(t.stop._mark for t in running)]
         cancels = (functools.partial(self._stop_with_runtime, t) for t in running)
         wakes = (t.stop.set for t in running)  # if an interrupt cut its cancel short
         run_each(itertools.chain(stops, cancels, wakes), interrupt)
@@ -310,9 +376,9 @@ class Tree:
         """Kill every task, those kept for the last too: all marked, *first*
         called, then each killed."""
         nodes, reach = (self._node, self._last), self._kill_reach()
-        killed, interrupt = self._killed(lambda: find(nodes, reach))
-        kills = (functools.partial(self._kill, t) for t in killed)
-        run_each(itertools.chain([first], kills), interrupt)
+        killed = self._killed(lambda: find(nodes, reach))
+        kills = (functools.partial(self._kill, t) for t in killed.tasks)
+        run_each(itertools.chain([first], kills), killed.interrupt)
 
     def give_up(self, t: _Task) -> None:
         """Hard-stop *t* and lose it now, whatever time it has left; one whose
@@ -392,32 +458,46 @@ class Tree:
     ) -> None:
         """Take *step* for each of the *marked* tasks, then the steps *rest*
         gives; the interrupt is raised once all are taken."""
-        steps: list[Step] = [functools.partial(step, t) for t in marked.tasks]
+        steps: list[Step] = [*marked.pass_on]
+        steps += [functools.partial(step, t) for t in marked.tasks]
         if rest is not None:
             steps += rest({t.id for t in marked.tasks})
         run_each(steps, marked.interrupt)
 
     def _marked(
-        self, walk: Callable[[], Found[_Task]], interrupt: BaseException | None = None
+        self,
+        walk: Callable[[Passing], Found[_Task]],
+        interrupt: BaseException | None = None,
     ) -> Marked:
         """The tasks *walk*, called under the lock, finds, for the caller to
         cancel: each marked, and to be killed if it still runs at its deadline.
         Marked once their policy has given them their time, asked off the lock
         as it is anyone's code; then so is what joined meanwhile."""
         marked: list[_Task] = []
+        passing: Passing = {}
         with self._lock:
-            found = walk()
+            found = walk(passing)
         while found.nodes or found.tasks:
             contexts = found.contexts
+            if passing:
+                set_heights(self._beneath(passing))
             set_heights(contexts)
             interrupt = self._give_times(contexts, interrupt)
             with self._lock:
                 marked += self._mark(found)
                 arm = self._set_deadlines(found.tasks)
                 # Only those: a spawn after this finds the cancel, as marked
-                found = find_joined(found)
+                found = find_joined(found, passing)
             self._arm(arm)
-        return Marked(marked, interrupt)
+        pass_on = [functools.partial(s._pass_on, at) for s, at in passing.items()]
+        return Marked(marked, interrupt, pass_on)
+
+    def _beneath(self, passing: Passing) -> list[TimeoutContext]:
+        """What is beneath the scopes *passing* a cancel on, for the heights of
+        their owners."""
+        with self._lock:
+            found = [find([scope._node], at) for scope, at in passing.items()]
+        return [ctx for each in found for ctx in each.contexts]
 
     def _give_times(
         self, contexts: Iterable[TimeoutContext], interrupt: BaseException | None = None

@@ -69,6 +69,9 @@ For API stability guarantees and deprecation policy, see
   makes its own objects of the class, fields at their defaults; for a task run in another process,
   or a scope made in a task of a scope that runs in one, the class is defined at module level, or
   a spawn raises `TypeError`.
+- `Scope.on_cancel(cancel)`, for a subclass to override: says when each task of the scope is told
+  of a cancel, with `ScopeCancel.hold(task, below=...)` and `tell(task)`, so tasks can stop in an
+  order. A task held gets no more time: the runtime still ends it at its deadline.
 - `Task.wait_accepted(timeout, stop=)` and `await task.accepted` wait until a task is placed where
   it runs: at once for a task of the runtime, once a worker has it for a `Scheduler`'s, and once
   the main runtime has placed it for one a process task's child asked for.

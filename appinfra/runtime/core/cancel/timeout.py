@@ -55,9 +55,11 @@ class TimeoutContext:
         name: The task's name, if it has one.
         kind: What it runs as.
         level: How far beneath the task or scope cancelled; 0 for that itself.
+            One held below others (ScopeCancel.hold()) is a level beneath them.
         height: The levels from it down, its own included: 1 with nothing
             beneath it in its process.
-        owners: What waits for it to end: the task that owns its scope.
+        owners: What waits for it to end: the task that owns its scope, or in
+            its place those it is held below.
         began: When the cancel came, in time.monotonic() seconds, which every
             process of a machine shares.
         since: From when its seconds count, on that clock: when the cancel

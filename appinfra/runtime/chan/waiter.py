@@ -239,6 +239,11 @@ def serves_io(rt_io: bool) -> None:
     _thread.rt_io = rt_io
 
 
+def on_rt_io() -> bool:
+    """Whether the calling thread is rt-io."""
+    return getattr(_thread, "rt_io", False)
+
+
 @contextlib.contextmanager
 def serving_io() -> Iterator[None]:
     """Mark the calling thread as rt-io for the block, as it was after."""
@@ -279,7 +284,7 @@ def on_io(fn: _F) -> _F:
 
     @functools.wraps(fn)
     def checked(*args: Any, **kwargs: Any) -> Any:
-        if not getattr(_thread, "rt_io", False):
+        if not on_rt_io():
             OFF_IO.append(f"{fn.__qualname__} on {threading.current_thread().name}")
         return fn(*args, **kwargs)
 

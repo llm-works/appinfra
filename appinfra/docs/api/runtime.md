@@ -342,13 +342,13 @@ logged. Fields beyond `timeout` are kept as a cancel crosses processes.
 | `policy` | the cancel's policy |
 | `default` | the policy of a cancel given nothing, a `Reduced` of the config's `stop_timeout`, `stop_share` and `kill_timeout`: what the cancel's own overrides |
 | `name`, `kind` | the task's name, and the `TaskKind` it runs as |
-| `level` | how far beneath the task or scope cancelled: 0 for that itself |
-| `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted |
-| `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope; empty at level 0 |
+| `level` | how far beneath the task or scope cancelled: 0 for that itself. A task a scope's `on_cancel()` holds `below=` others is a level beneath them |
+| `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted, nor, for the owner of a scope with an `on_cancel()`, the levels that adds with `below=` |
+| `owners` | the contexts of what waits for it to end, their time given: the task that owns its scope, or in its place those it is held `below=`; empty at level 0 |
 | `began`, `elapsed` | when the cancel came, in `time.monotonic()` seconds, and the seconds since |
 | `since` | from when the task's seconds count, on the same clock: when the cancel came, or was sent to the task's process, also for a task that joins the scope later |
 | `requested` | the cancel's own time, its timeout and `kill_timeout` together, as asked for: the same in every process, however much of it has passed. Below level 0, `limit` tells what the owner has |
-| `limit` | the seconds until its owner is killed, counted from `since`; `math.inf` with none |
+| `limit` | the seconds until the first of its `owners` is killed, counted from `since`; `math.inf` with none |
 | `total`, `timeout`, `kill_timeout` | the seconds it has in all, and the two parts of them, once given: set on each of `owners`, `math.nan` on the task asked for |
 
 ```python
@@ -545,6 +545,13 @@ a clash with another logger's name. A process task derives it in its child.
 A task on a thread or the loop runs in a copy of its spawner's `contextvars`, as
 `asyncio.create_task()` and `asyncio.to_thread()` do: it sees the spawner's values, and what it
 sets stays its own. A process task's child starts with a fresh context (see Processes).
+
+A thread or a process that a task starts itself, with `threading.Thread`, `run_in_executor()` or
+`multiprocessing`, is not part of the task: `this_task()` raises `RuntimeError` there, and no
+cancel reaches it. A spawn there through the task's own `TaskContext`, handed to it, is not in the
+task's `Scope` if the task is a `SCHED` or an `ISOLATED` one: a cancel of that scope misses the new
+task. A `LOCAL` task in the thread's place is part of both, or the thread posts to a `Chan` what
+the task is to spawn.
 
 ### StopSignal
 
@@ -1033,8 +1040,9 @@ One that raises a `BaseException` past it, such as `SystemExit`, or a fault in t
 code, ends the thread. Nothing restarts it: the runtime fails, as a function does on an exception.
 
 - every task is cancelled, as `cancel()` does unless a cancel or a kill came first, from a thread
-  of its own (`appinfra-rt-fail`), and the failure is logged as an error. As after a `cancel()`,
-  the runtime's [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
+  of its own (`appinfra-rt-fail`), and the failure is logged as an error. One still running past
+  its time is lost, also if nothing calls `join()`. As after a `cancel()`, the runtime's
+  [spawner](#the-runtimes-spawner) and its workers run until `join()` ends them
 - `spawn()` raises `RuntimeFailedError`, a `NotRunningError`; its `__cause__` is the exception
   that ended the thread, and its message names the thread
 - `join()` closes the runtime, then raises it, on every call; leaving `with Runtime(...)`, or
@@ -1508,7 +1516,8 @@ Anything else raises `TypeError`: a `Pool`, an `After`, a `Group` and a `Schedul
 when a task runs, and own none.
 
 A cancel or kill of the owning task reaches every task of the scope, whichever task spawned it, a
-level down (see [A cancel's timeout](#a-cancels-timeout)). The owner's end alone stops none: an
+level down (see [A cancel's timeout](#a-cancels-timeout)), a cancel
+[in the order the scope says](#when-each-task-is-told-to-stop). The owner's end alone stops none: an
 owner that returns while its scope holds tasks stays in the runtime's tree until they have ended,
 so a cancel of it still reaches them, and its `join()` returns at once. A scope of `this_task()`
 in a task of another scope is nested in that one.
@@ -1564,6 +1573,91 @@ class Counted:
 ```
 
 `examples/13_runtime/tasks.py` runs it behind a `Pool`.
+
+### When each task is told to stop
+
+A cancel tells every task of a scope at once. A subclass that overrides `on_cancel()` decides
+that itself: it is called with a `ScopeCancel` for each cancel that reaches the scope, its own, its
+owner's or that of what is around it. The tasks it holds run on, all others are told as it returns.
+Overriding `cancel()` would not do: a cancel from above never calls it.
+
+```python
+from typing import Any
+
+from appinfra.runtime import Chan, ChanClosedError, Scope, ScopeCancel, Task, this_task
+
+
+class Pipeline(Scope):
+    """A feeder, told at once, and workers, which run until the queue is empty."""
+
+    def __init__(self, owner: Any, jobs: Chan[int]) -> None:
+        super().__init__(owner)
+        self.workers: list[Task] = []
+        for _ in range(4):
+            self.workers.append(self.spawn(work, jobs))
+        self.spawn(feed, jobs)
+
+    def on_cancel(self, cancel: ScopeCancel) -> None:
+        for worker in self.workers:
+            cancel.hold(worker)  # never told: each ends with the queue
+
+
+def feed(jobs: Chan[int]) -> None:
+    while not this_task().stop.is_set():
+        jobs.send(next_job())
+    jobs.close()
+
+
+def work(jobs: Chan[int]) -> None:
+    try:
+        while True:
+            handle(jobs.recv(stop=this_task().stop))
+    except ChanClosedError:
+        pass  # every job is done
+```
+
+- `hold(task, below=())` leaves `task`, one of the scope's own, running until `tell()`, or until
+  every task held below it has ended. `below` are tasks held before it that are to end after it: its
+  time is that of a level below them, as if they owned it, so they keep the rest of theirs to end
+  in. It is called in `on_cancel()` only
+- `tell(task)` cancels a held task, and what it owns, from any thread, during `on_cancel()` or
+  later. For a task told already it does nothing
+
+A scope whose web server uses its database holds both, and tells the server. The runtime tells the
+database once the server has ended:
+
+```python
+class Site(Scope):
+    def on_cancel(self, cancel: ScopeCancel) -> None:
+        cancel.hold(self.db)
+        cancel.hold(self.web, below=[self.db])
+        cancel.tell(self.web)
+```
+
+For a task to be told on any other condition, `on_cancel()` hands its `ScopeCancel` to what calls
+`tell()`, as through an unbounded `Chan`, whose `post()` never waits. That is not the task that
+leaves the scope's `with` block, or calls `cancel().join()`: it waits there until every task has
+ended, or been killed at its deadline.
+
+Holding a task gives it no more time, and an order that goes wrong keeps no task running:
+
+- a held task not told by its deadline is told then, and killed
+- what a held task leaves in scopes of its own is told as that task ends
+- what is still held as the scope's owner ends is told at once, and so it is if the runtime fails.
+  A cancel that comes once the owner has ended reaches every task at once, without `on_cancel()`.
+  A nested scope's owner is here the task that owns the nearest scope around it
+- an `on_cancel()` that raises holds nothing: every task is told, and the exception is logged
+- a kill reaches every task at once, without `on_cancel()`
+- a cancel of a scope with no task running does not call `on_cancel()`, which is thus no place to
+  close or release anything else
+- a further cancel calls `on_cancel()` again, with a `ScopeCancel` of its own; the earliest deadline
+  holds. In a process task's child or a worker, only the first cancel from outside that process
+  does, and a later one still moves the deadline
+
+`on_cancel()` runs on the thread that cancels, in the process where the scope was made, which can be
+that process's I/O thread: it is to be quick, and not to wait. A task it does not know is not
+held, such as one just spawned. The scope takes no more tasks once `on_cancel()` is called, but a
+held task still spawns into scopes of its own.
 
 ### Tasks of a class of their own
 
@@ -1655,15 +1749,17 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   known to the main process by its id
 - `cancel(timeout=None)` takes no more tasks and cancels every task still running, as
   `Task.cancel(timeout)` does: the scope is no level of its own, so its tasks get `timeout`
-  itself, and what they own a level down. It returns the scope at once. `kill()` takes no more
-  tasks and kills every task still running: a process is sent SIGKILL, an async function is
+  itself, and what they own a level down. A task its `on_cancel()` holds is
+  [told later](#when-each-task-is-told-to-stop). It returns the scope at once. `kill()` takes no
+  more tasks and kills every task still running: a process is sent SIGKILL, an async function is
   interrupted, and a thread is declared lost. A lost task has ended, and is dropped from `tasks`
 - `join(timeout=None)` waits up to `timeout` for every task to end, those spawned meanwhile too:
   `True` once all have, `False` with the rest left in `tasks`. `await ajoin()` is the same in a
   coroutine. It joins as `Task.join()` does: the caller's own stop does not cut it short.
   `alive()` is `True` while a task still runs
 - a cancel first waits for a spawn in the scope under way to return, which it does at once, or,
-  in a worker or a process task's child, once the main process holds the task
+  in a worker or a process task's child, once the main process holds the task. One made on the
+  runtime's own I/O thread, as an `on_cancel()` may, does not wait: the task is stopped once held
 - leaving the `with` block is `cancel().join()`: the config's `stop_timeout` bounds it, then the
   kill and `kill_timeout`. A cancel that reached the scope first, a `cancel(t)` in the block or
   its owner's, sets the deadline instead, longer or shorter; `cancel(0)` kills at once. Leaving
@@ -2084,7 +2180,8 @@ turns on the scheduler's decisions alone.
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
-| `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, context manager |
+| `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, `on_cancel`, context manager |
+| `ScopeCancel` | a cancel of a `Scope`, as its `on_cancel()` is given it, to say when each task is told: `hold`, `tell` |
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
 | `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `policy`, `default`, `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `requested`, `limit` |

@@ -31,6 +31,7 @@ from .args import _lg_suffix, _task_name, _task_target
 from .callables import _check_has_result, _makes_coroutine
 from .cancel.node import Branch, was_reached
 from .cancel.reach import Reach
+from .cancel.steps import Step, run_each
 from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
 from .delivery import Delivery
@@ -252,7 +253,7 @@ class _Runtime:
             t.bind(binding, self._io.call_soon)
             # Under the lock: once the runtime's stop is set, what cancels its
             # tasks finds this one, or it starts stopped
-            if late := self._root.is_set() and not last:
+            if late := not last and self._is_late(held_by):
                 stop.set()
             t.done_chan, t.held_by = done, held_by
             self._tree.add(t, held_by, last=last)
@@ -268,6 +269,11 @@ class _Runtime:
         if gates:
             run_gates(gates, task, functools.partial(self._launch_pending, t))
         return task
+
+    def _is_late(self, scope: Branch[Any] | None) -> bool:
+        """Whether a task of *scope* comes after the cancel that would reach
+        it: not if a scope around it is still to tell it."""
+        return self._root.is_set() and not self._tree.untold(scope)
 
     def _cancel_late(self, t: _Task) -> None:
         """Cancel *t*, spawned once the runtime's stop was set: here none
@@ -635,7 +641,8 @@ class _Runtime:
                 running = [t for t in walked if not t.ended and not _in_task(t)]
             if not running:
                 return True
-            self._tree.cancel_strays(running, self._end_policy)
+            strays = [t for t in running if not self._tree.untold(t.held_by)]
+            self._tree.cancel_strays(strays, self._end_policy)
             for t in running:
                 if not self._ended_by(t, end_by):
                     return False
@@ -788,19 +795,28 @@ class _Runtime:
 
     def _failing(self, thread: str, cause: BaseException, cancel: bool) -> None:
         """The thread _fail() starts: cancel the tasks as cancel() does, if
-        *cancel*, then log the failure."""
-        if cancel:
-            try:
-                if self._begin_end(self._tree.default):
-                    self._cancel_tree(self._tree.default)
-                    with self._lock:  # and those a tree that disagrees misses
-                        walked = self._tree.others()
-                    self._tree.cancel_strays(walked, self._end_policy)
-            finally:  # also before start() marked the runtime started: no task
-                self._wake_join()
+        *cancel*, log the failure, then see each task end or be lost."""
+        steps: list[Step] = [self._cancel_untold]
+        if cancel and self._begin_end(self._tree.default):
+            steps.insert(0, functools.partial(self._cancel_tree, self._tree.default))
+        try:
+            run_each(steps)
+        except BaseException as e:  # an on_cancel()'s: no caller to raise it to
+            self._lg.warning("cancel failed", extra={"exception": e})
+        self._wake_join()  # also before start() marked the runtime started: no task
         self._lg.error(
             "runtime failed", extra={"io_thread": thread, "exception": cause}
         )
+        # rt-io's timers may be gone, and a join() that began before one still
+        # held was told waits for it without a bound
+        self._tasks_ended(math.inf)
+
+    def _cancel_untold(self) -> None:
+        """Cancel each task no cancel has reached: one still held, as no timer
+        tells it, and one that a tree that disagrees misses."""
+        with self._lock:
+            walked = self._tree.others()
+        self._tree.cancel_strays(walked, self._end_policy)
 
     def _not_running(self) -> NotRunningError:
         """What spawn() raises on a runtime not running; under the lock."""

@@ -63,6 +63,7 @@ from .chan import Send as ChanSend
 from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
 from .core.calls import loop_closing
+from .core.cancel.scope_cancel import ScopeCancel
 from .core.cancel.timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
 from .core.kind import TaskKind
 from .core.runtime import Runtime, process_context
@@ -125,6 +126,7 @@ __all__ = [
     "SchedulerLoad",
     "SchedulerPolicy",
     "Scope",
+    "ScopeCancel",
     "StopSignal",
     "WorkerLoad",
     "NotRunningError",

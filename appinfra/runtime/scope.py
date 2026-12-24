@@ -12,7 +12,9 @@ import functools
 import inspect
 import itertools
 import threading
-from collections.abc import Callable, Coroutine, Set
+import weakref
+from collections.abc import Callable, Container, Coroutine, Iterator, Set
+from contextlib import AbstractContextManager
 from operator import itemgetter
 from types import TracebackType
 from typing import Any, Generic, Self, cast
@@ -21,10 +23,11 @@ from typing_extensions import TypeVar
 
 from .chan import Chan
 from .chan.deadline import check_valid, deadline_in, time_left
-from .chan.waiter import check_off_io
+from .chan.waiter import check_off_io, on_rt_io
 from .core.base import _Runtime
 from .core.cancel.node import Branch, Node
 from .core.cancel.reach import Reach
+from .core.cancel.scope_cancel import ScopeCancel
 from .core.cancel.steps import Step, run_each
 from .core.cancel.timeout import TimeoutPolicy
 from .core.cancel.tree import Tree
@@ -48,9 +51,10 @@ T = TypeVar("T", bound=Task, default=Task)
 
 
 class Scope(Branch[T], Generic[T]):
-    """Tasks stopped together: cancel() stops every task still running, and
-    join() waits for each to end; leaving its ``with`` block does both, the
-    cancel's deadline bounding the wait.
+    """Tasks stopped together: cancel() stops every task still running, at once
+    unless on_cancel() says otherwise, and join() waits for each to end;
+    leaving its ``with`` block does both, the cancel's deadline bounding the
+    wait.
 
     It says whose its tasks are, not where they run: spawn() is its owner's,
     and any other spawner's puts a task in it with ``scope=``. What one of its
@@ -91,6 +95,7 @@ class Scope(Branch[T], Generic[T]):
         """
         self._on, self._outer_scope = _place_of(owner)
         self._owner = owner if isinstance(owner, TaskContext) else None
+        self._owned = self._owner is not None
         self._task_type = _checked(task_type)
         # _in_scope()'s, once made; for one made in a child, what that one sent
         self._view: InScope | None = None
@@ -151,8 +156,22 @@ class Scope(Branch[T], Generic[T]):
         if self._view is None:
             plain = self._task_type is Task
             sent = PLAIN if plain else SentClass(self._task_type)
-            self._view = InScope(self._default_name(), sent)
+            around = [self, *self._around()]
+            owners = (scope._owner.id for scope in around if scope._owner is not None)
+            self._view = InScope(
+                self._default_name(),
+                sent,
+                owner=next(owners, None),
+                orders=any(scope._orders for scope in around),
+            )
         return self._view
+
+    def _around(self) -> Iterator[Scope[Any]]:
+        """The scopes it is nested in, in this process, innermost first."""
+        scope = self._outer_scope
+        while scope is not None:
+            yield scope
+            scope = scope._outer_scope
 
     @property
     def tasks(self) -> tuple[Task, ...]:
@@ -242,20 +261,26 @@ class Scope(Branch[T], Generic[T]):
         name: str | None,
         *,
         spawned: bool,
+        passed_on: bool = False,
     ) -> Task:
         """_hold(), the task held as *spawn* gives it, untyped here: a nested
-        scope's object is the one its outer scopes hold."""
+        scope's object is the one its outer scopes hold. *passed_on*: a scope
+        within passes a cancel of this one on, so here only a kill counts."""
         # One spawned elsewhere is held on rt-io, so without the lock: a cancel
         # sets its flags, then looks for tasks; this holds the task, then reads
         # them. So one of the two finds the other
         with contextlib.nullcontext() if spawned else self._spawn_lock:
-            if not spawned:
+            if not spawned and (self._killed or not passed_on):
                 self._check_open()
             name = name or self._name
             with self._lock:
                 number = next(self._numbers)
-            if self._outer_scope is not None:
-                task = self._outer_scope._hold_as_is(spawn, name, spawned=spawned)
+            if (outer := self._outer_scope) is not None:
+                # A task of *outer* owns this scope: its cancel is what counts
+                owned = outer._orders and self._owner_task() is not None
+                task = outer._hold_as_is(
+                    spawn, name, spawned=spawned, passed_on=passed_on or owned
+                )
             else:
                 task = spawn(name or self._name_there)
             with self._lock:
@@ -263,16 +288,19 @@ class Scope(Branch[T], Generic[T]):
         # Dropped once marked ended, not as it ends: a join in between still
         # waits for it. At once, if it has ended already
         task._once_ended(functools.partial(self._ended, task))
-        self._stop_if_late(task, spawned)
+        self._stop_if_late(task, spawned, passed_on)
         return task
 
-    def _stop_if_late(self, task: Task, spawned: bool) -> None:
+    def _stop_if_late(self, task: Task, spawned: bool, passed_on: bool) -> None:
         """Stop *task*, just held, as a stop meanwhile would have. Once it is
         in _live and the tree: a cancel later finds it there. *spawned*, as
-        _hold()'s: held so once a kill has come, as no kill comes after."""
+        _hold()'s: held so once a kill has come, as no kill comes after;
+        *passed_on*, as _hold_as_is()'s."""
         late = self._cancelled_with()
         if self._killed:
             task.kill()
+        elif passed_on:
+            return
         elif self._first_cancel is not None:
             task._cancel_as(self._first_cancel)
         elif late is not None:
@@ -283,6 +311,11 @@ class Scope(Branch[T], Generic[T]):
     def _hold_spawned(self, admit: Callable[[], Task]) -> None:
         """Branch._hold_spawned()."""
         self._hold_as_is(lambda _: admit(), None, spawned=True)
+
+    def _made_by(self, owner: _Task) -> Scope[Any]:
+        """Branch._made_by()."""
+        own = owner is self._nearest_owned()._owner_task()
+        return self if own else MadeElsewhere(self, owner)
 
     def _watchers(self) -> list[TaskWatcher]:
         """Branch._watchers()."""
@@ -316,9 +349,10 @@ class Scope(Branch[T], Generic[T]):
 
     def cancel(self, timeout: float | TimeoutPolicy | None = None) -> Self:
         """Take no more tasks, and cancel every task still running as
-        Task.cancel(*timeout*) does: the scope is no level of its own. A task
-        held later is cancelled with the first cancel's timeout. Returns at
-        once: ``scope.cancel().join()``.
+        Task.cancel(*timeout*) does: the scope is no level of its own. One
+        that on_cancel() holds is told later; one that joins later is cancelled
+        with the first cancel's timeout. Returns at once:
+        ``scope.cancel().join()``.
 
         Raises:
             BaseException: An interrupt a task's end function raised, once
@@ -328,23 +362,74 @@ class Scope(Branch[T], Generic[T]):
         self._cancel_as(self._on._new_cancel(timeout))
         return self
 
+    def on_cancel(self, cancel: ScopeCancel) -> None:
+        """Say when each task is told of *cancel*: for a subclass to override,
+        without a super() call, as this one holds none. Those *cancel* holds
+        are told as its hold() says, all others as this returns.
+
+        Called for each cancel that reaches the scope, its own, that of its
+        owner or of what is around it, while a task of it runs, and the task
+        that owns it, or the nearest scope around it, if any; for no kill. On
+        the cancelling thread: it must be quick, and not wait. One that raises
+        holds none."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Note whether *cls* has an on_cancel() of its own."""
+        super().__init_subclass__(**kwargs)
+        cls._orders = cls.on_cancel is not Scope.on_cancel
+
+    def _passes_on(self) -> bool:
+        """Branch._passes_on(): until its owner, or that of the nearest scope
+        around it that has one, has ended."""
+        if not self._orders:
+            return False
+        scope = self._nearest_owned()
+        owner = scope._owner_task()
+        return not scope._owned or (owner is not None and not owner.ended)
+
+    def _pass_on(self, cancel: Reach) -> None:
+        """Branch._pass_on()."""
+        tree = self._tree()
+        if tree is None or not self.tasks:
+            self._cancel_all(cancel)
+            return
+        tree.close(self, cancel)
+        others = functools.partial(self._cancel_all, cancel)
+        ScopeCancel(self, cancel, tree)._carry_out(self.on_cancel, others)
+
+    def _between_spawns(self) -> AbstractContextManager[Any]:
+        """Hold the spawn lock, so that a spawn under way has added its task;
+        not on rt-io, as in on_cancel(), which that spawn may wait for: its
+        task then finds the stop itself, as in _hold_as_is()."""
+        return contextlib.nullcontext() if on_rt_io() else self._spawn_lock
+
     def _cancel_as(self, cancel: Reach) -> None:
         """cancel(), for one that may be under way already: it reaches the
         tasks as it reached the scope."""
-        with self._spawn_lock:  # a spawn under way has added its task by now
+        with self._between_spawns():
             if not self._cancelled:
                 self._cancelled, self._first_cancel = True, cancel
+        if self._passes_on():
+            self._pass_on(cancel)
+        else:
+            self._cancel_all(cancel)
+
+    def _cancel_all(self, cancel: Reach, but: Container[int] = ()) -> None:
+        """Cancel every task as *cancel* reaches it, except those of the ids
+        *but* and what they own."""
+        tree = self._tree()
 
         def rest(reached: Set[int]) -> list[Step]:  # those the tree does not hold
             return [
                 functools.partial(task._cancel_as, cancel)
                 for task in reversed(self.tasks)
                 if task.id not in reached
+                and (tree is None or not tree.untold(task._t.held_by))
             ]
 
         # Through the tree: each task once, at its level, latest first
-        if (tree := self._tree()) is not None:
-            tree.cancel_scope(self, cancel, rest)
+        if tree is not None:
+            tree.cancel_scope(self, cancel, rest, but)
         else:
             run_each(rest(frozenset()))
 
@@ -356,7 +441,7 @@ class Scope(Branch[T], Generic[T]):
             BaseException: An interrupt a task's end function raised, once
                 every task is killed.
         """
-        with self._spawn_lock:
+        with self._between_spawns():
             self._cancelled = self._killed = True
 
         def rest(reached: Set[int]) -> list[Step]:  # as in cancel()
@@ -497,6 +582,28 @@ class Scope(Branch[T], Generic[T]):
         """A task's end hook: drop it; neither blocks nor raises."""
         with self._lock:
             self._live.pop(task.id, None)
+
+
+class MadeElsewhere(Scope[Any]):
+    """A Scope that a task run in another process made there, as this process
+    holds its tasks: in *outer*, and owned by *owner*, that task here."""
+
+    def __init__(
+        self,
+        outer: _Runtime | Scope[Any],
+        owner: _Task | None,
+        *,
+        name: str | None = None,
+        task_type: type[Task] = Task,
+    ) -> None:
+        """*owner*: None if this process has no such task."""
+        super().__init__(outer, name=name, task_type=task_type)
+        self._owned_by = None if owner is None else weakref.ref(owner)
+        self._owned = owner is not None
+
+    def _owner_task(self) -> _Task | None:
+        """Branch._owner_task()."""
+        return None if self._owned_by is None else self._owned_by()
 
 
 def _place_of(owner: object) -> tuple[Any, Scope[Any] | None]:

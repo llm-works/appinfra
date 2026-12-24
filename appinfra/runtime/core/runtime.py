@@ -35,10 +35,12 @@ from ..chan.stop import StopSignal
 from ..chan.waiter import check_off_io, on_io
 from ..config import DEFAULT_CONFIG, Config
 from ..errors import NotRunningError, RuntimeFailedError
-from ..scope import Scope
+from ..scope import MadeElsewhere, Scope
 from .args import _task_target
 from .base import _Runtime
 from .callables import _makes_coroutine
+from .cancel.node import was_reached
+from .cancel.reach import Reach
 from .child import _ChildRuntime, sched_refused
 from .cross import (
     JOIN,
@@ -382,7 +384,8 @@ class Runtime(_Runtime):
         by = process.id if asker is None else asker
         # Before its launch: a job placed in the child of such a Scope is held
         # there as it starts, at the latest once that child has asked TOLD
-        added = Added(task_id, by, name, kind, scope._in_scope().task_type)
+        view = scope._in_scope()
+        added = Added(task_id, by, name, kind, view.task_type, view.owner)
         adding = Adding(self._lg, crossings, added)
         try:
             task = hold()
@@ -440,7 +443,9 @@ class Runtime(_Runtime):
         scope = self._scope_of(asker, starter)
         if view is None:
             return scope
-        return _Mirror(self if scope is None else scope, view, process)
+        with self._lock:
+            owner = None if view.owner is None else self._tree.get(view.owner)
+        return _Mirror(self if scope is None else scope, view, process, owner)
 
     def _ask_join(self, process: _ProcessTask, data: bytes) -> None:
         """A child's Ask "join": hold the task it spawns itself, as Joined, in
@@ -573,22 +578,56 @@ def _check_may_roll_back() -> None:
     check_off_io("Runtime.start() with a spawner")
 
 
-class _Mirror(Scope[Any]):
+class _Mirror(MadeElsewhere):
     """A Scope made in a child, here: what a task spawned in it there is held
     in, and what that task spawns."""
 
     def __init__(
-        self, owner: Runtime | Scope, view: InScope, process: _ProcessTask
+        self,
+        outer: Runtime | Scope,
+        view: InScope,
+        process: _ProcessTask,
+        owner: _Task | None,
     ) -> None:
-        """*view* of the Scope, made in the child of *process*; *owner*'s, the
-        Scope its task is in or this runtime. TypeError if its class cannot be
-        imported here."""
-        super().__init__(owner, name=view.name, task_type=view.task_type.get())
+        """*view* of the Scope, made in the child of *process*; in *outer*, the
+        Scope its asker is in or this runtime. *owner*: the task of
+        InScope.owner, None if this runtime has none of its id. TypeError if
+        its class cannot be imported here."""
+        made = view.task_type.get()
+        super().__init__(outer, owner, name=view.name, task_type=made)
         self.maker, self.crossing = process.id, process.crossing
+        self._process = process
+        self._orders = view.orders
         # As the child has it: with no name, none of the scopes around it here
-        # has one for it either, as *owner* may be a scope it is not in there
+        # has one for it either, as *outer* may be a scope it is not in there
         makers = dict.fromkeys(mirror.maker for mirror in _mirrors(self))
         self._view = view._replace(made_in=tuple(makers))
+
+    def _passes_on(self) -> bool:
+        """Branch._passes_on(): as long as the child runs."""
+        return self._orders and not self._process.ended
+
+    def _pass_on(self, cancel: Reach) -> None:
+        """Branch._pass_on(): the child tells the tasks, while the task that
+        takes the cancel there runs; what it leaves is told here."""
+        by = self._reached()
+        tell = functools.partial(self._cancel_all, cancel)
+        if (tree := self._tree()) is not None and by is not None:
+            tree.once_ended(by, tell)
+        else:
+            tell()
+
+    def _told_there(self) -> bool:
+        """Branch._told_there()."""
+        return self._passes_on() and self._reached() is not None
+
+    def _reached(self) -> _Task | None:
+        """The task that took the cancel to the child, None if none did: the
+        owner, or if that has ended, or this runtime was never told of it, the
+        process task. A worker's is never reached, as only its jobs are."""
+        owner = self._owner_task()
+        by = self._process if owner is None else owner
+        return by if was_reached(by) else None
 
 
 def _mirrors(scope: Scope | None) -> Iterator[_Mirror]:

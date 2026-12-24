@@ -11,7 +11,7 @@ from __future__ import annotations
 import itertools
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, ClassVar, Generic, NamedTuple
 
 from typing_extensions import TypeVar
@@ -38,6 +38,7 @@ class Member:
     id: int
     name: str | None
     kind: TaskKind
+    ended: bool
 
     # Whether the runtime of another process kills it and loses it: a kill
     # here only has that one told
@@ -59,6 +60,11 @@ class Member:
         """In no tree yet, and reached by no cancel."""
         self.held_by = self.scopes = self.held_in = self.cancelled = None
         self.deadline, self.deadline_by = math.inf, None
+
+    def known_id(self) -> int:
+        """The id of its Task: for a Scheduler's job, where it runs, not the
+        one it is held by."""
+        return self.id
 
     def cancel_to_send(self) -> TimeoutContext | None:
         """The cancel that reached the task, as cancel() sends it to the
@@ -93,10 +99,35 @@ class Branch(Generic[H]):
     _node: Node[Any]
     # The runtime of its owner, which its tasks' own spawns go through
     _on: Any
+    # Whether its class says when each task is told of a cancel (Scope.on_cancel());
+    # in the main process, for one made in a child, also that of one around it there
+    _orders: bool = False
+    # Whether a task owns it itself, also once that one is gone
+    _owned: bool = False
+
+    def _passes_on(self) -> bool:
+        """Whether a cancel stops here now, for _pass_on(); a kill does not."""
+        return False
+
+    def _pass_on(self, cancel: Reach) -> None:
+        """Take *cancel* on to the tasks, as it is at them: off the runtime's
+        lock, each once the scope says so."""
+        raise NotImplementedError
+
+    def _told_there(self) -> bool:
+        """Whether another process, where it was made, has the cancel that came
+        and passes it on."""
+        return False
 
     def _spawn_on(self, on: Any, call: tuple[Any, ...]) -> H:
         """Have *on* spawn *call*, _spawn_for()'s arguments past its binding,
         and hold the task, which spawns through the scope."""
+        raise NotImplementedError
+
+    def _made_by(self, owner: Any) -> Branch[Any]:
+        """The scope that *owner*, one of its tasks, made in another process,
+        as this one holds it; the scope itself if *owner* owns that, or the
+        nearest around it a task owns."""
         raise NotImplementedError
 
     def _hold_spawned(self, admit: Callable[[], Any]) -> None:
@@ -117,6 +148,14 @@ class Branch(Generic[H]):
     def _outer(self) -> Branch | None:
         """The scope it is nested in, if any."""
         raise NotImplementedError
+
+    def _nearest_owned(self) -> Branch[Any]:
+        """The scope itself if a task owns it, else the nearest around it that
+        one owns; the outermost if none does."""
+        scope: Branch[Any] = self
+        while not scope._owned and (outer := scope._outer()) is not None:
+            scope = outer
+        return scope
 
     def _cancelled_with(self) -> Reach | None:
         """The first cancel to reach the scope, as its tasks get it: through
@@ -275,26 +314,36 @@ class Found(NamedTuple, Generic[M]):
         return [ctx for _, ctx in self.tasks]
 
 
-def find(nodes: Iterable[Node[M]], cancel: Reach) -> Found[M]:
+# The scopes a cancel stopped at, as each passes it on (Branch._passes_on()),
+# with the cancel there; None for a kill, which enters them
+Passing = dict[Branch[Any], Reach]
+
+
+def find(
+    nodes: Iterable[Node[M]], cancel: Reach, passing: Passing | None = None
+) -> Found[M]:
     """What *cancel* reaches beneath *nodes*, whose own tasks it is at: a level
     down under each task that owns the scope they are in, as a scope is no
-    level of its own. A node's tasks latest first."""
-    return _walk([(node, cancel) for node in nodes])
+    level of its own. A node's tasks latest first. What passes it on is added
+    to *passing*."""
+    return _walk([(node, cancel) for node in nodes], passing)
 
 
-def find_from(t: M, ctx: TimeoutContext) -> Found[M]:
+def find_from(t: M, ctx: TimeoutContext, passing: Passing | None = None) -> Found[M]:
     """What the cancel that reaches *t* as *ctx* does: *t* itself, first, and
-    what is beneath the scopes it owns."""
-    found: Found[M] = find(owned(t), Reach.beneath(ctx))
+    what is beneath the scopes it owns; *passing* as for find()."""
+    beneath = _into(t.scopes or (), Reach.beneath(ctx), passing)
+    found: Found[M] = _walk(list(beneath), passing)
     found.tasks.insert(0, (t, ctx))
     return found
 
 
-def find_joined(found: Found[M]) -> Found[M]:
+def find_joined(found: Found[M], passing: Passing | None = None) -> Found[M]:
     """What has joined since *found* was: the tasks and scopes now held by its
-    nodes and tasks, and what is beneath them."""
+    nodes and tasks, and what is beneath them; *passing* as for find()."""
     tasks = {t.id for t, _ in found.tasks}
     nodes = {node for node, _ in found.nodes}
+    nodes.update(scope._node for scope in passing or ())  # stopped at: not new
     pending: list[tuple[Node[M], Reach]] = []
     for node, at in found.nodes:
         new: Node[M] = Node(None)
@@ -305,14 +354,26 @@ def find_joined(found: Found[M]) -> Found[M]:
             pending.append((new, at))
     for t, ctx in found.tasks:
         if t.scopes:
-            beneath = Reach.beneath(ctx)
-            pending.extend((n, beneath) for n in owned(t) if n not in nodes)
-    return _walk(pending)
+            joined = [s for s in t.scopes if s._node not in nodes]
+            pending.extend(_into(joined, Reach.beneath(ctx), passing))
+    return _walk(pending, passing)
 
 
-def _walk(pending: list[tuple[Node[M], Reach]]) -> Found[M]:
+def _into(
+    scopes: Iterable[Branch[Any]], at: Reach, passing: Passing | None
+) -> Iterator[tuple[Node[Any], Reach]]:
+    """The nodes of *scopes* that a walk with the cancel *at* enters; a scope
+    that passes it on goes to *passing* instead, unless that is None."""
+    for scope in scopes:
+        if passing is not None and scope._passes_on():
+            passing.setdefault(scope, at)
+        else:
+            yield scope._node, at
+
+
+def _walk(pending: list[tuple[Node[M], Reach]], passing: Passing | None) -> Found[M]:
     """What is beneath the nodes *pending*, the cancel at each one's own
-    tasks with it."""
+    tasks with it; *passing* as for find()."""
     found: Found[M] = Found([], [])
     while pending:
         node, at = pending.pop()
@@ -323,16 +384,20 @@ def _walk(pending: list[tuple[Node[M], Reach]]) -> Found[M]:
             ctx = at.context(t)
             found.tasks.append((t, ctx))
             if t.scopes:
-                pending.extend((n, Reach.beneath(ctx)) for n in owned(t))
-        pending.extend((s._node, at) for s in node.scopes)
+                pending.extend(_into(t.scopes, Reach.beneath(ctx), passing))
+        pending.extend(_into(node.scopes, at, passing))
     return found
 
 
-def without(node: Node[M], t: M | None) -> Node[M]:
-    """A view of the runtime's *node* without its task *t*, for a walk that
-    reaches *t* apart: the same scopes and ended tasks; under the lock."""
+def without(node: Node[M], ids: Container[int]) -> Node[M]:
+    """A view of *node* without its running tasks of *ids*, for a walk that
+    reaches those apart: the same scopes and ended tasks; under the lock."""
     view: Node[M] = Node(None)
-    view.tasks = {i: each for i, each in node.tasks.items() if each is not t}
+    # Nor a job that runs here, where its Scope was made: held by an id of its
+    # own, next to the handle, which is told and has it stopped
+    view.tasks = {
+        i: t for i, t in node.tasks.items() if i not in ids and t.known_id() not in ids
+    }
     view.ended, view.scopes = node.ended, node.scopes
     return view
 
