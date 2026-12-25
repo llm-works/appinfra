@@ -68,6 +68,7 @@ ipc:
 # Subprocess Mode (non-blocking, IPC):
 #   server = (ServerBuilder(lg, "myapi")
 #       .with_config(ApiConfig(**config['api'], ipc=IPCConfig(**config['ipc'])))
+#       .uvicorn.with_config(UvicornConfig(**config['uvicorn'])).done()
 #       .subprocess.with_ipc().done()
 #       .build())
 #   server.start_subprocess()

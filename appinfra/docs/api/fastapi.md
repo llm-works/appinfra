@@ -554,7 +554,7 @@ server = (
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
     .with_timeout_keep_alive(30)
-    .with_timeout_graceful_shutdown(3)  # see Subprocess Shutdown
+    .with_timeout_graceful_shutdown(2)  # see Subprocess Shutdown
     .with_limit_concurrency(100)
     .with_limit_max_requests(1000)
     .with_backlog(4096)
@@ -615,7 +615,9 @@ handler can map it to another status such as 503.
 uvicorn waits for open requests before it runs the shutdown callbacks, by default without a limit:
 one client that stops reading holds it until `stop()` kills the subprocess, and the callbacks do not
 run. `UvicornConfig.timeout_graceful_shutdown`, uvicorn's own setting, limits that wait in seconds;
-set it below `stop()`'s `timeout`, with time left for the callbacks.
+set it below `stop()`'s `timeout`, with time left for the callbacks. A runtime shut down with the
+server still running gives the subprocess less, 2.9s by default: see
+[A cancel's timeout](runtime.md#a-cancels-timeout).
 
 ## IPCChannel
 

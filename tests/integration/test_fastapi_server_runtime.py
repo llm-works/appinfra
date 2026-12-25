@@ -199,6 +199,22 @@ class TestStop:
         assert not detail.alive
         assert detail.exitcode == -signal.SIGKILL
 
+    def test_a_stop_gives_its_own_timeout_not_the_runtimes(self) -> None:
+        """The runtime's stop_timeout would kill the child at once."""
+        rt = Runtime(Logger(NAME), local_config(stop_timeout=0.001))
+        rt.start()
+        try:
+            server = _build_server(rt).build()
+            server.start_subprocess()
+            process = server.process
+            assert process is not None
+
+            server.stop(timeout=DUE)
+
+            assert process.detail().exitcode == 0
+        finally:
+            rt.cancel(10.0).join()
+
     def test_a_blocking_start_returns_when_stopped_in_a_restart_delay(
         self, rt: Runtime
     ) -> None:

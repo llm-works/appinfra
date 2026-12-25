@@ -381,6 +381,22 @@ class TestServerSubprocessMode:
 
         assert services.method_calls[0] == call.cancel()
 
+    def test_a_start_waits_out_the_stop_that_ends_it(self, runtime_deps):
+        """Its own cleanup cancels the run too, with less time than stop()
+        gave it: the run has ended by then."""
+        server = _subprocess_server()
+        run, order = runtime_deps["run"], []
+        runtime_deps["services"].remove.side_effect = lambda _name, timeout: (
+            order.append("removed")
+        )
+        run.wait_ready.side_effect = lambda *_, **__: server.stop(timeout=60.0)
+        run.join.side_effect = lambda *_, **__: order.append("joined")
+
+        with pytest.raises(StartError, match="stopped while starting"):
+            server.start_subprocess()
+
+        assert order == ["removed", "joined", "removed"]
+
     def test_stop_stops_the_services_and_its_own_runtime(self, runtime_deps):
         """Its own runtime gets what is left of the timeout: the run's stop
         took 2 of its 3 seconds."""

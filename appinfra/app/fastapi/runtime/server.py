@@ -337,6 +337,7 @@ class Server:
                 self._end_run(start, run)
             self._raise_start_error(e, name)
         if self._stop_asked:  # in its startup: ready all the same, then stopped
+            run.join(stop=_current_stop())  # by stop()'s timeout, not the cleanup's
             self._end_run(start, run)
             raise StartError(f"{name}: stopped while starting")
         follow = f"{name}-runs"
