@@ -345,7 +345,8 @@ class TestInbox:
                 key, _ = inbox.recv(timeout=DUE)
                 gone = inbox.gone(key)
                 assert inbox.reply(key, "first", final=False)
-                assert next(resp.iter_content(chunk_size=None)) == b"first"
+                chunks = resp.iter_content(chunk_size=None)  # disconnects if dropped
+                assert next(chunks) == b"first"
                 assert not gone.is_set()
             assert gone.wait(DUE)
             asking.start()
