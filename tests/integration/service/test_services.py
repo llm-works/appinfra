@@ -7,7 +7,6 @@ manager owns, and its stop."""
 from __future__ import annotations
 
 import asyncio
-import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -15,20 +14,23 @@ import pytest
 
 from appinfra.log import Logger
 from appinfra.runtime import (
+    After,
     Chan,
     Pool,
     ProcessExitError,
+    Promise,
     Runtime,
     Scheduler,
     SchedulerPolicy,
     Scope,
+    Spawner,
     StoppedError,
-    StopSignal,
     Target,
     TaskKind,
     TaskState,
 )
 from appinfra.runtime import Config as RuntimeConfig
+from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.service import (
     Config,
     DuplicateServiceError,
@@ -38,7 +40,6 @@ from appinfra.service import (
 from appinfra.service.messages import READY
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, LetsGo, Probe, SlowFinalize, Stubborn, Tier
-from tests.helpers.wait import wait_until
 
 
 def workers(rt: Runtime) -> Scheduler:
@@ -271,17 +272,19 @@ def test_a_service_is_awaited_ready_in_a_coroutine(
         asyncio.run(failed.await_ready())
 
 
-def test_a_pool_the_services_is_started_on_bounds_its_services_too(lg: Logger) -> None:
+@pytest.mark.parametrize("limit", [1, 3])
+def test_a_pool_of_n_runs_n_services(lg: Logger, limit: int) -> None:
+    """Their manager takes none of its slots."""
     with Runtime(lg) as rt:
         config = Config(target=Target.LOCAL)
-        services = Services.start(Pool(rt, 3), config, scope=Scope(rt))
+        services = Services.start(Pool(rt, limit), config, scope=Scope(rt))
         steps: Chan[str] = Chan(None)
-        tasks = [services.spawn(Tier(lg, f"s{n}", steps)) for n in range(3)]
-        tasks[0].wait_ready(DUE)
-        tasks[1].wait_ready(DUE)
-        assert tasks[2].state is TaskState.PENDING  # the manager holds a slot
+        tasks = [services.spawn(Tier(lg, f"s{n}", steps)) for n in range(limit + 1)]
+        for task in tasks[:limit]:
+            task.wait_ready(DUE)
+        assert tasks[limit].state is TaskState.PENDING
         tasks[0].cancel()
-        tasks[2].wait_ready(DUE)
+        tasks[limit].wait_ready(DUE)
         assert services.cancel().join(DUE)
 
 
@@ -290,7 +293,7 @@ def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
     with Runtime(lg) as rt:
         scope = Scope(rt)
         config = Config(target=Target.LOCAL)
-        services = Services.start(Pool(rt, 2), config, scope=scope)
+        services = Services.start(Pool(rt, 1), config, scope=scope)
         service = services.spawn(Tier(lg, "svc", Chan[str](None)))
         service.wait_ready(DUE)
         assert services in scope.tasks
@@ -299,10 +302,8 @@ def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
 
 
 def test_a_start_on_a_spawner_that_owns_nothing_needs_a_scope(rt: Runtime) -> None:
-    pool = Pool(rt, 1)
     with pytest.raises(TypeError, match="needs scope="):
-        Services.start(pool, Config(target=Target.LOCAL))
-    assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+        Services.start(Pool(rt, 1), Config(target=Target.LOCAL))
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["alone", "as scope= too"])
@@ -316,10 +317,9 @@ def test_a_start_on_a_scope_is_refused(rt: Runtime, given: bool) -> None:
 
 @pytest.mark.parametrize("make", [lambda rt: rt, lambda rt: "x"], ids=["rt", "str"])
 def test_a_start_takes_no_other_thing_for_a_scope(rt: Runtime, make: Any) -> None:
-    pool = Pool(rt, 1)
+    config = Config(target=Target.LOCAL)
     with pytest.raises(TypeError, match="scope must be a Scope"):
-        Services.start(pool, Config(target=Target.LOCAL), scope=make(rt))
-    assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+        Services.start(Pool(rt, 1), config, scope=make(rt))
 
 
 def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
@@ -333,89 +333,55 @@ def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
         asyncio.run(start())
 
 
-def test_a_start_its_spawner_holds_back_returns_once_the_manager_runs(
-    lg: Logger,
+@pytest.mark.parametrize("gate", ["pool", "after"])
+def test_a_spawner_that_holds_the_services_back_does_not_hold_their_start(
+    lg: Logger, gate: str
 ) -> None:
-    held = threading.Event()
-    steps: Chan[str] = Chan(None)
+    free: Promise[None] = Promise()
     with Runtime(lg) as rt:
-        pool = Pool(rt, 2)  # the manager's slot, and its service's
-        holders = [pool.spawn(held.wait) for _ in range(2)]  # set in the finally below
-        started: Chan[Services] = Chan(1)
+        spawner: Spawner = After(rt, free) if gate == "after" else Pool(rt, 1)
+        if gate == "pool":
+            spawner.spawn(free.wait, DUE)  # holds its one slot
         config = Config(target=Target.LOCAL)
-        starter = threading.Thread(
-            target=lambda: started.send(
-                Services.start(pool, config, scope=Scope(rt), timeout=DUE)
-            )
-        )
-        starter.start()
-        try:
-            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
-            with pytest.raises(TimeoutError):
-                started.recv(timeout=0)  # start() waits for its manager
-        finally:
-            held.set()
-        services = started.recv(timeout=DUE)
-        starter.join(DUE)
-        assert not starter.is_alive()
-        assert all(holder.join(DUE) for holder in holders)
-        services.spawn(Tier(lg, "svc", steps)).wait_ready(DUE)
+        services = Services.start(spawner, config, scope=Scope(rt))
+        service = services.spawn(Tier(lg, "svc", Chan[str](None)))
+        # Answered by the manager: it runs, and has let the service go
+        assert services.current("svc", timeout=DUE) == service
+        assert service.state is TaskState.PENDING
+        free.settle(None)
+        service.wait_ready(DUE)
         assert services.cancel().join(DUE)
 
 
-@pytest.mark.parametrize("given_up", ["timeout", "stop"])
-def test_a_start_its_spawner_cannot_run_gives_up(lg: Logger, given_up: str) -> None:
-    """Its manager is cancelled, not left pending for the slot."""
-    held = threading.Event()
-    with Runtime(lg) as rt:
-        pool, scope = Pool(rt, 1), Scope(rt)
-        config = Config(target=Target.LOCAL)
-        holder = pool.spawn(held.wait, DUE)
-        try:
-            if given_up == "timeout":
-                # The slot is held, so the manager cannot run: no wait needed
-                with pytest.raises(TimeoutError):
-                    Services.start(pool, config, scope=scope, timeout=0)
-            else:
-                stop = StopSignal()
-                stop.set()
-                with pytest.raises(StoppedError):
-                    Services.start(pool, config, scope=scope, stop=stop)
-        finally:
-            held.set()
-        assert holder.join(DUE)
-        assert pool.spawn(int).join(DUE)  # the slot is free: no manager took it
+def test_a_start_whose_manager_ends_before_it_ran_raises(
+    lg: Logger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = _ThreadTask.launch
 
-
-def test_a_start_whose_manager_ends_before_it_ran_raises(lg: Logger) -> None:
-    held = threading.Event()
-    raised: Chan[BaseException | None] = Chan(1)
-
-    def start(pool: Pool, scope: Scope) -> None:
-        config = Config(target=Target.LOCAL)
-        try:
-            Services.start(pool, config, scope=scope, timeout=DUE)
-        except BaseException as e:
-            raised.send(e)
-        else:
-            raised.send(None)
+    def stopped_first(task: _ThreadTask) -> None:
+        task.cancel()  # ahead of its thread, as a cancel of the runtime may come
+        launch(task)
 
     with Runtime(lg) as rt:
-        pool = Pool(rt, 1)
-        holder = pool.spawn(held.wait)
-        starter = threading.Thread(target=start, args=(pool, Scope(rt)))
-        starter.start()
-        try:
-            assert wait_until(lambda: len(pool._pending) == 1, DUE)  # Private: queued
-            rt.cancel()  # the manager, pending, ends without its call
-            error = raised.recv(timeout=DUE)
-        finally:
-            held.set()
-            starter.join(DUE)
-        assert not starter.is_alive()
-        assert holder.join(DUE)
-    assert isinstance(error, RuntimeError)
-    assert "the Services ended before it started" in str(error)
+        monkeypatch.setattr(_ThreadTask, "launch", stopped_first)  # Private
+        with pytest.raises(RuntimeError, match="the Services ended before it started"):
+            Services.start(rt, Config(target=Target.LOCAL))
+
+
+def test_an_interrupted_start_leaves_no_manager(
+    lg: Logger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C in its wait: the caller has no handle to stop the manager with."""
+
+    def interrupted(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    with Runtime(lg) as rt:
+        scope = Scope(rt)
+        monkeypatch.setattr("appinfra.service.services.select", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            Services.start(rt, Config(target=Target.LOCAL), scope=scope)
+        assert scope.join(DUE)
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(

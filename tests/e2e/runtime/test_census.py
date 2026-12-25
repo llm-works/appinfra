@@ -122,6 +122,64 @@ KINDS = {
 }
 
 
+@dataclass(frozen=True)
+class Adds:
+    """What a unit of a kind adds to what a Scheduler's worker runs."""
+
+    thread: tuple[str, ...] = ()
+    coroutine: tuple[str, ...] = ()
+    # The coroutines it ends: those of an idle runner's wait for a job
+    ends: tuple[str, ...] = ()
+    tasks: int = 1
+
+    def times(self, units: int) -> dict[str, Any]:
+        """What *units* add, as _added() gives it."""
+        coroutines = Counter(self.coroutine)
+        coroutines.subtract(self.ends)
+        return {
+            "threads": {name: n * units for name, n in Counter(self.thread).items()},
+            "coroutines": {name: n * units for name, n in coroutines.items()},
+            "tasks": self.tasks * units,
+        }
+
+
+# A worker's own coroutines for each job: one that runs it, and its wait for
+# the job's task to end. A runner, which waits for a job before, or a follower
+# of a job on the sync lane makes them
+RUN = ("_run_job", "_outcome_of", "Ending.await_", "Ending._until_ended", "_until")
+FOLLOWED = ("_SyncJobs._follow", *RUN)
+RUNNER_WAIT = ("_ChanProxy.arecv", "Endpoint.acall", "apark")
+
+# Counted in the worker they run in: besides RUN or FOLLOWED, what the same
+# units of KINDS run on the runtime's own loop, and the same threads
+WORKER_KINDS = {
+    "worker-async-task": Adds(
+        coroutine=("parked_async", "Event.wait", *RUN), ends=RUNNER_WAIT
+    ),
+    "worker-held-call": Adds(
+        thread=(CALL,), coroutine=("in_held_call", "_to_end", *FOLLOWED), tasks=2
+    ),
+    "worker-async-service": Adds(
+        coroutine=("run", "Logging.run", "Event.wait", *RUN), ends=RUNNER_WAIT
+    ),
+    "worker-sync-service": Adds(
+        thread=(CALL,),
+        coroutine=("run_on_sync_lane", "run", "_to_end", *FOLLOWED),
+        tasks=2,
+    ),
+}
+
+
+def _added(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """What snapshot *after* has beyond *before*; less, where negative."""
+    found: dict[str, Any] = {"tasks": after["tasks"] - before["tasks"]}
+    for key in ("threads", "coroutines"):
+        more = Counter(after[key])
+        more.subtract(before[key])
+        found[key] = {name: n for name, n in more.items() if n}
+    return found
+
+
 def census(kind: str, first: int, more: int) -> dict[str, Any]:
     """Run the census of *kind* as a process of its own; what it printed."""
     command = [sys.executable, "-m", "tests.e2e.runtime.census", kind]
@@ -159,3 +217,14 @@ def test_units_run_what_each_runs_and_no_more(kind: str) -> None:
     # on, which stay a while for the next call
     assert stopped["threads"].pop(CALL, 0) <= first + more
     assert stopped == runs.at(0)
+
+
+@pytest.mark.parametrize("kind", WORKER_KINDS)
+def test_units_on_a_scheduler_add_what_each_runs_to_their_worker(kind: str) -> None:
+    adds, units = WORKER_KINDS[kind], 100
+    none, at_first, at_both, stopped = census(kind, units, units)["snapshots"]
+    assert _added(none, at_first) == adds.times(units)
+    assert _added(none, at_both) == adds.times(2 * units)
+    # Stopped, they leave the threads of their plain calls alone, as in KINDS
+    assert stopped["threads"].pop(CALL, 0) <= 2 * units
+    assert _added(none, stopped) == Adds(tasks=0).times(0)

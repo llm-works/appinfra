@@ -158,7 +158,8 @@ For API stability guarantees and deprecation policy, see
   `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop, the
   runtime's `stop_timeout` (5 s) if none is given. At 5 s, the first to stop in a chain of three
   has 1.0 s, where the former `Manager` gave each service 5 s: a longer drain needs a longer one.
-  `Services.start()` returns once its task runs; `timeout` and `stop` bound that wait.
+  `Services.start()` returns once its task runs. The spawner it is given spawns the services
+  alone: a `Pool` of N runs N of them.
 - `Runtime.join()` closes the runtime once its tasks have ended, in stages of 200 ms and what those
   before left: its spawner with the workers, which `cancel()` leaves running until then (one that
   takes over 150 ms to exit is killed), the ends still on their way, the event loop, the I/O and the
