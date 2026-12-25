@@ -22,6 +22,7 @@ from ....runtime import (
     Target,
     Task,
     TaskProcess,
+    TaskState,
     this_task,
 )
 from ....runtime.core.task import _current_stop
@@ -242,7 +243,7 @@ class Server:
         except BaseException as e:  # Ctrl-C included; a runtime of its own stops too
             self._stop_after_failure(e)
             raise
-        self.stop()
+        self._clean_up()
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
@@ -306,13 +307,22 @@ class Server:
         runtime of its own replaces an Exception, as Runtime.__exit__ does,
         not an interrupt."""
         try:
-            self.stop()
+            self._clean_up()
         except TimeoutError as e:  # a child that outlived its kill
             self._lg.warning("subprocess did not stop", extra={"exception": e})
         except RuntimeFailedError as e:
             if isinstance(exc, Exception):
                 raise
             self._lg.warning("server runtime failed", extra={"exception": e})
+
+    def _clean_up(self) -> None:
+        """stop(), but a run being stopped already keeps the time it was given."""
+        run = self._run
+        if run is not None and (self._stop_asked or run.state is TaskState.STOPPING):
+            # stop() would cancel it again, and the earlier deadline wins. Not
+            # given the caller's stop: start() would end before the run does
+            run.join()
+        self.stop()
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
@@ -484,8 +494,9 @@ def _left(deadline: float) -> float:
 
 
 def _end(task: Task, timeout: float) -> None:
-    """Stop *task*, killed past *timeout*; TimeoutError if it outlives that."""
-    if not task.cancel().join(timeout):
+    """Wait for *task*, cancelled already, to end, killed past *timeout*;
+    TimeoutError if it outlives that."""
+    if not task.join(timeout):
         task.kill().join()  # it ends, or is lost after the runtime's kill_timeout
     if task.lost:
         raise TimeoutError(f"{task.name}: still running after its kill")

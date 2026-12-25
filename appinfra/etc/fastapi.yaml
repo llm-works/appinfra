@@ -37,6 +37,7 @@ uvicorn:
   log_level: "warning"         # Uvicorn log level: debug, info, warning, error, critical
   access_log: false            # Enable HTTP access logging (increases verbosity)
   timeout_keep_alive: 5        # Keep-alive timeout in seconds
+  timeout_graceful_shutdown: null  # Seconds to wait for open requests at shutdown (null = no limit)
   backlog: 2048                # Socket connection backlog size
   limit_concurrency: null      # Max concurrent connections (null = unlimited)
   limit_max_requests: null     # Max requests per worker before restart (null = unlimited)
@@ -67,6 +68,7 @@ ipc:
 # Subprocess Mode (non-blocking, IPC):
 #   server = (ServerBuilder(lg, "myapi")
 #       .with_config(ApiConfig(**config['api'], ipc=IPCConfig(**config['ipc'])))
+#       .uvicorn.with_config(UvicornConfig(**config['uvicorn'])).done()
 #       .subprocess.with_ipc().done()
 #       .build())
 #   server.start_subprocess()

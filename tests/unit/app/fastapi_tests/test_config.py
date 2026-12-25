@@ -47,6 +47,10 @@ class TestUvicornConfig:
         assert config.ssl_keyfile == "/path/to/key.pem"
         assert config.ssl_certfile == "/path/to/cert.pem"
 
+    def test_positional_arguments_keep_their_order(self):
+        """A new setting goes last: before others, it would take their values."""
+        assert UvicornConfig(1, 5, 100).limit_concurrency == 100
+
     def test_to_uvicorn_kwargs_minimal(self):
         """Test kwargs generation with defaults."""
         config = UvicornConfig()
@@ -57,6 +61,7 @@ class TestUvicornConfig:
         assert kwargs["backlog"] == 2048
         assert kwargs["log_level"] == "warning"
         assert kwargs["access_log"] is False
+        assert "timeout_graceful_shutdown" not in kwargs  # None excluded
         assert "limit_concurrency" not in kwargs  # None excluded
         assert "limit_max_requests" not in kwargs  # None excluded
         assert "ssl_keyfile" not in kwargs  # None excluded
@@ -66,6 +71,7 @@ class TestUvicornConfig:
         config = UvicornConfig(
             workers=4,
             timeout_keep_alive=30,
+            timeout_graceful_shutdown=0,
             limit_concurrency=100,
             limit_max_requests=1000,
             log_level="info",
@@ -77,6 +83,7 @@ class TestUvicornConfig:
 
         assert kwargs["workers"] == 4
         assert kwargs["timeout_keep_alive"] == 30
+        assert kwargs["timeout_graceful_shutdown"] == 0  # not taken as unset
         assert kwargs["limit_concurrency"] == 100
         assert kwargs["limit_max_requests"] == 1000
         assert kwargs["log_level"] == "info"

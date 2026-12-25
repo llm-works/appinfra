@@ -20,6 +20,7 @@ class UvicornConfig:
     access_log: bool = False
     ssl_keyfile: str | None = None
     ssl_certfile: str | None = None
+    timeout_graceful_shutdown: int | None = None
 
     def to_uvicorn_kwargs(self) -> dict[str, Any]:
         """uvicorn.run()'s keywords; unset ones left to uvicorn's defaults."""
@@ -30,6 +31,9 @@ class UvicornConfig:
             "log_level": self.log_level,
             "access_log": self.access_log,
         }
+
+        if self.timeout_graceful_shutdown is not None:
+            kwargs["timeout_graceful_shutdown"] = self.timeout_graceful_shutdown
 
         if self.limit_concurrency is not None:
             kwargs["limit_concurrency"] = self.limit_concurrency
