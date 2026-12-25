@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -121,18 +122,17 @@ def test_reports_against_the_configured_index(
     if target == "deps.deep":
         # a top-level line shows the project's own range; the flat list combines it
         # with every installed requirer's, which depends on this environment
-        assert cols["packaging"][1:3] == ["22", "27"]
+        assert cols["packaging"][1:3] == ["22", "<27"]
         assert cols["pyyaml"][1:3] == ["6", ""]
 
     installed = metadata.version("packaging")
     majors = 99 - int(installed.split(".")[0])  # plain text carries the distance
-    # CI gets the installed version within the cap; 99.0 needs a wider range
-    assert cols["packaging"][3:] == [
-        installed,
-        "✓",
-        "99.0",
-        f"capped ({majors} majors)",
-    ]
+    # CI gets the installed version within the cap; 99.0 needs a wider range. Who else
+    # caps packaging, and so is named, depends on this environment
+    assert cols["packaging"][3:6] == [installed, "✓", "99.0"]
+    assert re.fullmatch(
+        rf"capped( by .*fixture-proj.*)? \({majors} majors\)", cols["packaging"][6]
+    )
     installed_yaml = metadata.version("pyyaml")
     minors = 99 - int(installed_yaml.split(".")[1])
     # CI would install 6.99, which is newer than the local copy
