@@ -179,8 +179,8 @@ if __name__ == "__main__":
   kills a child that does not comply, but a parent that was killed cannot: a child that does not
   look at its stop, or waits on a `Chan` of its own without `stop=`, outlives it
 - a child that exits without an outcome (killed, crashed, `os._exit()`) fails the task with
-  `ProcessExitError`, whose `exitcode` is negative for the signal that ended it; a task stopped
-  that way raises `StoppedError` instead
+  `ProcessExitError`, whose `exitcode` is negative for the signal that ended it (rarely lost: see
+  [Known Issues](#known-issues)); a task stopped that way raises `StoppedError` instead
 - a cancel kills a child still running after its timeout; `t.kill()` kills one task's, now or
   once it has started
 - a queue, event or value shared with the child comes from `rt.process_context`, or
@@ -2254,6 +2254,11 @@ turns on the scheduler's decisions alone.
   closed as it is collected, takes the lock of what it waited on, on whichever thread collects it:
   one that holds that lock at that moment, for the microseconds of a queue operation, blocks for
   good. Cancel a loop's tasks before dropping it, as `asyncio.run()` and the runtime's own loops do
+- **Rarely, the exit code of a crashed child is lost.** `ProcessExitError` and
+  `t.process.detail()` then give 255, or `None` with the `spawn` start method; the task fails all
+  the same. It takes a child that dies as another one starts: `multiprocessing` checks every child
+  as it starts one, and a code can be read only once. With 32 children crashing at once, over and
+  over, it was about 1% of them. So a 255 among many -9s is most likely a -9 too
 
 ## See Also
 
