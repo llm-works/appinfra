@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -14,7 +15,7 @@ import pytest
 
 from appinfra.app import App, AppBuilder
 from appinfra.app.tools.base import Tool, ToolConfig
-from appinfra.runtime import NotRunningError, Runtime, Target
+from appinfra.runtime import Chan, NotRunningError, Runtime, Target
 from appinfra.service import Service
 
 DUE = 30.0
@@ -117,6 +118,41 @@ def test_the_runtime_is_the_configs_entry(builder: AppBuilder) -> None:
     )
     assert app.main() == 0
     assert seen == [7.0]
+
+
+class Here(Service):
+    """Says which process it runs in; names no target of its own."""
+
+    name = "here"
+
+    def __init__(self, pids: Chan[int]) -> None:
+        self._pids = pids
+
+    def run(self) -> None:
+        """Send the process's id."""
+        self._pids.send(os.getpid())
+
+
+@pytest.mark.parametrize("target", ["local", "sched"])
+def test_a_service_runs_where_the_runtimes_config_says(
+    builder: AppBuilder, target: str
+) -> None:
+    """One that names no target, by the runtime's default_target."""
+    pids: Chan[int] = Chan(None)
+    seen: list[int] = []
+    app = (
+        builder.config.with_value("runtime.default.default_target", target)
+        .done()
+        .runtime()
+        .with_service(Here(pids))
+        .done()
+        .tools.with_tool(Calls(lambda app: seen.append(pids.recv(timeout=DUE))))
+        .with_main("calls")
+        .done()
+        .build()
+    )
+    assert app.main() == 0
+    assert (seen == [os.getpid()]) is (target == "local")
 
 
 def test_an_app_without_a_runtime_does_not_import_it() -> None:

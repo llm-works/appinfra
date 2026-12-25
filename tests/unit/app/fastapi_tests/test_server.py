@@ -207,12 +207,8 @@ class TestServerSubprocessMode:
         assert runtime_deps["services_cls"].start.call_args.args[0] is runtime
 
     def test_each_run_has_the_configured_start_timeout(self, runtime_deps):
-        from appinfra.service import Config as ServicesConfig
-
         _subprocess_server(ApiConfig(start_timeout=7.0)).start_subprocess()
 
-        services_config = runtime_deps["services_cls"].start.call_args.args[1]
-        assert services_config == ServicesConfig()
         assert runtime_deps["run"].wait_ready.call_args.args == (7.0,)
 
     def test_start_subprocess_runs_on_a_given_runtime(self, runtime_deps):

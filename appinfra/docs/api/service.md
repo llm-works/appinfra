@@ -19,8 +19,9 @@ order, watched until ready, and stopped in reverse order within a time bound.
 - **An ordered, bounded stop**: `Services.cancel()`, or a stop of the runtime, stops every
   service, each once the services depending on it have ended; the runtime kills one that has not
   ended within its share of the cancel's timeout
-- **Where services run**: in a worker of a `Scheduler` by default, in the caller's process with
-  `Target.LOCAL`, or in a process of its own with `Target.ISOLATED`
+- **Where services run**: where the runtime's `default_target` says, or as the service names it:
+  in the caller's process with `Target.LOCAL`, in a worker of a `Scheduler` with `Target.SCHED`,
+  or in a process of its own with `Target.ISOLATED`
 - **Restarts**: a service spawned with a `RestartPolicy` runs again after its run ends
 
 ## Quick Start
@@ -29,8 +30,8 @@ order, watched until ready, and stopped in reverse order within a time bound.
 import asyncio
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime, Target
-from appinfra.service import AsyncService, Config, Service, Services
+from appinfra.runtime import Runtime
+from appinfra.service import AsyncService, Service, Services
 
 
 class Db(AsyncService):
@@ -65,7 +66,7 @@ class Api(Service):
 
 lg = Logger(name="app")
 with Runtime(lg) as rt:
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     api = services.spawn(Api(lg))  # held until db is ready
     services.spawn(Db(lg))
     api.wait_ready(5.0)
@@ -74,11 +75,11 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, config, *, scope=None)` starts the manager task and returns it once it
+`Services.start(spawner, *, scope=None)` starts the manager task and returns it once it
 runs: a `Services`, which is a `Task`. It belongs to `spawner`, a `Runtime` or a task's
 `this_task()`, or to `scope`, a [`Scope`](runtime.md#scope), and is cancelled with it. Another
 spawner owns nothing: with one, `scope` is required, as in
-`Services.start(Pool(rt, 8), config, scope=Scope(rt))`, or `start()` raises `TypeError`.
+`Services.start(Pool(rt, 8), scope=Scope(rt))`, or `start()` raises `TypeError`.
 
 `spawner` spawns the services, their restarts included, and not the manager: a
 [`Pool`](runtime.md#pool) of N runs N services at once, the others pending until a slot frees, and
@@ -86,10 +87,10 @@ an [`After`](runtime.md#after) holds them all until its promise is settled; if t
 ends stopped without running, and is not restarted. A service waiting for those in its
 `depends_on` takes no slot meanwhile.
 
-The manager runs in the caller's process; its services run where `spawn()` or `config.target`
-says (see [Where services run](#where-services-run)). `start()` waits for the manager's thread to
-run, so it is not for an event loop's thread: there it raises `RuntimeError`, as it does if the
-task ended before it ran.
+The manager runs in the caller's process; its services run where `spawn()`, their class or the
+runtime says (see [Where services run](#where-services-run)). `start()` waits for the manager's
+thread to run, so it is not for an event loop's thread: there it raises `RuntimeError`, as it
+does if the task ended before it ran.
 
 `services.spawn(service, target=..., restart=...)` returns the `ServiceTask` of the service's
 first run at once, before the service is ready, and before it starts. In place of a service it
@@ -327,8 +328,9 @@ that for jobs that fail, run out of time and are lost.
 ## Where services run
 
 `services.spawn(service, target=...)` places a service. Without it, the service class's
-`default_target` attribute does, if set, and else `config.target`, which places every service of
-a `Services` that names none:
+`default_target` attribute does, if set. A service that names none runs where any task of the
+runtime does, by the runtime's `default_target` (see its
+[Configuration](runtime.md#configuration)):
 
 ```python
 services.spawn(Indexer(lg), target=Target.ISOLATED)
@@ -336,7 +338,7 @@ services.spawn(Indexer(lg), target=Target.ISOLATED)
 
 | `Target` | A service runs |
 |----------|----------------|
-| `SCHED` (default) | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
+| `SCHED` | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
 | `ISOLATED` | in a child process of its own, which ends with it: a `Service` on its main thread, where it can install signal handlers |
 
@@ -420,13 +422,10 @@ none is left, they fail with `DependencyError`, caused by the last run's error i
 
 ## Configuration
 
-`Config` is a frozen dataclass:
-
-| Field | Default | Meaning |
-|-------|---------|---------|
-| `target` | `Target.SCHED` | where a service runs when neither `spawn()` nor its class names a target (see [Where services run](#where-services-run)) |
-
-A stop has no timeout of its own: it is the cancel's (see [Stopping](#stopping)).
+A `Services` has no configuration of its own. The [runtime's](runtime.md#configuration) applies:
+its `default_target` places the services that name no target (see
+[Where services run](#where-services-run)), and its `stop_timeout` bounds a stop given no timeout
+(see [Stopping](#stopping)).
 
 ## Errors
 

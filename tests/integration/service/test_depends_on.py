@@ -21,8 +21,8 @@ from appinfra.runtime import (
     Target,
     TaskKind,
 )
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import (
-    Config,
     DependencyCycleError,
     DependencyError,
     NotReadyError,
@@ -61,7 +61,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
 @pytest.fixture
 def local(rt: Runtime) -> Iterator[Services]:
     """Services on threads: a service waiting for another holds no worker."""
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     yield services
     assert services.cancel().join(DUE)
 
@@ -85,10 +85,10 @@ def test_each_starts_once_those_it_depends_on_are_ready_and_stops_before_them(
 def test_in_other_processes_readiness_is_told_across(
     rt: Runtime, lg: Logger, kind: type[Tier] | type[AsyncTier], target: Target
 ) -> None:
-    services = Services.start(rt, Config(target=target))
+    services = Services.start(rt)
     steps: Chan[str] = Chan(None)
-    api = services.spawn(kind(lg, "api", steps, depends_on=("db",)))
-    services.spawn(kind(lg, "db", steps))
+    api = services.spawn(kind(lg, "api", steps, depends_on=("db",)), target=target)
+    services.spawn(kind(lg, "db", steps), target=target)
     api.wait_ready(DUE)
     assert recv_all(steps, 4)[0] == "db setup"
     assert services.cancel().join(DUE)
@@ -98,8 +98,9 @@ def test_in_other_processes_readiness_is_told_across(
 def test_services_waiting_for_one_take_no_place(lg: Logger) -> None:
     """Room for one in all: a dependent, spawned first, would take it. Let go
     once that is ready, each is past the limit."""
-    with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config())
+    config = RuntimeConfig(default_target=Target.SCHED)
+    with Runtime(lg, config, spawner=one_worker) as rt:
+        services = Services.start(rt)
         steps: Chan[str] = Chan(None)
         waiting = [
             services.spawn(Tier(lg, f"api{n}", steps, depends_on=("db",)))

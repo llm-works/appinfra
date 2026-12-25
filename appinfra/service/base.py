@@ -26,7 +26,7 @@ class Service(ABC):
     """Names of the services it starts after, once ready, and is stopped before."""
 
     default_target: Target | None = None
-    """Where its runs go when spawn() names none; None: Config.target."""
+    """Where its runs go when spawn() names none; None: the runtime's default."""
 
     restart_policy: RestartPolicy | None = None
     """Its restart policy when spawn() is given none; None: no restarts."""

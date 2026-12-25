@@ -46,7 +46,6 @@ from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.runtime import Runtime, Scheduler, SchedulerPolicy, Target, this_task
 from appinfra.service import AsyncService, ScheduledService, Service, Services
-from appinfra.service import Config as ServicesConfig
 
 
 class Worker(Service):
@@ -193,15 +192,15 @@ def main() -> int:
     args = _parse()
     lg = LoggerFactory.create_root(LogConfig.from_params(level=args.log_level))
     # Room for web's drain: the first to stop, it has 4.2 s of these, and those
-    # it depends on the rest
-    config = RuntimeConfig(stop_timeout=15.0)
+    # it depends on the rest. indexer names no target: it runs where this says
+    config = RuntimeConfig(stop_timeout=15.0, default_target=Target.SCHED)
     if args.auto is not None:
         _interrupt_later(args.auto, args.twice)
     else:
         print("Press Ctrl-C at any time; press it again while the services stop.")
     try:
         with Runtime(lg, config, spawner=_scheduler) as rt:
-            services = Services.start(rt, ServicesConfig())
+            services = Services.start(rt)
             services.spawn(Worker("db", Target.ISOLATED))
             services.spawn(Cache())
             services.spawn(Indexer())

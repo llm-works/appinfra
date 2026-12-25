@@ -360,7 +360,8 @@ app = (
 
 - `runtime(name="default")` names the runtime's entry in the config's
   [`runtime:` section](runtime.md#configuration); without one it runs on the defaults.
-- `with_service(service)` takes a service, or a function that makes one from the app's config.
+- `with_service(service)` takes a service, or a function that makes one from the app's config. A
+  service whose class names no target runs by the entry's `default_target`, by default in a worker.
 - The runtime starts before the tool runs, its services with it. The app does not wait for them:
   a tool that needs one calls `self.app.services.wait_ready("my-service")`.
 - `app.runtime` and `app.services` are the running `Runtime` and `Services`, for a tool to spawn

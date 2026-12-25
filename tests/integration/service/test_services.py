@@ -33,7 +33,6 @@ from appinfra.runtime import (
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.service import (
-    Config,
     DuplicateServiceError,
     NotReadyError,
     Services,
@@ -54,6 +53,11 @@ def one_worker(rt: Runtime) -> Scheduler:
     return Scheduler(rt, policy, kind=TaskKind.PROCESS)
 
 
+def in_workers(**fields: Any) -> RuntimeConfig:
+    """A runtime's config whose tasks run in its spawner's workers."""
+    return RuntimeConfig(default_target=Target.SCHED, **fields)
+
+
 def recv_all(steps: Chan[str], count: int) -> list[str]:
     return [steps.recv(timeout=DUE) for _ in range(count)]
 
@@ -65,13 +69,13 @@ def lg() -> Logger:
 
 @pytest.fixture
 def rt(lg: Logger) -> Iterator[Runtime]:
-    with Runtime(lg, spawner=workers) as runtime:
+    with Runtime(lg, in_workers(), spawner=workers) as runtime:
         yield runtime
 
 
 @pytest.fixture
 def services(rt: Runtime) -> Iterator[Services]:
-    services = Services.start(rt, Config())
+    services = Services.start(rt)
     yield services
     assert services.cancel().join(DUE)
 
@@ -123,9 +127,10 @@ def test_of_two_spawned_at_once_under_one_name_one_runs(
     rt: Runtime, lg: Logger, round: int
 ) -> None:
     # On threads, both join as fast as they can: the race is the subject
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     steps: Chan[str] = Chan(None)
-    tasks = [services.spawn(Probe(lg, "svc", steps, park=True)) for _ in range(2)]
+    probes = [Probe(lg, "svc", steps, park=True) for _ in range(2)]
+    tasks = [services.spawn(probe, target=Target.LOCAL) for probe in probes]
     outcomes = []
     for task in tasks:
         try:
@@ -143,10 +148,10 @@ def test_a_stop_does_not_cut_a_local_async_finalize_short(
     rt: Runtime, lg: Logger
 ) -> None:
     # On the runtime's loop, a stop cancels the coroutine where it awaits
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     steps: Chan[str] = Chan(None)
     go: Chan[None] = Chan(None)
-    task = services.spawn(SlowFinalize(lg, "svc", steps, go))
+    task = services.spawn(SlowFinalize(lg, "svc", steps, go), target=Target.LOCAL)
     assert steps.recv(timeout=DUE) == "finalize"  # run() has returned
     task.cancel()
     go.send(None, timeout=DUE)
@@ -156,8 +161,8 @@ def test_a_stop_does_not_cut_a_local_async_finalize_short(
 
 
 def test_a_wait_on_a_service_pending_at_the_stop_ends(lg: Logger) -> None:
-    with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(Pool(rt, 1), Config(), scope=Scope(rt))
+    with Runtime(lg, in_workers(), spawner=one_worker) as rt:
+        services = Services.start(Pool(rt, 1), scope=Scope(rt))
         steps: Chan[str] = Chan(None)
         services.spawn(Probe(lg, "first", steps, park=True)).wait_ready(DUE)
         pending = services.spawn(Probe(lg, "pending", steps, park=True))
@@ -169,8 +174,8 @@ def test_a_wait_on_a_service_pending_at_the_stop_ends(lg: Logger) -> None:
 
 def test_a_service_past_the_schedulers_limit_fails(lg: Logger) -> None:
     """With the scheduler's error, its spawn() having returned."""
-    with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config())
+    with Runtime(lg, in_workers(), spawner=one_worker) as rt:
+        services = Services.start(rt)
         steps: Chan[str] = Chan(None)
         services.spawn(Tier(lg, "first", steps)).wait_ready(DUE)
         refused = services.spawn(Tier(lg, "second", steps))
@@ -183,8 +188,8 @@ def test_a_service_past_the_schedulers_limit_fails(lg: Logger) -> None:
 
 
 def test_behind_a_pool_it_starts_as_one_ends_instead(lg: Logger) -> None:
-    with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(Pool(rt, 1), Config(), scope=Scope(rt))
+    with Runtime(lg, in_workers(), spawner=one_worker) as rt:
+        services = Services.start(Pool(rt, 1), scope=Scope(rt))
         steps: Chan[str] = Chan(None)
         first = services.spawn(Tier(lg, "first", steps))
         first.wait_ready(DUE)
@@ -202,8 +207,8 @@ def test_a_service_ignoring_the_stop_is_killed_after_the_cancels_timeout(
     # The cancel's timeout is the subject: a short one, the path expected to
     # pass it. A worker's thread cannot be ended: the kill makes the task
     # lost, at once with no kill_timeout
-    with Runtime(lg, RuntimeConfig(kill_timeout=0), spawner=workers) as rt:
-        services = Services.start(rt, Config())
+    with Runtime(lg, in_workers(kill_timeout=0), spawner=workers) as rt:
+        services = Services.start(rt)
         steps: Chan[str] = Chan(None)
         task = services.spawn(Stubborn(lg, "stubborn", steps))
         task.wait_ready(DUE)
@@ -222,9 +227,9 @@ def test_a_service_removed_ignoring_its_stop_is_killed_after_the_timeout(
 ) -> None:
     # The timeout is the subject: a short one, the path expected to pass it.
     # The Services runs on: only the service removed is killed
-    config = RuntimeConfig(kill_timeout=0, stop_timeout=stop_timeout)
+    config = in_workers(kill_timeout=0, stop_timeout=stop_timeout)
     with Runtime(lg, config, spawner=workers) as rt:
-        services = Services.start(rt, Config())
+        services = Services.start(rt)
         steps: Chan[str] = Chan(None)
         task = services.spawn(Stubborn(lg, "stubborn", steps))
         task.wait_ready(DUE)
@@ -290,8 +295,7 @@ def test_a_service_is_awaited_ready_in_a_coroutine(
 def test_a_pool_of_n_runs_n_services(lg: Logger, limit: int) -> None:
     """Their manager takes none of its slots."""
     with Runtime(lg) as rt:
-        config = Config(target=Target.LOCAL)
-        services = Services.start(Pool(rt, limit), config, scope=Scope(rt))
+        services = Services.start(Pool(rt, limit), scope=Scope(rt))
         steps: Chan[str] = Chan(None)
         tasks = [services.spawn(Tier(lg, f"s{n}", steps)) for n in range(limit + 1)]
         for task in tasks[:limit]:
@@ -306,8 +310,7 @@ def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
     """The scope's cancel stops its services, and its join waits for them."""
     with Runtime(lg) as rt:
         scope = Scope(rt)
-        config = Config(target=Target.LOCAL)
-        services = Services.start(Pool(rt, 1), config, scope=scope)
+        services = Services.start(Pool(rt, 1), scope=scope)
         service = services.spawn(Tier(lg, "svc", Chan[str](None)))
         service.wait_ready(DUE)
         assert services in scope.tasks
@@ -317,23 +320,20 @@ def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
 
 def test_a_start_on_a_spawner_that_owns_nothing_needs_a_scope(rt: Runtime) -> None:
     with pytest.raises(TypeError, match="needs scope="):
-        Services.start(Pool(rt, 1), Config(target=Target.LOCAL))
+        Services.start(Pool(rt, 1))
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["alone", "as scope= too"])
 def test_a_start_on_a_scope_is_refused(rt: Runtime, given: bool) -> None:
     scope: Any = Scope(rt)
     with pytest.raises(TypeError, match="a Scope as scope="):
-        Services.start(
-            scope, Config(target=Target.LOCAL), scope=scope if given else None
-        )
+        Services.start(scope, scope=scope if given else None)
 
 
 @pytest.mark.parametrize("make", [lambda rt: rt, lambda rt: "x"], ids=["rt", "str"])
 def test_a_start_takes_no_other_thing_for_a_scope(rt: Runtime, make: Any) -> None:
-    config = Config(target=Target.LOCAL)
     with pytest.raises(TypeError, match="scope must be a Scope"):
-        Services.start(Pool(rt, 1), config, scope=make(rt))
+        Services.start(Pool(rt, 1), scope=make(rt))
 
 
 def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
@@ -341,7 +341,7 @@ def test_a_start_on_an_event_loop_is_refused(rt: Runtime) -> None:
     refused every time, not only when the manager is slow."""
 
     async def start() -> None:
-        Services.start(rt, Config(target=Target.LOCAL))
+        Services.start(rt)
 
     with pytest.raises(RuntimeError, match="event loop"):
         asyncio.run(start())
@@ -356,8 +356,7 @@ def test_a_spawner_that_holds_the_services_back_does_not_hold_their_start(
         spawner: Spawner = After(rt, free) if gate == "after" else Pool(rt, 1)
         if gate == "pool":
             spawner.spawn(free.wait, DUE)  # holds its one slot
-        config = Config(target=Target.LOCAL)
-        services = Services.start(spawner, config, scope=Scope(rt))
+        services = Services.start(spawner, scope=Scope(rt))
         service = services.spawn(Tier(lg, "svc", Chan[str](None)))
         # Answered by the manager: it runs, and has let the service go
         assert services.current("svc", timeout=DUE) == service
@@ -379,7 +378,7 @@ def test_a_start_whose_manager_ends_before_it_ran_raises(
     with Runtime(lg) as rt:
         monkeypatch.setattr(_ThreadTask, "launch", stopped_first)  # Private
         with pytest.raises(RuntimeError, match="the Services ended before it started"):
-            Services.start(rt, Config(target=Target.LOCAL))
+            Services.start(rt)
 
 
 def test_an_interrupted_start_leaves_no_manager(
@@ -394,14 +393,14 @@ def test_an_interrupted_start_leaves_no_manager(
         scope = Scope(rt)
         monkeypatch.setattr("appinfra.service.services.select", interrupted)
         with pytest.raises(KeyboardInterrupt):
-            Services.start(rt, Config(target=Target.LOCAL), scope=scope)
+            Services.start(rt, scope=scope)
         assert scope.join(DUE)
 
 
 def test_a_wait_after_the_services_stopped_tells_how_the_service_ended(
     rt: Runtime, lg: Logger
 ) -> None:
-    services = Services.start(rt, Config())
+    services = Services.start(rt)
     steps: Chan[str] = Chan(None)
     task = services.spawn(Probe(lg, "svc", steps, setup_waits=True))
     assert steps.recv(timeout=DUE) == "setup"

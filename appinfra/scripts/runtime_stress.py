@@ -68,7 +68,6 @@ from appinfra.runtime import (  # noqa: E402
     TaskLostError,
     this_task,
 )
-from appinfra.service import Config as ServicesConfig  # noqa: E402
 from appinfra.service import (  # noqa: E402
     DependencyError,
     Service,
@@ -954,13 +953,12 @@ class Depends(_Stress):
         policy = SchedulerPolicy(max_workers=2)
         spawner = functools.partial(Scheduler, policy=policy)
         with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
-            config = ServicesConfig(target=target)
-            services = Services.start(rt, config)
+            services = Services.start(rt)
             dependents = []
             for i in range(_PAIRS):
                 api = _Lasting(f"api{i}", (f"db{i}",), _steps(rng))
-                dependents.append(services.spawn(api))
-                services.spawn(_Lasting(f"db{i}", (), _steps(rng)))
+                dependents.append(services.spawn(api, target=target))
+                services.spawn(_Lasting(f"db{i}", (), _steps(rng)), target=target)
             wrong = _not_let_go(dependents)
             services.cancel()
             if not _all_end([services], _DUE_PROCESSES):

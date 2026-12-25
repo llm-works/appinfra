@@ -15,7 +15,6 @@ import threading
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.runtime import Runtime, Target
-from appinfra.service import Config as ServicesConfig
 from appinfra.service import Service, Services
 
 # Longer than any wait of the test: only a second Ctrl-C ends the stop
@@ -48,7 +47,7 @@ def main() -> int:
     lg = LoggerFactory.create_root(LogConfig.from_params(level="info"))
     try:
         with Runtime(lg, RuntimeConfig(stop_timeout=STOP_TIMEOUT)) as rt:
-            services = Services.start(rt, ServicesConfig())
+            services = Services.start(rt)
             services.spawn(Deaf())
             services.wait_ready("deaf")
             print("up", flush=True)

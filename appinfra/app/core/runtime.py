@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from ...dot_dict import DotDict
 from ...log import Logger
 from ...runtime import Factory, Runtime
-from ...service import Config as ServicesConfig
 from ...service import Service, Services
 
 # A service, or a function that makes one from the App's config
@@ -37,7 +36,7 @@ def open_runtime(
     """Run *spec*'s runtime for the block, its services spawned, not waited for."""
     factory = Factory(lg, config.get("runtime") or {})
     with factory.runtime(spec.name) as rt:
-        services = Services.start(rt, ServicesConfig())
+        services = Services.start(rt)
         for source in spec.services:
             if not isinstance(source, Service):
                 source = functools.partial(source, config)

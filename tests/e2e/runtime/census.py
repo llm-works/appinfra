@@ -38,7 +38,7 @@ from appinfra.runtime import (
     TaskKind,
 )
 from appinfra.runtime.core.process import _ProcessTask
-from appinfra.service import Config, Service, Services
+from appinfra.service import Service, Services
 from tests.e2e.runtime import jobs
 from tests.helpers.lg import quiet_lg
 
@@ -150,16 +150,14 @@ class ServiceUnits:
         make: Callable[[Logger, str], Service],
         target: Target,
     ) -> None:
-        config = Config(target=target)
-        self._services, self._lg, self._make = Services.start(rt, config), lg, make
+        self._services, self._lg, self._make = Services.start(rt), lg, make
+        self._target = target
         self._names = (f"svc-{i}" for i in itertools.count())
         self._tasks: list[Task] = []
 
     def add(self, count: int) -> set[int]:
-        added = [
-            self._services.spawn(self._make(self._lg, next(self._names)))
-            for _ in range(count)
-        ]
+        made = [self._make(self._lg, next(self._names)) for _ in range(count)]
+        added = [self._services.spawn(svc, target=self._target) for svc in made]
         for task in added:
             task.wait_ready(DUE)
         self._tasks += added

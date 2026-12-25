@@ -26,7 +26,7 @@ from appinfra.runtime import (
     TaskState,
     this_task,
 )
-from appinfra.service import Config, NotReadyError, RestartPolicy, Services
+from appinfra.service import NotReadyError, RestartPolicy, Services
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import (
     DUE,
@@ -60,7 +60,7 @@ def rt(lg: Logger) -> Iterator[Runtime]:
 
 @pytest.fixture
 def services(rt: Runtime) -> Iterator[Services]:
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     yield services
     assert services.cancel().join(DUE)
 
@@ -222,7 +222,7 @@ def in_a_child(
         ids.send(task.id)
         cancelled.recv(timeout=DUE)
 
-    services = Services.start(this_task(), Config())
+    services = Services.start(this_task())
     cancel = Task.cancel if ids is None else elsewhere
     again = runs_again(services, lg, target, value, cancel)
     assert services.cancel().join(DUE)
