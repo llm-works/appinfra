@@ -14,7 +14,8 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
   it: `jobs.recv(stop=this_task().stop)`. A spawned task is a peer of the task that spawned it:
   it stops with that task only in a `Scope` the task owns
 - **Channels**: `Chan` connects tasks of either kind; `select` waits on several channel
-  operations and completes one; a `Chan` handed to a process task crosses into it
+  operations and completes one; a `Chan` handed to a process task crosses into it; an `Inbox`
+  takes requests from any process, each answered by its key
 - **Groups, scopes and pools**, built on the above: a `Group` waits for tasks spawned together,
   at most so many at once; a `Scope` holds tasks stopped together, with their owner's cancel too,
   and the tasks those spawn; a `Pool` is a gate in front of anything that spawns, letting so many
@@ -952,7 +953,7 @@ runtime:
 - `Factory.runtime(name, policy)` gives a runtime not started, which makes a `Scheduler` named
   `sched` its spawner as it starts. `Factory.scheduler(rt, name, policy)` makes another on a
   running runtime, named `sched-<name>`, `Factory.pool(spawner, name)` a `Pool` in front of
-  any spawner, and `Factory.inbox(name, key)` an `Inbox`. Each scheduler has its own
+  any spawner, and `Factory.inbox(name, key)` an [`Inbox`](#inbox). Each scheduler has its own
   `max_workers`. The `policy` given, `SchedulerPolicy()` unless told, has the entry's `scheduler`
   fields set on it, so a policy of an application's own class keeps that class
 - `Factory.runtime_config(name)`, `Factory.scheduler_config(name, policy)` and
@@ -1442,6 +1443,74 @@ request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
 
 A caller that sends at one point and waits at another makes the `ChanReply()` itself: `wait()`
 gives the answer, a later `wait()` the same one, and `await reply` waits in a coroutine.
+
+A handler with many requests under way at once, or with answers of more than one value, takes them
+from an [`Inbox`](#inbox).
+
+## Inbox
+
+An `Inbox` gives each request with a key, and the request is answered by that key: from any thread
+or event loop, in any order, with one value or a stream of them. Its callers hold an `InboxClient`,
+in the same process or in others.
+
+```python
+from contextlib import aclosing
+
+from appinfra.runtime import Inbox, InboxClient, InboxConfig, Target
+
+
+# where requests are made: here a task in a process of its own
+async def ask(client: InboxClient) -> None:
+    size = await client.asubmit("size", timeout=5.0)  # one answer
+    async with aclosing(client.astream("items")) as items:  # one of many values
+        async for item in items:
+            print(item, "of", size)
+
+
+# where they are handled
+inbox = Inbox(InboxConfig())
+rt.spawn(ask, inbox.client(), target=Target.ISOLATED)
+
+for key, request in inbox:  # until inbox.close()
+    if request == "size":
+        inbox.reply(key, len(store))
+    elif request == "items":
+        for n, item in enumerate(store, 1):
+            inbox.reply(key, item, final=n == len(store))
+    else:
+        inbox.fail(key, KeyError(request))
+```
+
+- `reply(key, value)` ends the request, `reply(key, value, final=False)` has more to come, and
+  `fail(key, error)` ends it with an error, raised at the caller after the values before it. None
+  of them waits, and each returns `False` once the request has ended
+- `gone(key)` is a `StopSignal` set once the caller has left: it timed out, was stopped, closed its
+  stream, or its process died. Given as `stop=` to the work's own waits, it ends work nobody waits
+  for. A caller in another process may have left before its request is taken: the request can still
+  be given, its signal set a moment later
+- `max_unread` limits what one caller leaves unread, counted as each value's pickled size and 512
+  bytes. A value with more to come that finds that much unread ends the request: the caller gets
+  what was sent, then a `BacklogError`, and `reply()` returns `False`. Given a `timeout`, `reply()`
+  waits for room instead, and raises `TimeoutError` as it ends the request. The last value always
+  goes, so one answer may be of any size. What is unread is held in the caller's process
+- keys are numbers the `Inbox` issues, or what `Inbox(config, key=...)` reads from each request: its
+  id, say. A request whose key another pending one has is refused, a `ValueError` at its caller.
+  **An application's own keys must never repeat, however long it runs**: a late answer to a request
+  that ended would go to the next one of that key. A `uuid4` made with the request is safe; a
+  counter that restarts with its process, or an id a client chose, is not
+- `submit()` and `stream()` are for threads, `asubmit()` and `astream()` for coroutines. `timeout`
+  bounds all of a `submit()` and each value of a `stream()`, by default `response_timeout`; `stop=`
+  ends the wait as for a Chan. Past `max_pending` unanswered requests of its process, a client
+  raises `RuntimeError`
+- values and errors are pickled, in one process too. A value that does not pickle raises from
+  `reply()`, and the request goes on; in place of such an error the caller gets a `RuntimeError`
+  naming it
+- `close()` takes no more requests; those taken can still be answered. A later request raises
+  `ChanClosedError`, as does one to an `Inbox` whose process has ended. A caller already waiting as
+  that process dies is not told: its wait ends at its timeout, or by its `stop`
+
+The limits are an `InboxConfig`'s, given in code or read from a runtime section's `inbox` by
+`Factory.inbox(name, key)` (see [Configuration](#configuration)). A client carries them with it.
 
 ## Correlator
 
@@ -2211,7 +2280,7 @@ turns on the scheduler's decisions alone.
 | `Runtime` | runs tasks: `start`, `spawn`, `cancel`, `kill`, `join`, `ajoin`, `config`, `lg`, `spawner`, `process_context`, context manager |
 | `Config`, `ProcessConfig` | what a runtime is configured with: start method, stop and kill timeouts, default target |
 | `NotRunningError` | a `RuntimeError`: `spawn()` on a runtime that is not running |
-| `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `runtime_config(name)`, `scheduler_config(name, policy)` |
+| `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `inbox(name, key)`; `runtime_config(name)`, `scheduler_config(name, policy)`, `inbox_config(name)` |
 | `SchedulerConfig` | a Scheduler's `kind` and `policy`; `from_config(section, policy)` |
 | `Task` | the handle `spawn()` returns |
 | `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
@@ -2235,6 +2304,9 @@ turns on the scheduler's decisions alone.
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
 | `Latest` | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |
 | `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
+| `Inbox` | requests from any process, each answered by its key: `recv`, `arecv`, iteration, `reply`, `areply`, `fail`, `gone`, `client`, `pending_count`, `close` |
+| `InboxClient` | makes requests of an `Inbox`, in any process: `submit`, `stream`, `asubmit`, `astream`, `config`, `pending_count` |
+| `InboxConfig`, `BacklogError` | an `Inbox`'s limits: `max_unread`, `max_pending`, `response_timeout`; and the error of a request ended as its caller left too much unread |
 | `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
 | `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
 | `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, `on_cancel`, context manager |

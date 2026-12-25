@@ -9,8 +9,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Generic, Self, TypeVar
 
 from ....runtime import Runtime
+from ....runtime.chan.inbox import KeyOf
 from ..config.ipc import IPCConfig
-from ..runtime.inbox import KeyOf
 
 if TYPE_CHECKING:
     from .server import ServerBuilder
@@ -70,10 +70,10 @@ class SubprocessConfigurer(Generic[P]):
         self._ipc().max_pending = max_pending
         return self
 
-    def with_reply_capacity(self, capacity: int | None) -> Self:
-        """Set the values a stream holds unread (default 64, None: no limit);
-        server.inbox keeps the rest."""
-        self._ipc().reply_capacity = capacity
+    def with_max_unread(self, size: int | None) -> Self:
+        """Set the bytes of one answer a client may leave unread before the
+        next value finds no room (default 16 MB, None: no limit)."""
+        self._ipc().max_unread = size
         return self
 
     def with_reply_key(self, key: KeyOf) -> Self:

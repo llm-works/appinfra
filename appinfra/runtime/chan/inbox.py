@@ -407,7 +407,8 @@ class Inbox:
         self, body: Any, frames: Chan[_Frame], progress: Chan[int]
     ) -> tuple[Hashable, Any] | None:
         """The key and *body* of a request, now pending; None for one refused,
-        or whose caller has left."""
+        or whose caller is known to have left: of one in another process, that
+        may come only after it is given."""
         answer = _Answer(frames, self._config.max_unread)
         try:
             key = self._key(body)

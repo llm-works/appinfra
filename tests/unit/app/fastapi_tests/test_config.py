@@ -6,6 +6,7 @@
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
+from appinfra.runtime import InboxConfig
 
 
 class TestUvicornConfig:
@@ -101,20 +102,21 @@ class TestIPCConfig:
         assert config.response_timeout == 60.0
         assert config.max_pending == 100
         assert config.enable_health_reporting is True
-        assert config.reply_capacity == 64
+        assert config.max_unread == 16 << 20
+        assert config.inbox_config() == InboxConfig()
 
     def test_custom_values(self):
-        """Test custom configuration values."""
+        """Each limit reaches the inbox."""
         config = IPCConfig(
             response_timeout=30.0,
             max_pending=50,
             enable_health_reporting=False,
-            reply_capacity=None,
+            max_unread=None,
         )
-        assert config.response_timeout == 30.0
-        assert config.max_pending == 50
         assert config.enable_health_reporting is False
-        assert config.reply_capacity is None
+        assert config.inbox_config() == InboxConfig(
+            max_unread=None, max_pending=50, response_timeout=30.0
+        )
 
 
 class TestApiConfig:

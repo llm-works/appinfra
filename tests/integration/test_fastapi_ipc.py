@@ -15,7 +15,7 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime
+from appinfra.runtime import Inbox, Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 from tests.helpers.wait import wait_until
@@ -36,7 +36,6 @@ if not _fastapi_available():
 from starlette.requests import Request  # noqa: E402  # after the skip: FastAPI's
 
 from appinfra.app.fastapi import IPCStreamingResponse  # noqa: E402
-from appinfra.app.fastapi.runtime.inbox import Inbox  # noqa: E402
 from tests.helpers.runtime import local_config  # noqa: E402
 
 NAME = "test-ipc"
@@ -180,38 +179,23 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_an_unbounded_stream_ends_after_its_last_value(self, rt: Runtime) -> None:
-        """The close that follows the final value does not overtake the values."""
-        server = _start(rt, reply_capacity=None)
-        serving = _Serving(server.inbox, _spell)
-        data = "abcdefghij" * 50
-        try:
-            resp = _get(server, f"/stream/{data}")
-            assert resp.status_code == 200, resp.text
-            assert resp.json() == {"values": list(data)}
-        finally:
-            server.stop(timeout=5.0)
-            serving.close()
-
-    def test_a_request_its_route_gave_up_on_ends(self, rt: Runtime) -> None:
-        """Once its give-up is taken; the next request gets its own reply."""
+    def test_a_reply_after_its_route_gave_up_reaches_no_other(
+        self, rt: Runtime
+    ) -> None:
+        """It is dropped; the next request gets its own."""
         server = _start(rt)
-        inbox = server.inbox
         try:
+            # Nobody answers yet: an answer already there would be in time
             assert _get(server, "/impatient/abc").json() == {"timed_out": True}
-            key, data = inbox.recv(timeout=DUE)
-            assert data == "abc"
-            with pytest.raises(TimeoutError):  # takes the give-up behind it
-                inbox.recv(timeout=0)
-            assert not inbox.reply(key, "too late")
-            assert inbox.pending_count == 0
-            serving = threading.Thread(target=_answer_one, args=(inbox,))
-            serving.start()
-            assert _get(server, "/echo/next").json() == {"result": "processed:next"}
-            _joined(serving)
+            serving = _Serving(server.inbox, _echo)
+            try:
+                got = _get(server, "/echo/next").json()
+                assert got == {"result": "processed:next"}
+                assert wait_until(lambda: server.inbox.pending_count == 0, DUE)
+            finally:
+                serving.close()
         finally:
             server.stop(timeout=5.0)
-            inbox.close()
 
     def test_many_requests_answered_from_several_threads(self, rt: Runtime) -> None:
         """Each route gets its own reply, though all share one Chan back."""
@@ -259,6 +243,40 @@ class TestRuns:
             _joined(asking)
             server.inbox.close()
         assert [resp.json() for resp in got] == [{"error": "StoppedError"}]
+        assert server.inbox.pending_count == 0
+
+    @pytest.mark.parametrize("path", ["echo", "live"])
+    def test_what_was_replied_before_a_stop_reaches_its_client(
+        self, rt: Runtime, path: str
+    ) -> None:
+        """Every client's whole answer, the stop following the last reply at once."""
+        server = _start(rt)
+        inbox = server.inbox
+        got: dict[int, str] = {}
+
+        def ask(i: int) -> None:
+            got[i] = _get(server, f"/{path}/{i}").text
+
+        askers = [threading.Thread(target=ask, args=(i,)) for i in range(16)]
+        for asker in askers:
+            asker.start()
+        taken = [inbox.recv(timeout=DUE) for _ in askers]  # all in flight
+        if path == "live":
+            for key, data in taken:
+                for part in range(50):
+                    assert inbox.reply(key, f"{data}.{part} ", final=False)
+        for key, _ in taken:
+            assert inbox.reply(key, "end")
+        server.stop(timeout=5.0)
+        _joined(*askers)
+        if path == "echo":
+            assert got == dict.fromkeys(range(16), '{"result":"end"}')
+        else:
+            parts = {
+                i: "".join(f"{i}.{part} " for part in range(50)) for i in range(16)
+            }
+            assert got == {i: f"{text}end" for i, text in parts.items()}
+        inbox.close()
 
     def test_a_restarted_server_reaches_the_same_requests(self, rt: Runtime) -> None:
         server = _start(rt, restart_delay=0.1)
@@ -320,22 +338,24 @@ class TestInbox:
         try:
             with requests.get(url, stream=True, timeout=DUE) as resp:
                 key, _ = inbox.recv(timeout=DUE)
+                gone = inbox.gone(key)
                 assert inbox.reply(key, "first", final=False)
                 assert next(resp.iter_content(chunk_size=None)) == b"first"
-            # Nothing signals the parent: a reply finds the request gone
-            assert wait_until(lambda: not inbox.reply(key, "more", final=False), DUE)
-            assert inbox.pending_count == 0
+                assert not gone.is_set()
+            assert gone.wait(DUE)
+            assert not inbox.reply(key, "more", final=False)
+            assert wait_until(lambda: inbox.pending_count == 0, DUE)
         finally:
             server.stop(timeout=5.0)
             inbox.close()
 
     def test_a_client_that_stops_reading_holds_up_no_other(self, rt: Runtime) -> None:
-        """Its route falls behind once the socket buffers are full, and its
-        reply Chan fills: replies to it are kept, and none waits."""
-        server = _start(rt, reply_capacity=4)
+        """Its route falls behind once the socket buffers are full: no reply to
+        it waits, and past max_unread its request ends."""
+        chunk = "x" * (1 << 20)
+        server = _start(rt, max_unread=4 * len(chunk))
         inbox = server.inbox
         url = f"http://127.0.0.1:{server.port}/live/x"
-        chunk = "x" * (1 << 20)
         got: dict[str, Any] = {}
         asking = threading.Thread(
             target=lambda: got.update(_get(server, "/echo/other").json())
@@ -343,19 +363,15 @@ class TestInbox:
         try:
             with requests.get(url, stream=True, timeout=DUE):  # never read
                 slow, _ = inbox.recv(timeout=DUE)
-                for _ in range(64):  # far past the buffers and the capacity
-                    assert inbox.reply(slow, chunk, final=False)
+                gone = inbox.gone(slow)
+                sent = [inbox.reply(slow, chunk, final=False) for _ in range(64)]
+                assert sent[:4] == [True] * 4 and not sent[-1]
+                assert gone.is_set()
                 asking.start()
                 _answer_one(inbox)
                 _joined(asking)
                 assert got == {"result": "processed:other"}
-                assert inbox.pending_count == 1
-                assert inbox.kept(slow) > 0
-            # The client went: a flush finds its request gone, and drops the rest
-            assert wait_until(
-                lambda: not inbox.flush() and not inbox.pending_count, DUE
-            )
-            assert not inbox.reply(slow, chunk)
+                assert inbox.pending_count == 0
         finally:
             server.stop(timeout=5.0)
             inbox.close()

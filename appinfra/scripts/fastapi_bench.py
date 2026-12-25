@@ -42,7 +42,6 @@ from starlette.responses import StreamingResponse  # noqa: E402
 
 from appinfra.app import App, AppBuilder  # noqa: E402
 from appinfra.app.fastapi import (  # noqa: E402
-    Inbox,
     IPCStreamingResponse,
     SentResponse,
     Server,
@@ -50,7 +49,7 @@ from appinfra.app.fastapi import (  # noqa: E402
     UvicornConfig,
 )
 from appinfra.log import Logger  # noqa: E402
-from appinfra.runtime import Runtime, Target  # noqa: E402
+from appinfra.runtime import Inbox, Runtime, Target  # noqa: E402
 
 # Seconds from spawning the clients to the start of the measured window: they
 # start, connect and warm the server up meanwhile

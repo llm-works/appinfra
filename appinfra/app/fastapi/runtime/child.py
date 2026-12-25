@@ -9,18 +9,32 @@ import contextlib
 import time
 from typing import Any
 
-from ....runtime import Chan, ChanClosedError, StoppedError, Target, this_task
+from ....runtime import (
+    Chan,
+    ChanClosedError,
+    InboxClient,
+    StoppedError,
+    Target,
+    this_task,
+)
 from ....service import Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
 from .app import Child, Step, build_app, check_telemetry
-from .ipc import Bound, IPCChannel, Run
+from .ipc import IPCChannel
+
+# A run of a server's subprocess: the server's start, the run's task id
+Run = tuple[int, int]
+
+# The addresses a run serves on, (ip, port) per socket: on port 0, a host that
+# resolves to several addresses gets a port of its own for each
+Bound = tuple[tuple[str, int], ...]
 
 
 class Uvicorn(Service):
-    """uvicorn serving the app *steps* build; ready once it serves, its run
-    and addresses sent on *ports*. Routes reach the parent over *requests*,
-    stamped with the run: *start* and the task id."""
+    """uvicorn serving the app *steps* build; ready once it serves, its run,
+    *start* and the task id, and addresses sent on *ports*. Routes reach the
+    parent through *client*."""
 
     announces_ready = True
     default_target = Target.ISOLATED
@@ -30,13 +44,13 @@ class Uvicorn(Service):
         name: str,
         steps: list[Step],
         config: ApiConfig,
-        requests: Chan[Any] | None,
+        client: InboxClient,
         ports: Chan[tuple[Run, Bound]],
         start: int,
     ) -> None:
         self._name = name
         self._steps, self._config = steps, config
-        self._requests, self._ports = requests, ports
+        self._client, self._ports = client, ports
         self._start = start  # the server's start whose runs these are
 
     @property
@@ -56,12 +70,8 @@ class Uvicorn(Service):
         config = self._config
         deadline = time.monotonic() + config.start_timeout  # app build included
         setup_subprocess_logging(config.log_file, log_level=config.uvicorn.log_level)
-        ipc = (
-            None
-            if self._requests is None or config.ipc is None
-            else IPCChannel(self._requests, config.ipc, (self._start, this_task().id))
-        )
-        app = build_app(config, self._steps, Child(ipc, self._lg))
+        child = Child(IPCChannel(self._client), self._lg)
+        app = build_app(config, self._steps, child)
         server = WatchedServer(
             uvicorn_config(app, config),
             self.stopping,
@@ -105,8 +115,8 @@ def uvicorn_config(app: Any, config: ApiConfig) -> Any:
 def check_config(config: ApiConfig) -> None:
     """Raise ConfigError for a config a subprocess cannot run: a port outside
     0-65535, no host, more than one worker (uvicorn takes an app object only
-    with one), a telemetry the installed FastAPI cannot take, a negative
-    reply_capacity, or a start_timeout of 0 or less."""
+    with one), a telemetry the installed FastAPI cannot take, or a
+    start_timeout of 0 or less."""
     check_telemetry(config)
     if config.port < 0 or config.port > 65535:
         raise ConfigError(f"Invalid port: {config.port}")
@@ -114,9 +124,6 @@ def check_config(config: ApiConfig) -> None:
         raise ConfigError("Host is required")
     if config.uvicorn.workers != 1:
         raise ConfigError("uvicorn workers must be 1 in subprocess mode")
-    capacity = config.ipc.reply_capacity if config.ipc is not None else None
-    if capacity is not None and capacity < 0:
-        raise ConfigError(f"reply_capacity must be 0 or more, or None, not {capacity}")
     if not config.start_timeout > 0:  # NaN too
         raise ConfigError(
             f"start_timeout must be more than 0, not {config.start_timeout}"

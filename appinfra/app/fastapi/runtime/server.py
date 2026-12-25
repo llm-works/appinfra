@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 import time
 from typing import Any, NoReturn
 
@@ -16,6 +15,7 @@ from ....net.address import reaches_listener
 from ....runtime import (
     Chan,
     Config,
+    Inbox,
     Runtime,
     RuntimeFailedError,
     StoppedError,
@@ -32,9 +32,7 @@ from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..errors import StartError, StartTimeoutError
 from .app import Step, build_app
-from .child import Uvicorn, check_config
-from .inbox import Inbox, KeyOf, Serial
-from .ipc import Bound, Run
+from .child import Bound, Run, Uvicorn, check_config
 
 # Seconds the follower of the runs is given to end once no run follows
 FOLLOWER_GRACE = 1.0
@@ -76,7 +74,7 @@ def _build_uvicorn_log_config(config: ApiConfig) -> dict[str, Any]:
 
 class Server:
     """A FastAPI server, as ServerBuilder builds it: uvicorn in this process,
-    or, given *requests*, in a subprocess restarted as configured.
+    or, given an *inbox*, in a subprocess restarted as configured.
 
     Example:
         server = ServerBuilder(lg, "myapi").subprocess.with_ipc().done().build()
@@ -91,13 +89,11 @@ class Server:
         name: str,
         config: ApiConfig,
         steps: list[Step],
-        requests: Chan[Any] | None = None,
+        inbox: Inbox | None = None,
         runtime: Runtime | None = None,
-        reply_key: KeyOf | None = None,
     ) -> None:
-        """Set up the server. *requests*, made by ipc.requests_chan(), puts it in
-        subprocess mode; *runtime* None: it runs one of its own; *reply_key*
-        None: the inbox issues a key per request."""
+        """Set up the server. *inbox*, which takes its routes' requests, puts it
+        in subprocess mode; *runtime* None: it runs one of its own."""
         if not FASTAPI_AVAILABLE:
             raise ImportError(
                 "FastAPI is not installed. Install with: pip install appinfra[fastapi]"
@@ -106,17 +102,13 @@ class Server:
         self._name = name
         self._config = config
         self._steps = steps
-        self._requests = requests
-        self._inbox = (
-            None if requests is None else Inbox(lg, requests, reply_key or Serial())
-        )
+        self._inbox = inbox
         self._lg = lg
         self._runtime = runtime
         # The runtime start_subprocess() started, when none was given
         self._own_runtime: Runtime | None = None
-        # The latest start's Services and its stamp: a stop() reads both at once
-        self._services: tuple[Services, int] | None = None
-        self._starts = 0  # each start's runs stamp their requests with it
+        self._services: Services | None = None  # the latest start's
+        self._starts = 0  # each start's runs stamp their addresses with it
         self._run: ServiceTask | None = None  # the current run, or the last
         self._follower: Task | None = None  # follows the runs once one serves
         # Each run, its start and task id, and the addresses it bound, as it serves
@@ -183,7 +175,7 @@ class Server:
     @property
     def is_subprocess_mode(self) -> bool:
         """Check if configured for subprocess mode."""
-        return self._requests is not None
+        return self._inbox is not None
 
     @property
     def subprocess_name(self) -> str:
@@ -326,32 +318,29 @@ class Server:
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
+        assert self._inbox is not None  # in subprocess mode
         name, timeout = self.subprocess_name, self._config.start_timeout
         services = Services.start(rt, ServicesConfig())
         self._starts += 1
-        start = self._starts
         # Set before stop() reads it, read after it is set: a stop() from
         # another thread during the start is seen on one side or both
-        self._services = services, start
+        self._services = services
         if self._stop_asked:
             services.cancel()
+        client = self._inbox.client()
         service = Uvicorn(
-            name, self._steps, self._config, self._requests, self._ports, start
+            name, self._steps, self._config, client, self._ports, self._starts
         )
-        run: ServiceTask | None = None
         try:
             run = self._run = services.spawn(service, restart=self._policy())
             run.wait_ready(timeout, stop=_current_stop())
         except (TimeoutError, NotReadyError, RuntimeError) as e:
-            if run is not None:  # its requests, from its startup: no follower yet
-                self._end_run(start, run)
             self._raise_start_error(e, name)
         if self._stop_asked:  # in its startup: ready all the same, then stopped
-            self._end_run(start, run)
             raise StartError(f"{name}: stopped while starting")
         follow = f"{name}-runs"
         self._follower = rt.spawn(
-            self._follow, services, start, self._run, name=follow, target=Target.LOCAL
+            self._follow, services, run, name=follow, target=Target.LOCAL
         )
 
     def _raise_start_error(self, e: Exception, name: str) -> NoReturn:
@@ -366,17 +355,15 @@ class Server:
         cause = e.__cause__ or e
         raise StartError(f"{name}: ended before it served: {cause}") from e
 
-    def _follow(self, services: Services, start: int, run: ServiceTask) -> None:
+    def _follow(self, services: Services, run: ServiceTask) -> None:
         """Track the current run until none follows; raise the last's failure."""
         stop = this_task().stop
         try:
             while True:
                 self._run = run
                 run.join(stop=stop)
-                self._end_run(start, run)
                 after = services.current(self.subprocess_name, after=run, stop=stop)
                 if after is None:
-                    self._end_start(start)  # a run it did not see ended too
                     services.cancel()  # no stop() may come before a new start
                     break
                 run = after
@@ -384,16 +371,6 @@ class Server:
             return  # stop(), or the runtime's
         if not self._stop_asked:
             run.wait()
-
-    def _end_run(self, start: int, run: ServiceTask) -> None:
-        """End the inbox's requests of *run*, of start *start*: it ended."""
-        if self._inbox is not None:
-            self._inbox._end_run((start, run.id))
-
-    def _end_start(self, start: int) -> None:
-        """End the inbox's requests of every run of start *start*: none follows."""
-        if self._inbox is not None:
-            self._inbox._end_run((start, sys.maxsize))
 
     def _log_started(self) -> None:
         """Log that the server serves in its subprocess, and where."""
@@ -423,25 +400,24 @@ class Server:
             raise ValueError(f"timeout must not be negative, got {timeout}")
         deadline = time.monotonic() + timeout
         self._stop_asked = True
-        started = self._services
+        services = self._services
         own, self._own_runtime = self._own_runtime, None
         try:
-            if started is not None:
+            if services is not None:
                 self._lg.debug("stopping server...", extra={"server": self._name})
-                self._stop_runs(*started, deadline)
+                self._stop_runs(services, deadline)
                 self._lg.info("server stopped", extra={"server": self._name})
         finally:
             if own is not None:  # it kills a subprocess its stop could not end
                 own._end(_left(deadline))  # closed also on an interrupt
 
-    def _stop_runs(self, services: Services, start: int, deadline: float) -> None:
+    def _stop_runs(self, services: Services, deadline: float) -> None:
         """End the current run by *deadline*, killed past it, then *services*."""
         run = services.remove(self.subprocess_name, timeout=_left(deadline))
         try:
             if run is not None:
                 _end(run, _left(deadline))
         finally:
-            self._end_start(start)  # its follower, cancelled, sees no run end
             services.cancel().join(_left(deadline))
             follower = self._follower
             grace = max(_left(deadline), FOLLOWER_GRACE)

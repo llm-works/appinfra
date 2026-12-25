@@ -53,7 +53,7 @@ ipc:
   response_timeout: !duration 60s  # Default timeout waiting for response from main process
   max_pending: 100             # Max requests in flight before rejection
   enable_health_reporting: true  # Include IPC status in /_health endpoint
-  reply_capacity: 64           # Unread values each stream's reply Chan holds; null = unbounded; server.inbox keeps what does not fit
+  max_unread: !size 16MB       # Bytes of one answer its client may leave unread before the next value finds no room; null = no limit
 
 # Usage Examples
 # ==============
