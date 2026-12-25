@@ -32,6 +32,9 @@ the installed one, and a status:
 Behind and capped say how far that release is: "(3 majors)", "(2 minors)" or
 "(patch)"; below 1.0 the minor counts as the major.
 
+The column to change has the color of the status: installed when behind, missing
+or out of range, ceil when only the project's own range is the limit.
+
 ``--deep`` shows the whole tree of installed dependencies; a package's range
 on each line is what its parent requires, its status uses every requirer's
 range combined. Pre-releases count only with ``--include-pre``. Ends with
@@ -127,6 +130,7 @@ class Row:
     status: list[str]  # its labels, see status() and name_limiters()
     ci: str  # what a fresh install resolves when it differs, see ci_version()
     ci_outside: bool  # CI gets a release outside the range every requirer here allows
+    own_limit: bool  # no other package holds a newer release back
 
 
 # -- the dependency graph ----------------------------------------------------
@@ -388,7 +392,8 @@ def _row(
         by = cap_setters(graph, name, versions, in_range, include_pre)
         outside = False
     labels = name_limiters(labels, by, outside)
-    return Row(installed, in_range, latest, labels, ci, outside)
+    own_limit = set(by) <= set(graph.own)
+    return Row(installed, in_range, latest, labels, ci, outside, own_limit)
 
 
 CI_SAME = "✓"
@@ -499,12 +504,12 @@ def _compatible(spec: Specifier) -> list[Specifier]:
 
 
 def bounds(spec: SpecifierSet) -> tuple[str, str]:
-    """The floor and ceiling: bare versions for ``>=`` and ``<``, the operator otherwise.
+    """The floor and ceiling, with their operators; a ``>=`` floor is the bare version.
 
     An exact pin is the whole range: the floor shows it with its operator
     (``==2.13.0``) and the ceiling is empty; pins that differ, which cannot all
     hold, show each once. A wildcard pin (``==2.*``) is a range, so the bounds
-    narrowing it stay: floor ``==2.*,2.10``, ceil ``2.13``. ``!=`` exclusions are
+    narrowing it stay: floor ``==2.*,2.10``, ceil ``<2.13``. ``!=`` exclusions are
     no bound and are left out (the ci and available columns still honour them).
     """
     try:
@@ -517,8 +522,7 @@ def bounds(spec: SpecifierSet) -> tuple[str, str]:
     if pins and _exact_pin(spec):
         return ",".join(pins), ""
     floor = (lower.version if lower.operator == ">=" else str(lower)) if lower else ""
-    ceil = (upper.version if upper.operator == "<" else str(upper)) if upper else ""
-    return ",".join(pins + ([floor] if floor else [])), ceil
+    return ",".join(pins + ([floor] if floor else [])), str(upper) if upper else ""
 
 
 # the local label setuptools-scm gives a build: g<sha>, .d<date> when dirty
@@ -554,24 +558,38 @@ def available(row: Row) -> Cell:
     return [(newest, "green" if in_ci else _gap_style(row.installed, row.newest))]
 
 
-def _status_cell(row: Row) -> Cell:
-    """The status, each label in the color of the column it refers to.
+def _label_style(row: Row, label: str) -> str:
+    """The style of a status label: the color of the column it refers to.
 
     behind and limited are about the ci column, so they are in the ci color; capped
     is about available, so it is colored by the distance to that release.
     """
+    kind = label.split(" ")[0]  # "capped by web (3 majors)" is a capped label
+    if kind in ("behind", LIMITED):
+        return "ci"
     capped = _capped(row)
+    if kind == CAPPED and capped is not None and row.installed is not None:
+        return _gap_style(row.installed, capped)
+    return _STATUS_STYLES.get(label, "")
+
+
+def _status_cell(row: Row) -> Cell:
+    """The status, each label in its color."""
     cell: Cell = []
     for label in row.status:
         cell += [(", ", "")] if cell else []
-        kind = label.split(" ")[0]  # "capped by web (3 majors)" is a capped label
-        if kind in ("behind", LIMITED):
-            cell.append((label, "ci"))
-        elif kind == CAPPED and capped is not None and row.installed is not None:
-            cell.append((label, _gap_style(row.installed, capped)))
-        else:
-            cell.append((label, _STATUS_STYLES.get(label, "")))
+        cell.append((label, _label_style(row, label)))
     return cell
+
+
+# The labels that ask for a change of the installed version, and of the project's range
+_INSTALL = ("missing", "out of range", "behind")
+_RAISE = (CAPPED, LIMITED)
+
+
+def _to_change(row: Row, labels: tuple[str, ...]) -> str:
+    """The style of a column ``labels`` ask to change: the label's, if the row has one."""
+    return next((_label_style(row, x) for x in row.status if x.startswith(labels)), "")
 
 
 class _Tree:
@@ -594,13 +612,16 @@ class _Tree:
             self._line(name, spec if self.deep else self.graph.deps[name].spec, "", "")
         return self.lines
 
-    def _range(self, lead: str, name: str, spec: SpecifierSet, top: bool) -> list[Cell]:
-        """The package and floor / ceil cells of a line."""
+    def _range(
+        self, lead: str, name: str, spec: SpecifierSet, top: bool, limit: str
+    ) -> list[Cell]:
+        """The package and floor / ceil cells of a line, its upper limit styled ``limit``."""
         floor, ceil = bounds(spec)
+        pin = "==" in floor and not ceil  # the pin is the limit
         return [
             [(lead, "gray"), (name, "bold" if top else "")],
-            [(floor, "")],
-            [(ceil, "")],
+            [(floor, limit if pin else "")],
+            [(ceil, "" if pin else limit)],
         ]
 
     def _line(self, name: str, spec: SpecifierSet, lead: str, indent: str) -> None:
@@ -608,10 +629,11 @@ class _Tree:
         row = self.rows[name]
         installed = shown_version(row.installed) if row.installed is not None else "-"
         mark = CI_OUTSIDE if row.ci_outside else ""
+        limit = _to_change(row, _RAISE) if row.own_limit else ""
         self.lines.append(
-            self._range(lead, name, spec, not lead)
+            self._range(lead, name, spec, not lead, limit)
             + [
-                [(installed, "")],
+                [(installed, _to_change(row, _INSTALL))],
                 [(row.ci, _CI_STYLES.get(row.ci, "ci")), (mark, "ci")],
                 available(row),
                 _status_cell(row),
@@ -629,7 +651,7 @@ class _Tree:
             if child in self.shown:
                 where = "(top level)" if child in dict(self.roots) else "(above)"
                 self.lines.append(
-                    self._range(lead, child, spec, False)
+                    self._range(lead, child, spec, False, "")
                     + [[(where, "gray")], [], [], []]
                 )
                 continue
@@ -641,7 +663,9 @@ _HEADER = ["package", "floor", "ceil", "installed", "ci", "available", "status"]
 _LEGEND = """\
 ci: ✓ = CI installs the same version, - = CI does not install it, else the version it installs
     ? = not known, * = outside the limit the status names, as CI does not install what sets it
-available: newest release, if newer than the installed one"""
+available: newest release, if newer than the installed one
+status: ✓ = nothing to do, behind = upgrade the installed version, capped = raise the ceil,
+    capped by a package = that package has to allow it first"""
 
 
 def _plain(cell: Cell) -> str:

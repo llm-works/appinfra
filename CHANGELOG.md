@@ -252,6 +252,8 @@ For API stability guarantees and deprecation policy, see
 - `make deps` shows the newest release in green when CI already installs it.
 - `make deps` names the package that caps another (`capped by web (1 major)`), and marks a `ci`
   version outside the range `*`. The `ci` column shows `?`, not `index`, for a local install.
+- `make deps` colors the column to change like the status: `installed` to upgrade, `ceil` to raise.
+  `ceil` shows its `<`, as in `<0.58`: that version is the first one not allowed.
 - `cq dup`, part of `make check`, takes about half the time: pylint no longer builds the modules
   that the checked classes inherit from.
 - The `check` extra requires `packaging>=24.2` (was `>=22.0`): `cq spdx` validates license

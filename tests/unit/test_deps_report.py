@@ -240,22 +240,22 @@ class TestBounds:
         ("spec", "floor", "ceil"),
         [
             ("", "", ""),
-            ("<8,>=7.4", "7.4", "8"),
-            (">=4.5,>=4.16,<5.0,<6", "4.16", "5.0"),
+            ("<8,>=7.4", "7.4", "<8"),
+            (">=4.5,>=4.16,<5.0,<6", "4.16", "<5.0"),
             (">=2,>2", ">2", ""),
-            ("<=3,<3", "", "3"),
+            ("<=3,<3", "", "<3"),
             ("<=4.4", "", "<=4.4"),
-            ("!=5.13,<10,>=5", "5", "10"),  # exclusions are not bounds
-            ("<3,>=2.12,!=2.0.*,!=2.1.*", "2.12", "3"),
+            ("!=5.13,<10,>=5", "5", "<10"),  # exclusions are not bounds
+            ("<3,>=2.12,!=2.0.*,!=2.1.*", "2.12", "<3"),
             ("==2.50.1", "==2.50.1", ""),  # a pin is the whole range
             (">=2.10,<3,==2.13.0", "==2.13.0", ""),
             ("==2.13.*", "==2.13.*", ""),
-            ("==2.*,>=2.10,<2.13", "==2.*,2.10", "2.13"),  # a wildcard pin is a range
+            ("==2.*,>=2.10,<2.13", "==2.*,2.10", "<2.13"),  # a wildcard pin is a range
             ("===1.0+local", "===1.0+local", ""),
-            (">=2,<2", "2", "2"),  # empty: the status says no release fits
+            (">=2,<2", "2", "<2"),  # empty: the status says no release fits
             ("==1.0,==2.0", "==1.0,==2.0", ""),  # pins that cannot both hold
-            ("~=0.1", "0.1", "1"),
-            ("~=1.4.2", "1.4.2", "1.5"),
+            ("~=0.1", "0.1", "<1"),
+            ("~=1.4.2", "1.4.2", "<1.5"),
         ],
     )
     def test_floor_and_ceil(
@@ -302,7 +302,7 @@ class TestAvailable:
     def test_newest_outside_the_range(
         self, dr, installed, in_range, newest, expected
     ) -> None:  # type: ignore[no-untyped-def]
-        row = dr.Row(v(installed), v(in_range), v(newest), [], "", False)
+        row = dr.Row(v(installed), v(in_range), v(newest), [], "", False, True)
         assert dr._plain(dr.available(row)) == expected
 
     @pytest.mark.parametrize(
@@ -311,7 +311,7 @@ class TestAvailable:
     def test_green_when_ci_installs_it_else_by_its_distance(
         self, dr: ModuleType, ci: str, color: str
     ) -> None:
-        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), [], ci, False)
+        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), [], ci, False, True)
         assert dr._paint(dr.available(row), color=True) == f"{color}3.0{RESET}"
 
 
@@ -336,7 +336,7 @@ class TestCiVersion:
         self, dr: ModuleType
     ) -> None:
         def ci_cell(ci: str, outside: bool = False) -> str:
-            row = dr.Row(Version("1.0"), Version("1.0"), None, ["✓"], ci, outside)
+            row = dr.Row(v("1.0"), v("1.0"), None, ["✓"], ci, outside, True)
             tree = dr._Tree(dr.declared(["p"], "proj"), {"p": row}, deep=False)
             return dr._paint(tree.build()[0][4], color=True)
 
@@ -503,25 +503,52 @@ class TestColor:
     ) -> None:  # type: ignore[no-untyped-def]
         installed = Version("1.5")
         status = dr.status(installed, SpecifierSet("<2"), v(in_range), v(newest), False)
-        row = dr.Row(installed, v(in_range), v(newest), status, "", False)
+        row = dr.Row(installed, v(in_range), v(newest), status, "", False, True)
         assert dr._paint(dr._status_cell(row), color=True) == expected
 
     def test_named_limiters_keep_the_color_of_their_column(
         self, dr: ModuleType
     ) -> None:
         labels = ["capped by a, web (1 major)", "limited by web"]
-        row = dr.Row(v("1.5"), v("1.9"), v("2.0"), labels, "2.0", True)
+        row = dr.Row(v("1.5"), v("1.9"), v("2.0"), labels, "2.0", True, False)
         assert dr._paint(dr._status_cell(row), color=True) == (
             f"{GAP1}capped by a, web (1 major){RESET}, {CI}limited by web{RESET}"
         )
 
+    @pytest.mark.parametrize(
+        ("own", "web", "installed", "expected"),
+        [
+            ("a<3", "a", "2.1", ["", "", ""]),  # nothing to do
+            ("a<3", "a", "1.9", ["", "", "ci"]),  # behind: upgrade
+            ("a<2", "a", "1.9", ["", "gap1", ""]),  # capped: raise the ceil
+            ("a<2", "a", "1.4", ["", "gap1", "ci"]),  # both
+            ("a==1.9", "a", "1.9", ["gap1", "", ""]),  # a pin is in the floor column
+            ("a<3", "a<2", "1.9", ["", "", ""]),  # web's to raise
+            ("a<2", "a<2", "1.9", ["", "", ""]),  # raising one alone changes nothing
+            ("a<2", "a", "2.1", ["", "", "red"]),  # out of range
+            ("a<3", "a", None, ["", "", "red"]),  # missing
+        ],
+    )
+    def test_the_column_to_change_has_the_color_of_the_status(
+        self, dr, own, web, installed, expected
+    ) -> None:  # type: ignore[no-untyped-def]
+        graph = dr.transitive(dr.declared([own, "web"], "proj"), {"web": [web]}.get)
+        graph.own = dr.own_ranges({"name": "proj", "dependencies": [own, "web"]})
+        versions = {"a": V("1.4", "1.9", "2.1")}
+        found = {"a": v(installed)}.get
+        rows = dr.build_rows(graph, graph, ["a", "web"], found, versions, set(), False)
+        line = dr._Tree(graph, rows, deep=False).build()[0]
+        # floor, ceil, installed
+        assert [style for ((_, style),) in line[1:4]] == expected
+
     def test_other_labels_keep_their_color(self, dr: ModuleType) -> None:
-        row = dr.Row(v("3.0"), v("1.9"), v("3.0"), ["out of range"], "", False)
+        row = dr.Row(v("3.0"), v("1.9"), v("3.0"), ["out of range"], "", False, True)
         assert (
             dr._paint(dr._status_cell(row), color=True)
             == "\033[0;31mout of range\033[0m"
         )
 
     def test_plain_without_color(self, dr: ModuleType) -> None:
-        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), ["behind", "capped"], "", False)
+        labels = ["behind", "capped"]
+        row = dr.Row(v("1.5"), v("1.9"), v("3.0"), labels, "", False, True)
         assert dr._paint(dr._status_cell(row), color=False) == "behind, capped"

@@ -166,9 +166,9 @@ make doctor ARGS="--json"
 then runs `pip check`; `make deps.deep` does the same for the whole dependency tree.
 
 ```
-package     floor   ceil    installed  ci        available  status
-hypothesis  6.0.0   7.0.0   6.170.13   6.170.14  6.170.14   behind (patch)
-rich        13.0.0  14.0.0  13.9.4     ✓         15.0.0     capped (2 majors)
+package     floor   ceil     installed  ci        available  status
+hypothesis  6.0.0   <7.0.0   6.170.13   6.170.14  6.170.14   behind (patch)
+rich        13.0.0  <14.0.0  13.9.4     ✓         15.0.0     capped (2 majors)
 ```
 
 `ci` is the version a fresh install (as in CI) gets, `✓` when it matches the installed one;
@@ -180,6 +180,16 @@ targets query the index, so they are not part of `make check`. Flags such as `--
 `floor` and `ceil` combine the ranges of every package that requires the dependency. When another
 package holds a newer release back, the status names it: `capped by web (1 major)`. A cap without
 a name is the project's own.
+
+The status says what to do, and the column to change has its color:
+
+| Status | To do | Colored |
+|---|---|---|
+| `✓` | nothing | |
+| `behind` | upgrade with `pip install -U`; `make setup` keeps a version that fits | `installed` |
+| `missing`, `out of range` | run `make setup` | `installed` |
+| `capped`, `capped by myproj[gpu]` | raise the project's ceiling, or its pin | `ceil`, or `floor` for a pin |
+| `capped by web` | nothing here: `web` has to allow the release first | |
 
 `ci` shows `?` when that version is not known, as for a package installed from a local path. It is
 resolved for the running Python. Where CI's Python versions get different releases, that is usually
@@ -197,8 +207,8 @@ Such a version is marked `*`, and the status names the package, or the project's
 
 ```
 package  floor  ceil  installed  ci    available  status
-lib      1.0    1.4   1.3        1.6*  1.6        capped by web (3 minors)
-util     2.0    3.0   2.9        3.1*  3.1        capped by myproj[gpu] (1 major)
+lib      1.0    <1.4  1.3        1.6*  1.6        capped by web (3 minors)
+util     2.0    <3.0  2.9        3.1*  3.1        capped by myproj[gpu] (1 major)
 ```
 
 A named group that requires the project's own extras (`client = ["myproj[gcp,saia]"]`) brings

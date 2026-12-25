@@ -159,14 +159,15 @@ class TestReport:
         cols = {row[0]: row[1:] for row in self.table(lines)}
         # floor, ceil, installed, ci, available, status: the flat list shows the
         # combined range, so web's cap is the ceil, and CI gets 1.0 as installed
-        assert cols["lib"] == ["1", "1.1", "1.0", "✓", "1.1", "capped by web (1 minor)"]
+        assert cols["lib"][:4] == ["1", "<1.1", "1.0", "✓"]
+        assert cols["lib"][4:] == ["1.1", "capped by web (1 minor)"]
         # only the lines shown are looked up
         assert "core" not in asked and "lib" in asked
 
     def test_direct_dependencies_with_their_status(self, dr: ModuleType) -> None:
         cols = {row[0]: row[1:] for row in self.table(self.run(dr, deep=False))}
         # floor, ceil, installed, ci, available, status
-        assert cols["web"] == ["", "2", "1.9", "✓", "2.0", "capped (1 major)"]
+        assert cols["web"] == ["", "<2", "1.9", "✓", "2.0", "capped (1 major)"]
         assert cols["lib"] == ["1", "", "1.0", "1.1", "1.1", "behind (1 minor)"]
         assert cols["gone"] == ["", "", "-", "?", "", "missing"]
         assert cols["offline"][3:] == ["?", "", "unknown"]
@@ -206,12 +207,15 @@ class TestReport:
             "available",
             "status",
         ]
-        assert lines[-3:] == [
+        assert lines[-5:] == [
             "ci: ✓ = CI installs the same version, - = CI does not install it, else "
             "the version it installs",
             "    ? = not known, * = outside the limit the status names, as CI does not "
             "install what sets it",
             "available: newest release, if newer than the installed one",
+            "status: ✓ = nothing to do, behind = upgrade the installed version, capped = "
+            "raise the ceil,",
+            "    capped by a package = that package has to allow it first",
         ]
 
     def test_color_keeps_the_columns_aligned(self, dr: ModuleType) -> None:
