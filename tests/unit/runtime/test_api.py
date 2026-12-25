@@ -31,6 +31,7 @@ def test_what_the_api_makes_cannot_be_constructed(cls: type, maker: str) -> None
 def test_the_runtime_exports_its_api() -> None:
     assert set(appinfra.runtime.__all__) == {
         "After",
+        "BacklogError",
         "Chan",
         "ChanClosedError",
         "ChanRecv",
@@ -42,6 +43,9 @@ def test_the_runtime_exports_its_api() -> None:
         "Factory",
         "Flat",
         "Group",
+        "Inbox",
+        "InboxClient",
+        "InboxConfig",
         "Latest",
         "Lazy",
         "NotRunningError",
@@ -90,9 +94,13 @@ def test_the_runtime_exports_its_api() -> None:
 
 def test_the_chan_package_exports_its_api() -> None:
     assert set(appinfra.runtime.chan.__all__) == {
+        "BacklogError",
         "Chan",
         "ClosedError",
         "Correlator",
+        "Inbox",
+        "InboxClient",
+        "InboxConfig",
         "Latest",
         "Promise",
         "ResponseError",

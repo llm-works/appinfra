@@ -12,7 +12,7 @@ import pytest
 
 from appinfra.config import Config
 from appinfra.errors import ConfigError
-from appinfra.runtime import Factory
+from appinfra.runtime import Factory, InboxConfig
 
 _CONFIG = """\
 svc:
@@ -142,3 +142,16 @@ def test_the_runtime_reads_etc_runtime_yaml(monkeypatch) -> None:
     runtime = Factory(MagicMock(), config.runtime).runtime_config("default")
     assert (runtime.stop_timeout, runtime.kill_timeout) == (10.0, 1.0)
     assert runtime.process.log_buffer == 256 * 1024
+
+
+@pytest.mark.usefixtures("clean_env")
+def test_an_inbox_reads_etc_runtime_yaml(monkeypatch) -> None:
+    """Its values there are InboxConfig's defaults, and can be overridden."""
+
+    def read() -> InboxConfig:
+        config = Config.from_path(_ETC / "runtime.yaml")
+        return Factory(MagicMock(), config.runtime).inbox_config()
+
+    assert read() == InboxConfig()
+    monkeypatch.setenv("INFRA_RUNTIME_DEFAULT_INBOX_MAX_UNREAD", "4MB")
+    assert read() == InboxConfig(max_unread=4 << 20)

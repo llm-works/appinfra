@@ -922,6 +922,9 @@ runtime:
       idle_timeout: 1m
     pool:
       limit: 16
+    inbox:
+      max_unread: !size 4MB
+      response_timeout: 2m
   io:
     scheduler:
       max_workers: 2
@@ -939,18 +942,22 @@ runtime:
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
 | `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float`, `float \| None` or `Optional[float]` in seconds or a duration |
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
+| `inbox.max_unread` | `16777216` | bytes of one request's answer that the caller of `Factory.inbox()`'s Inbox may leave unread before the next value finds no room; `null` for no limit |
+| `inbox.max_pending` | `100` | requests each process may have unanswered at once |
+| `inbox.response_timeout` | `60s` | how long a caller waits for an answer, and between two values of a stream, unless it gives its own time; seconds or a duration |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
   silently ignored; a runtime name the section does not have raises `KeyError` naming the ones it
   has, but for `default`, which has the defaults when the section leaves it out
 - `Factory.runtime(name, policy)` gives a runtime not started, which makes a `Scheduler` named
   `sched` its spawner as it starts. `Factory.scheduler(rt, name, policy)` makes another on a
-  running runtime, named `sched-<name>`, and `Factory.pool(spawner, name)` a `Pool` in front of
-  any spawner. Each scheduler has its own `max_workers`. The
-  `policy` given, `SchedulerPolicy()` unless told, has the entry's `scheduler` fields set on it,
-  so a policy of an application's own class keeps that class
-- `Factory.runtime_config(name)` and `Factory.scheduler_config(name, policy)` give what those are
-  made with: a `Config`, and a `SchedulerConfig` of `kind` and `policy`;
+  running runtime, named `sched-<name>`, `Factory.pool(spawner, name)` a `Pool` in front of
+  any spawner, and `Factory.inbox(name, key)` an `Inbox`. Each scheduler has its own
+  `max_workers`. The `policy` given, `SchedulerPolicy()` unless told, has the entry's `scheduler`
+  fields set on it, so a policy of an application's own class keeps that class
+- `Factory.runtime_config(name)`, `Factory.scheduler_config(name, policy)` and
+  `Factory.inbox_config(name)` give what those are made with: a `Config`, a `SchedulerConfig` of
+  `kind` and `policy`, and an `InboxConfig`;
   `SchedulerConfig.from_config(section, policy)` reads a scheduler section on its own
 - the section is any mapping of names to runtime configs: a plain dict, or an app config's
   `runtime`; an app whose config may have none passes `config.get("runtime") or {}`

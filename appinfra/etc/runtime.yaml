@@ -16,3 +16,7 @@ runtime:
     default_target: sched      # where a task spawned with no target runs: local, sched or isolated
     scheduler:
       kind: loop               # what the runtime's Scheduler's own task runs as: loop, thread or process
+    inbox:                     # Factory.inbox("default")'s
+      max_unread: !size 16MB   # bytes of one answer its caller may leave unread before the next value finds no room; null = no limit
+      max_pending: 100         # requests each process may have unanswered at once
+      response_timeout: !duration 60s  # how long a caller waits for an answer, and between two values of a stream

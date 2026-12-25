@@ -54,7 +54,18 @@ spawn(), Chan and Scope."""
 # only runtime/ code runs. A call into a stage that has gone raises at once.
 
 from .after import After
-from .chan import Chan, Correlator, Latest, Promise, aselect, select
+from .chan import (
+    BacklogError,
+    Chan,
+    Correlator,
+    Inbox,
+    InboxClient,
+    InboxConfig,
+    Latest,
+    Promise,
+    aselect,
+    select,
+)
 from .chan import ClosedError as ChanClosedError
 from .chan import Recv as ChanRecv
 from .chan import Reply as ChanReply
@@ -101,6 +112,7 @@ from .scope import Scope
 
 __all__ = [
     "After",
+    "BacklogError",
     "Chan",
     "ChanClosedError",
     "ChanRecv",
@@ -112,6 +124,9 @@ __all__ = [
     "Factory",
     "Flat",
     "Group",
+    "Inbox",
+    "InboxClient",
+    "InboxConfig",
     "Latest",
     "Lazy",
     "Pool",

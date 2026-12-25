@@ -16,6 +16,11 @@ class ClosedError(Exception):
     index: int | None = None
 
 
+class BacklogError(Exception):
+    """An Inbox ended the answer to a request, as its caller had left too much
+    of it unread."""
+
+
 class ResponseError(Exception):
     """A Correlator's reply that its *failed* function calls a failure; the
     reply is *response*."""
