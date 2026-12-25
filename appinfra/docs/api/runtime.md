@@ -1069,9 +1069,10 @@ sys.setswitchinterval(0.0005)  # seconds
 
 It applies to one process. At the top level of the main script it is set in every child too, a
 `Scheduler`'s workers included, as each imports that script; under `if __name__ == "__main__":`
-it is set in the main process only. It costs some throughput where many threads compute, 7% with
-100 of them in one measurement, and does not help against a thread that releases the GIL more often
-than the interval.
+it is set in the main process only. The same goes for the `pkg/__main__.py` of `python -m pkg`,
+which no child imports: set it in `pkg/__init__.py` instead, which a child imports with any function
+of the package. It costs some throughput where many threads compute, 7% with 100 of them in one
+measurement, and does not help against a thread that releases the GIL more often than the interval.
 
 ### When a thread of the runtime's dies
 

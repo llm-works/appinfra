@@ -13,7 +13,6 @@ class UvicornConfig:
 
     workers: int = 1
     timeout_keep_alive: int = 5
-    timeout_graceful_shutdown: int | None = None
     limit_concurrency: int | None = None
     limit_max_requests: int | None = None
     backlog: int = 2048
@@ -21,6 +20,7 @@ class UvicornConfig:
     access_log: bool = False
     ssl_keyfile: str | None = None
     ssl_certfile: str | None = None
+    timeout_graceful_shutdown: int | None = None
 
     def to_uvicorn_kwargs(self) -> dict[str, Any]:
         """uvicorn.run()'s keywords; unset ones left to uvicorn's defaults."""

@@ -47,6 +47,10 @@ class TestUvicornConfig:
         assert config.ssl_keyfile == "/path/to/key.pem"
         assert config.ssl_certfile == "/path/to/cert.pem"
 
+    def test_positional_arguments_keep_their_order(self):
+        """A new setting goes last: before others, it would take their values."""
+        assert UvicornConfig(1, 5, 100).limit_concurrency == 100
+
     def test_to_uvicorn_kwargs_minimal(self):
         """Test kwargs generation with defaults."""
         config = UvicornConfig()
