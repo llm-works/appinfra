@@ -95,7 +95,8 @@ task ended before it ran.
 first run at once, before the service is ready, and before it starts. In place of a service it
 takes a factory, a function that makes one (see [Restarts](#restarts)). It raises `TypeError` if
 `depends_on` is not a sequence of names or `restart` not a `RestartPolicy`, and `RuntimeError`
-once the `Services` has stopped.
+once the `Services` has stopped, or if the spawner given to `start()` refuses the task: a stopped
+`Scheduler`, or one of another runtime than `scope`'s.
 
 `services.remove(name, timeout=None)` ends one service for good: its run is cancelled, or the
 restart due dropped, and it is not restarted. The run is cancelled as `Task.cancel(timeout)` does:
