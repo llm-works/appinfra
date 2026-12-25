@@ -127,7 +127,9 @@ class Services(Task):
         and *restart* default to its attributes, then Config.target.
 
         Raises:
-            RuntimeError: Once the Services has stopped.
+            RuntimeError: Once the Services has stopped; or if the spawner
+                given to start() refuses the task, as a stopped Scheduler
+                does, or one of another runtime than the Services' scope.
         """
         launch = _launch_of(service, target, restart, self._target)
         try:

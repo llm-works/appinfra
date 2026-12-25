@@ -82,8 +82,9 @@ spawner owns nothing: with one, `scope` is required, as in
 
 `spawner` spawns the services, their restarts included, and not the manager: a
 [`Pool`](runtime.md#pool) of N runs N services at once, the others pending until a slot frees, and
-an [`After`](runtime.md#after) holds them all until its promise is settled. A service waiting for
-those in its `depends_on` takes no slot meanwhile.
+an [`After`](runtime.md#after) holds them all until its promise is settled; if that fails, each
+ends stopped without running, and is not restarted. A service waiting for those in its
+`depends_on` takes no slot meanwhile.
 
 The manager runs in the caller's process; its services run where `spawn()` or `config.target`
 says (see [Where services run](#where-services-run)). `start()` waits for the manager's thread to
@@ -342,8 +343,9 @@ Where it runs, a service adds this to what its runtime runs (see the runtime's
 [What runs](runtime.md#what-runs)), and no more: an `AsyncService` one coroutine, its
 lifecycle's, besides its own, and no thread; a `Service` one thread, and three coroutines on the
 event loop, which call its steps and wait for them. A `Scheduler`'s worker adds coroutines of its
-own for each service it runs, which start it and wait for its end: five for an `AsyncService`, six
-for a `Service`, and no thread. The manager is one thread, whatever the number of its services.
+own for each service it runs, which start it and wait for its end: two more for an `AsyncService`,
+whose slot stops waiting for a task meanwhile, six for a `Service`, and no thread. The manager is
+one thread, whatever the number of its services.
 
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
