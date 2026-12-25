@@ -13,7 +13,13 @@ from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError, StartTimeoutError
 from appinfra.app.fastapi.runtime.app import Step
-from appinfra.runtime import Chan, RuntimeFailedError, StoppedError, Target
+from appinfra.runtime import (
+    Chan,
+    RuntimeFailedError,
+    StoppedError,
+    Target,
+    TaskState,
+)
 from appinfra.service import NotReadyError
 
 
@@ -169,6 +175,15 @@ def _lost_run() -> MagicMock:
     run = MagicMock()
     run.lost, run.id = True, 2
     return run
+
+
+def _joins_and_removes(runtime_deps) -> list[str]:
+    """Filled as the run is "joined", and "removed" from the Services."""
+    order: list[str] = []
+    run, services = runtime_deps["run"], runtime_deps["services"]
+    run.join.side_effect = lambda *_, **__: order.append("joined")
+    services.remove.side_effect = lambda *_, **__: order.append("removed")
+    return order
 
 
 class TestServerSubprocessMode:
@@ -381,21 +396,37 @@ class TestServerSubprocessMode:
 
         assert services.method_calls[0] == call.cancel()
 
-    def test_a_start_waits_out_the_stop_that_ends_it(self, runtime_deps):
+    @pytest.mark.parametrize(
+        "raised", [None, TimeoutError("not up")], ids=["serves", "times-out"]
+    )
+    def test_a_start_waits_out_the_stop_that_ends_it(self, runtime_deps, raised):
         """Its own cleanup cancels the run too, with less time than stop()
         gave it: the run has ended by then."""
         server = _subprocess_server()
-        run, order = runtime_deps["run"], []
-        runtime_deps["services"].remove.side_effect = lambda _name, timeout: (
-            order.append("removed")
-        )
-        run.wait_ready.side_effect = lambda *_, **__: server.stop(timeout=60.0)
-        run.join.side_effect = lambda *_, **__: order.append("joined")
+        run, order = runtime_deps["run"], _joins_and_removes(runtime_deps)
 
-        with pytest.raises(StartError, match="stopped while starting"):
+        def stopped(*_args, **_kwargs):
+            server.stop(timeout=60.0)
+            run.state = TaskState.STOPPING
+            if raised is not None:
+                raise raised
+
+        run.wait_ready.side_effect = stopped
+
+        with pytest.raises(StartError):
             server.start_subprocess()
 
         assert order == ["removed", "joined", "removed"]
+
+    def test_a_blocking_start_waits_out_its_runtimes_stop(self, runtime_deps):
+        """The run keeps the time the runtime's stop gave it."""
+        order = _joins_and_removes(runtime_deps)
+        runtime_deps["run"].state = TaskState.STOPPING
+        runtime_deps["follower"].join.side_effect = [StoppedError(), True]
+
+        _subprocess_server().start()
+
+        assert order == ["joined", "removed"]
 
     def test_stop_stops_the_services_and_its_own_runtime(self, runtime_deps):
         """Its own runtime gets what is left of the timeout: the run's stop

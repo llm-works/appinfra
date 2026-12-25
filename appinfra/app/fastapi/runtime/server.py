@@ -22,6 +22,7 @@ from ....runtime import (
     Target,
     Task,
     TaskProcess,
+    TaskState,
     this_task,
 )
 from ....runtime.core.task import _current_stop
@@ -242,7 +243,7 @@ class Server:
         except BaseException as e:  # Ctrl-C included; a runtime of its own stops too
             self._stop_after_failure(e)
             raise
-        self.stop()
+        self._clean_up()
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
@@ -306,13 +307,20 @@ class Server:
         runtime of its own replaces an Exception, as Runtime.__exit__ does,
         not an interrupt."""
         try:
-            self.stop()
+            self._clean_up()
         except TimeoutError as e:  # a child that outlived its kill
             self._lg.warning("subprocess did not stop", extra={"exception": e})
         except RuntimeFailedError as e:
             if isinstance(exc, Exception):
                 raise
             self._lg.warning("server runtime failed", extra={"exception": e})
+
+    def _clean_up(self) -> None:
+        """stop(), but a run being stopped already keeps the time it was given."""
+        run = self._run
+        if run is not None and run.state is TaskState.STOPPING:
+            run.join()  # stop() would cancel it again, and the earlier deadline wins
+        self.stop()
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
@@ -337,7 +345,6 @@ class Server:
                 self._end_run(start, run)
             self._raise_start_error(e, name)
         if self._stop_asked:  # in its startup: ready all the same, then stopped
-            run.join(stop=_current_stop())  # by stop()'s timeout, not the cleanup's
             self._end_run(start, run)
             raise StartError(f"{name}: stopped while starting")
         follow = f"{name}-runs"
