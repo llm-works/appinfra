@@ -53,7 +53,9 @@ class InboxConfig:
     Attributes:
         max_unread: Bytes of one request's answer its caller may leave unread
             before the next value finds no room; None for no limit.
-        max_pending: Requests each process may have unanswered at once.
+        max_pending: Requests each client may have unanswered at once, and
+            those of all clients that the handler has not taken yet: more wait
+            to be sent.
         response_timeout: Seconds a caller waits for an answer, and between
             two values of a stream, unless it gives its own.
     """
@@ -88,10 +90,11 @@ class InboxClient:
     longer one; asubmit() and astream() are for an event loop. Each raises
     what the handler failed the request with, and:
 
-        RuntimeError: If max_pending requests of this process are unanswered.
+        RuntimeError: If max_pending requests of this client are unanswered.
         TimeoutError: If no answer, or next value, came within *timeout*.
         StoppedError: If *stop* was set meanwhile.
-        ClosedError: If the Inbox is closed, or its process has ended.
+        ClosedError: If the Inbox was closed, or its process had ended, before
+            the request was sent.
         BacklogError: From a stream read too slowly, after what was sent.
     """
 
@@ -112,7 +115,8 @@ class InboxClient:
 
     @property
     def pending_count(self) -> int:
-        """This process's requests not answered yet."""
+        """This client's requests not answered yet; a copy in another process
+        counts its own."""
         return self._pending
 
     def submit(
@@ -224,7 +228,10 @@ class _Asked:
         if self._read - self._told >= self._step:
             self._told = self._read
             self._progress.post(self._told)
-        value = pickle.loads(data)
+        try:
+            value = pickle.loads(data)
+        except Exception as e:  # not to be taken for the handler's error
+            raise RuntimeError(f"the answer could not be read: {describe(e)}") from e
         if kind == _FAILED:
             raise value
         return value, kind == _LAST
@@ -257,7 +264,8 @@ class Inbox:
         from it, None issues each a number."""
         self._config = config
         self._key = key or _serial()
-        self._requests: Chan[_Sent] = Chan(None)
+        # Bounded too: a caller that gives up leaves its request here
+        self._requests: Chan[_Sent] = Chan(config.max_pending)
         # Guards the answers' changes. rt-io takes it as a caller leaves: only
         # the dict is touched under it, a key's own hash and comparison included
         self._lock = threading.Lock()
@@ -476,7 +484,10 @@ class _Answer:
                 return None
             self._sent += len(data) + _PER_VALUE
             self.ended = kind != _MORE
-            return self._post(frame)
+            sent = self._post(frame)
+            if self.ended:
+                self.room.close()  # another's reply() may be waiting for it
+            return sent
 
     def cut_off(self, *, waited: bool) -> bool:
         """End the request, which has no room, with a BacklogError; False, or

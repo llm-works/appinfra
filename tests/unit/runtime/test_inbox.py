@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Hashable
+from collections.abc import AsyncIterator, Callable, Hashable
 from operator import itemgetter
 from typing import Any
 
@@ -120,6 +120,25 @@ async def test_a_value_that_does_not_pickle_leaves_the_request_pending() -> None
         inbox.reply(key, threading.Lock())
     assert inbox.reply(key, "fine")
     assert await submit == "fine"
+
+
+def _broken() -> None:
+    raise ValueError("bad state")
+
+
+class Unloadable:
+    """One that pickles, and whose copy cannot be made."""
+
+    def __reduce__(self) -> tuple[Callable[[], None], tuple[()]]:
+        return _broken, ()
+
+
+async def test_a_value_that_does_not_load_says_so_at_its_caller() -> None:
+    inbox = Inbox(InboxConfig())
+    submit, key = await _taken(inbox, inbox.client(), "a")
+    assert inbox.reply(key, Unloadable())
+    with pytest.raises(RuntimeError, match="not be read: ValueError: bad state"):
+        await submit
 
 
 # -- keys ---------------------------------------------------------------------
@@ -244,6 +263,25 @@ async def test_a_reply_that_waits_returns_as_the_caller_leaves() -> None:
     async with Stream(inbox, "s") as stream:
         reply = await _waiting(inbox, stream.key, timeout=DUE)
     assert not await reply
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        lambda inbox, key: inbox.fail(key, ValueError("cancelled")),
+        lambda inbox, key: inbox.reply(key, "last"),
+        lambda inbox, key: not inbox.reply(key, "no room", final=False),
+    ],
+    ids=["fail", "last", "cut-off"],
+)
+async def test_a_reply_that_waits_returns_as_another_ends_the_request(
+    end: Callable[[Inbox, Hashable], bool],
+) -> None:
+    inbox = Inbox(SMALL)
+    async with Stream(inbox, "s") as stream:
+        reply = await _waiting(inbox, stream.key, timeout=None)
+        assert end(inbox, stream.key)
+        assert not await asyncio.wait_for(reply, DUE)
 
 
 async def test_a_stop_ends_the_wait_and_not_the_request() -> None:

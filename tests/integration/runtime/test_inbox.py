@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -72,6 +73,15 @@ def slowly(client: InboxClient, read_on: Chan[None]) -> tuple[int, str]:
     except BacklogError as e:
         end = str(e)
     return count, end
+
+
+def gives_up(client: InboxClient, times: int, done: Chan[None]) -> str:
+    """Leaves *times* requests at once, tells it is done, and waits on one more."""
+    for _ in range(times):
+        with contextlib.suppress(TimeoutError):
+            client.submit("left", timeout=0)
+    done.send(None, DUE)
+    return client.submit("stays", DUE)
 
 
 def handles_one(clients: Chan[InboxClient]) -> None:
@@ -142,6 +152,21 @@ def test_a_killed_callers_requests_end(rt: Runtime) -> None:
     assert wait_until(lambda: inbox.pending_count == 0)
     assert not inbox.reply(key, "late", final=False)
     assert caller.join(DUE)
+
+
+def test_no_more_than_max_pending_wait_for_a_handler_that_takes_none(
+    rt: Runtime,
+) -> None:
+    inbox, done = Inbox(InboxConfig(max_pending=2)), Chan[None](1)
+    caller = _isolated(rt, gives_up, inbox.client(), 10, done)
+    done.recv(DUE)
+    given = []
+    while not given or given[-1] != "stays":
+        key, body = inbox.recv(DUE)
+        given.append(body)
+    assert inbox.reply(key, "answer")
+    assert caller.wait(DUE) == "answer"
+    assert given == ["left", "left", "stays"]
 
 
 def test_a_sender_that_waits_loses_nothing_to_a_slow_reader(rt: Runtime) -> None:

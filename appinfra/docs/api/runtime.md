@@ -944,7 +944,7 @@ runtime:
 | `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float`, `float \| None` or `Optional[float]` in seconds or a duration |
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
 | `inbox.max_unread` | `16777216` | bytes of one request's answer that the caller of `Factory.inbox()`'s Inbox may leave unread before the next value finds no room; `null` for no limit |
-| `inbox.max_pending` | `100` | requests each process may have unanswered at once |
+| `inbox.max_pending` | `100` | requests each client may have unanswered at once |
 | `inbox.response_timeout` | `60s` | how long a caller waits for an answer, and between two values of a stream, unless it gives its own time; seconds or a duration |
 
 - a key left out keeps its default; an unknown key raises `ValueError`, so a misspelt one is not
@@ -1464,7 +1464,8 @@ async def ask(client: InboxClient) -> None:
     size = await client.asubmit("size", timeout=5.0)  # one answer
     async with aclosing(client.astream("items")) as items:  # one of many values
         async for item in items:
-            print(item, "of", size)
+            if item is not None:
+                print(item, "of", size)
 
 
 # where they are handled
@@ -1475,8 +1476,9 @@ for key, request in inbox:  # until inbox.close()
     if request == "size":
         inbox.reply(key, len(store))
     elif request == "items":
-        for n, item in enumerate(store, 1):
-            inbox.reply(key, item, final=n == len(store))
+        for item in store:
+            inbox.reply(key, item, final=False)
+        inbox.reply(key, None)  # ends the stream, of an empty store too
     else:
         inbox.fail(key, KeyError(request))
 ```
@@ -1484,6 +1486,8 @@ for key, request in inbox:  # until inbox.close()
 - `reply(key, value)` ends the request, `reply(key, value, final=False)` has more to come, and
   `fail(key, error)` ends it with an error, raised at the caller after the values before it. None
   of them waits, and each returns `False` once the request has ended
+- a stream ends with a value or an error. One that may be empty, or whose last value is not known as
+  it is sent, ends with a value both sides agree on, as the `None` above
 - `gone(key)` is a `StopSignal` set once the caller has left: it timed out, was stopped, closed its
   stream, or its process died. Given as `stop=` to the work's own waits, it ends work nobody waits
   for. A caller in another process may have left before its request is taken: the request can still
@@ -1500,11 +1504,15 @@ for key, request in inbox:  # until inbox.close()
   counter that restarts with its process, or an id a client chose, is not
 - `submit()` and `stream()` are for threads, `asubmit()` and `astream()` for coroutines. `timeout`
   bounds all of a `submit()` and each value of a `stream()`, by default `response_timeout`; `stop=`
-  ends the wait as for a Chan. Past `max_pending` unanswered requests of its process, a client
-  raises `RuntimeError`
+  ends the wait as for a Chan. A client with `max_pending` requests unanswered raises
+  `RuntimeError`; each `inbox.client()`, and each copy in another process, counts its own
+- no more than `max_pending` requests, of all clients, wait to be taken: while the handler takes
+  none, a further one waits to be sent, within its `timeout`. One whose caller gave up keeps its
+  place until the handler takes it
 - values and errors are pickled, in one process too. A value that does not pickle raises from
   `reply()`, and the request goes on; in place of such an error the caller gets a `RuntimeError`
-  naming it
+  naming it. One that does not unpickle at the caller, its class not importable there say, is a
+  `RuntimeError` naming why
 - `close()` takes no more requests; those taken can still be answered. A later request raises
   `ChanClosedError`, as does one to an `Inbox` whose process has ended. A caller already waiting as
   that process dies is not told: its wait ends at its timeout, or by its `stop`

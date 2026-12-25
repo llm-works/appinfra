@@ -644,7 +644,8 @@ async def process_handler(request: Request):
 request too, and `RuntimeError` when `max_pending` requests are already in flight. A request the
 main process failed (`inbox.fail(key, error)`) raises that error, from `submit()` and from
 `stream()`. Both raise `StoppedError` once the server is being stopped, unless their next value has
-come already: what was replied before a stop still reaches its client.
+come already: what was replied before a stop still reaches its client, within the
+[time open requests have](#subprocess-shutdown).
 
 `submit()` takes one reply, the first. One that gives up, timed out or cancelled, ends its request:
 `inbox.gone(key)` is set, and a later reply returns `False`.
@@ -818,12 +819,11 @@ def run_worker(inbox: Inbox) -> None:
     """Answer each request in turn; ends once the inbox is closed."""
     for key, request in inbox:
         try:
-            response = WorkResponse(
-                result=do_inference(request.prompt, request.max_tokens)
-            )
+            result = do_inference(request.prompt, request.max_tokens)
+            # In the try as well: it raises if the result does not pickle
+            inbox.reply(key, WorkResponse(result=result))
         except Exception as e:
-            response = WorkResponse(result="", error=str(e))
-        inbox.reply(key, response)
+            inbox.reply(key, WorkResponse(result="", error=str(e)))
 ```
 
 `inbox.close()` ends the loops once the requests already sent are taken; those taken can still be

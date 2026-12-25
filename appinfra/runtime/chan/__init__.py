@@ -27,7 +27,8 @@ both, the latest value of a state, and the stop signal their waits take."""
 # Leaves, under which no other lock is taken but IO's through a post:
 # LinkCodec._lock, Peers._cond, _ANSWERING and Inbox._lock. A lock of chan's user that rt-io
 # takes, in a control, a watcher or a post, must be a leaf too.
-# _Answer._lock, of inbox.py, comes before a Chan's: it is held to post to one.
+# _Answer._lock, of inbox.py, comes before 3: it is held to post to a Chan and to
+# close a Latest.
 # ThreadWaiter._lock is not a mutex: it parks its thread, and wake() releases it.
 
 from .chan import Chan, Reply
