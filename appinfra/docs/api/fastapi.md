@@ -688,12 +688,13 @@ async def sse_handler(request: Request):
 
 ### Slow Clients
 
-What a client has not read yet waits in the subprocess, up to `IPCConfig.max_unread` bytes per
-request (16 MB by default, `None` for no limit). `inbox.reply()` does not wait for a client: a value
-with more to come that finds that much unread ends the request. The client gets what was sent, then
-its response is broken off; `reply()` returns `False`, and `inbox.gone(key)` is set. A client that
-reads slowly thus holds up neither the thread that replies nor any other request, and its memory is
-bounded.
+What a client has not read yet waits in the subprocess. A value is sent, whatever its size, while
+less than `IPCConfig.max_unread` bytes of its request's answer wait there (16 MB by default, `None`
+for no limit). `inbox.reply()` does not wait for a client: a value with more to come that finds that
+much unread ends the request. The client gets what was sent, then its response is broken off;
+`reply()` returns `False`, and `inbox.gone(key)` is set. A client that reads slowly thus holds up
+neither the thread that replies nor any other request, and the memory it takes is bounded, by the
+limit and the size of single values.
 
 A producer that is to wait for a slow client instead gives a timeout: `inbox.reply(key, value,
 final=False, timeout=30.0)` waits up to 30 s for room, then ends the request and raises

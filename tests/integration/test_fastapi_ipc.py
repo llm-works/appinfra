@@ -179,10 +179,10 @@ class TestSubmit:
             server.stop(timeout=5.0)
             serving.close()
 
-    def test_a_reply_after_its_route_gave_up_reaches_no_other(
+    def test_a_request_its_route_gave_up_on_holds_up_no_other(
         self, rt: Runtime
     ) -> None:
-        """It is dropped; the next request gets its own."""
+        """Given to the parent or not, the next request gets its reply."""
         server = _start(rt)
         try:
             # Nobody answers yet: an answer already there would be in time
@@ -332,9 +332,14 @@ class TestInbox:
             inbox.close()
 
     def test_a_client_that_disconnects_ends_its_request(self, rt: Runtime) -> None:
+        """A late reply to it does not reach another one, pending meanwhile."""
         server = _start(rt)
         inbox = server.inbox
         url = f"http://127.0.0.1:{server.port}/live/x"
+        got: dict[str, Any] = {}
+        asking = threading.Thread(
+            target=lambda: got.update(_get(server, "/echo/other").json())
+        )
         try:
             with requests.get(url, stream=True, timeout=DUE) as resp:
                 key, _ = inbox.recv(timeout=DUE)
@@ -343,7 +348,12 @@ class TestInbox:
                 assert next(resp.iter_content(chunk_size=None)) == b"first"
                 assert not gone.is_set()
             assert gone.wait(DUE)
-            assert not inbox.reply(key, "more", final=False)
+            asking.start()
+            other, _ = inbox.recv(timeout=DUE)
+            assert not inbox.reply(key, "late")
+            assert inbox.reply(other, "its own")
+            _joined(asking)
+            assert got == {"result": "its own"}
             assert wait_until(lambda: inbox.pending_count == 0, DUE)
         finally:
             server.stop(timeout=5.0)

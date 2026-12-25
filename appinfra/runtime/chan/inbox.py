@@ -271,7 +271,7 @@ class Inbox:
         """An Inbox with the limits of *config*; *key* reads a request's key
         from it, None issues each a number."""
         self._config = config
-        self._key = key or _serial()
+        self._key = _serial() if key is None else key
         # Bounded too: a caller that gives up leaves its request here
         self._requests: Chan[_Sent] = Chan(config.max_pending)
         # Guards the answers' changes. rt-io takes it as a caller leaves: only

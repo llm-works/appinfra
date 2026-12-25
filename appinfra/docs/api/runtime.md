@@ -1494,9 +1494,10 @@ for key, request in inbox:  # until inbox.close()
   be given, its signal set a moment later
 - `max_unread` limits what one caller leaves unread, counted as each value's pickled size and 512
   bytes. A value with more to come that finds that much unread ends the request: the caller gets
-  what was sent, then a `BacklogError`, and `reply()` returns `False`. Given a `timeout`, `reply()`
-  waits for room instead, and raises `TimeoutError` as it ends the request. The last value always
-  goes, so one answer may be of any size. What is unread is held in the caller's process
+  what was sent, then a `BacklogError`, and `reply()` returns `False`. A value that finds less is
+  sent, whatever its size. Given a `timeout`, `reply()` waits for room instead, and raises
+  `TimeoutError` as it ends the request. The last value always goes, so one answer may be of any
+  size. What is unread is held in the caller's process
 - keys are numbers the `Inbox` issues, or what `Inbox(config, key=...)` reads from each request: its
   id, say. A request whose key another pending one has is refused, a `ValueError` at its caller.
   **An application's own keys must never repeat, however long it runs**: a late answer to a request

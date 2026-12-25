@@ -162,7 +162,7 @@ async def test_a_pending_key_is_refused_to_a_second_request() -> None:
 
 
 @pytest.mark.parametrize(
-    ("body", "why"), [({}, "KeyError: 'id'"), ({"id": []}, "TypeError: unhashable")]
+    ("body", "why"), [({}, "KeyError: 'id'"), ({"id": []}, "TypeError: .*unhashable")]
 )
 async def test_a_request_without_a_key_fails_alone(body: Any, why: str) -> None:
     inbox = Inbox(InboxConfig(), key=itemgetter("id"))
@@ -172,6 +172,19 @@ async def test_a_request_without_a_key_fails_alone(body: Any, why: str) -> None:
     with pytest.raises(ValueError, match=f"no key for the request: {why}"):
         await refused
     assert inbox.reply(key, "fine") and await fine == "fine"
+
+
+async def test_a_key_function_that_counts_as_false_is_used() -> None:
+    class ById(dict[int, Any]):
+        """Empty, so false."""
+
+        def __call__(self, body: Any) -> Any:
+            return body["id"]
+
+    inbox = Inbox(InboxConfig(), key=ById())
+    asked, key = await _taken(inbox, inbox.client(), {"id": 7})
+    assert key == 7
+    assert inbox.reply(7, "fine") and await asked == "fine"
 
 
 async def test_a_key_used_again_outlives_its_earlier_callers_leaving() -> None:
