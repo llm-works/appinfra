@@ -407,7 +407,6 @@ class TestServerSubprocessMode:
 
         def stopped(*_args, **_kwargs):
             server.stop(timeout=60.0)
-            run.state = TaskState.STOPPING
             if raised is not None:
                 raise raised
 

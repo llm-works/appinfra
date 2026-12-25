@@ -318,8 +318,10 @@ class Server:
     def _clean_up(self) -> None:
         """stop(), but a run being stopped already keeps the time it was given."""
         run = self._run
-        if run is not None and run.state is TaskState.STOPPING:
-            run.join()  # stop() would cancel it again, and the earlier deadline wins
+        if run is not None and (self._stop_asked or run.state is TaskState.STOPPING):
+            # stop() would cancel it again, and the earlier deadline wins. Not
+            # given the caller's stop: start() would end before the run does
+            run.join()
         self.stop()
 
     def _supervise(self, rt: Runtime) -> None:
