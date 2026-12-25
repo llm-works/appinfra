@@ -9,12 +9,15 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator, Callable, Hashable
 from operator import itemgetter
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import appinfra.runtime.chan.deadline as deadline_module
 from appinfra.runtime import (
     BacklogError,
+    Chan,
     ChanClosedError,
     Inbox,
     InboxClient,
@@ -22,6 +25,7 @@ from appinfra.runtime import (
     StoppedError,
     StopSignal,
 )
+from tests.helpers.loop_clock import settled
 
 pytestmark = pytest.mark.asyncio
 
@@ -305,6 +309,55 @@ async def test_a_wait_without_room_in_time_ends_the_request() -> None:
         assert await anext(stream.values) == BIG
         with pytest.raises(BacklogError):
             await anext(stream.values)
+
+
+# -- a stream's timeout -------------------------------------------------------
+
+
+@pytest.fixture
+def pass_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Moves the deadlines' clock, which stands still otherwise."""
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(deadline_module, "time", clock)
+    return lambda seconds: now.append(now.pop() + seconds)
+
+
+async def test_a_wait_to_be_sent_is_part_of_the_first_values(pass_time) -> None:
+    inbox = Inbox(InboxConfig(max_pending=1))
+    with pytest.raises(TimeoutError):  # its request fills the queue
+        await inbox.client().asubmit("left", timeout=0)
+    value = asyncio.ensure_future(anext(inbox.client().astream("waits", DUE)))
+    await asyncio.sleep(0)  # to its wait for room
+    pass_time(DUE)
+    assert (await inbox.arecv(DUE))[1] == "waits"
+    with pytest.raises(TimeoutError):
+        await settled(value)
+
+
+async def test_a_wait_to_be_sent_is_part_of_the_first_values_in_a_thread(
+    pass_time,
+) -> None:
+    class Full(Chan[Any]):
+        """Has room once the whole timeout has passed."""
+
+        def send(self, value: Any, timeout: Any = None, *, stop: Any = None) -> None:
+            pass_time(timeout)
+            super().send(value, 0)
+
+    values = InboxClient(Full(1), InboxConfig()).stream("waits", DUE)
+    with pytest.raises(TimeoutError):  # a RuntimeError, on a loop, for a wait
+        next(values)
+
+
+async def test_each_later_value_has_the_whole_timeout(pass_time) -> None:
+    inbox = Inbox(InboxConfig())
+    async with Stream(inbox, "s") as stream:
+        pass_time(DUE)
+        value = asyncio.ensure_future(anext(stream.values))
+        await asyncio.sleep(0)  # to its wait
+        assert inbox.reply(stream.key, "last")
+        assert await value == "last"
 
 
 # -- the client, and the end --------------------------------------------------

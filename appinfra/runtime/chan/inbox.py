@@ -41,8 +41,8 @@ _Sent = tuple[Any, Chan[_Frame], Chan[int]]
 # be read takes in memory besides
 _PER_VALUE = 512
 
-# Around a wait for room: its end without any, the time over or the caller gone,
-# is what the next send() finds
+# Around a wait for room: its end without any, the time over, the caller gone or
+# the request ended, is what the next send() finds
 _until_next_send = contextlib.suppress(TimeoutError, ClosedError)
 
 
@@ -91,7 +91,8 @@ class InboxClient:
     what the handler failed the request with, and:
 
         RuntimeError: If max_pending requests of this client are unanswered.
-        TimeoutError: If no answer, or next value, came within *timeout*.
+        TimeoutError: If no answer, or next value, came within *timeout*, also
+            as the Inbox's process ended meanwhile.
         StoppedError: If *stop* was set meanwhile.
         ClosedError: If the Inbox was closed, or its process had ended, before
             the request was sent.
@@ -159,12 +160,15 @@ class InboxClient:
         each within *timeout* seconds (None: the config's). Closing it early
         tells the handler that its caller is gone."""
         wait = self._timeout(timeout)
+        deadline = deadline_in(wait)  # the first value's, its request's sending too
         with self._asking() as asked:
-            self._requests.send(asked.sent(request), wait, stop=stop)
+            self._requests.send(asked.sent(request), time_left(deadline), stop=stop)
             last = False
             while not last:
-                value, last = asked.read(asked.frames.recv(wait, stop=stop))
+                frame = asked.frames.recv(time_left(deadline), stop=stop)
+                value, last = asked.read(frame)
                 yield value
+                deadline = deadline_in(wait)
 
     async def astream(
         self,
@@ -175,12 +179,16 @@ class InboxClient:
     ) -> AsyncIterator[Any]:
         """stream(), awaited; contextlib.aclosing() closes one left early."""
         wait = self._timeout(timeout)
+        deadline = deadline_in(wait)
         with self._asking() as asked:
-            await self._requests.asend(asked.sent(request), wait, stop=stop)
+            sent = asked.sent(request)
+            await self._requests.asend(sent, time_left(deadline), stop=stop)
             last = False
             while not last:
-                value, last = asked.read(await asked.frames.arecv(wait, stop=stop))
+                frame = await asked.frames.arecv(time_left(deadline), stop=stop)
+                value, last = asked.read(frame)
                 yield value
+                deadline = deadline_in(wait)
 
     @contextlib.contextmanager
     def _asking(self) -> Iterator[_Asked]:
@@ -453,7 +461,7 @@ class _Answer:
     def __init__(self, frames: Chan[_Frame], max_unread: int | None) -> None:
         self.gone = StopSignal()
         # Bytes the caller has read, as last told: a wait for room is on it.
-        # Closed as the caller leaves
+        # Closed as the caller leaves, or the request ends
         self.room = Latest(0)
         self.ended = False
         self._frames, self._max_unread = frames, max_unread
