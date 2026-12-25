@@ -484,8 +484,9 @@ def _left(deadline: float) -> float:
 
 
 def _end(task: Task, timeout: float) -> None:
-    """Stop *task*, killed past *timeout*; TimeoutError if it outlives that."""
-    if not task.cancel().join(timeout):
+    """Wait for *task*, cancelled already, to end, killed past *timeout*;
+    TimeoutError if it outlives that."""
+    if not task.join(timeout):
         task.kill().join()  # it ends, or is lost after the runtime's kill_timeout
     if task.lost:
         raise TimeoutError(f"{task.name}: still running after its kill")

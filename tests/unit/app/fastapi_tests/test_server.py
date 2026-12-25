@@ -411,6 +411,18 @@ class TestServerSubprocessMode:
 
         services.remove.assert_called_once_with("uvicorn-test", timeout=60.0)
 
+    def test_stop_does_not_cancel_the_removed_run_again(self, runtime_deps):
+        """A second cancel, given no timeout, would bring the runtime's
+        stop_timeout, and the earlier deadline kills."""
+        server = _subprocess_server()
+        server.start_subprocess()
+        run = runtime_deps["services"].remove.return_value = runtime_deps["run"]
+
+        server.stop(timeout=60.0)
+
+        run.cancel.assert_not_called()
+        run.join.assert_called_once()
+
     def test_stop_leaves_a_given_runtime_running(self, runtime_deps):
         given = MagicMock()
         server = _subprocess_server(runtime=given)
