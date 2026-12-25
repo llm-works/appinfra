@@ -142,6 +142,18 @@ class TestSignalHandling:
         # Should not raise - just returns silently
         manager._handle_signal(signal.SIGINT, None)
 
+    def test_each_signal_raises_while_repeating(self):
+        """In the block a later signal raises too; the first one's code stays."""
+        manager = ShutdownManager()
+
+        with manager.repeating():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                with pytest.raises(KeyboardInterrupt):
+                    manager._handle_signal(signum, None)
+
+        manager._handle_signal(signal.SIGINT, None)  # ignored again
+        assert manager.get_signal_return_code() == 143
+
     def test_get_signal_return_code_default(self):
         """Test get_signal_return_code returns 130 as default."""
         manager = ShutdownManager()

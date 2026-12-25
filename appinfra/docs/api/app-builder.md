@@ -28,6 +28,7 @@ class AppBuilder:
 | `.logging`   | display options, topic levels, handlers, extra fields    | `LoggingBuilder` |
 | `.tools`     | tools, commands, plugins, main tool                      | app-only         |
 | `.lifecycle` | hooks by event                                           | app-only         |
+| `.runtime()` | the app's runtime and its services; chained only         | app-only         |
 | `.version`   | semver, build info, tracked packages                     | app-only         |
 
 `.logging` is the standalone builder bound to the app: every method of
@@ -332,6 +333,42 @@ app = AppBuilder("myapp").lifecycle(startup=on_startup, shutdown=on_shutdown).bu
 conditions. The standard events are `startup`, `shutdown`, `tool_start`, `tool_end`, `error`,
 `before_parse`, `after_parse`, `before_setup` and `after_setup`; the keyword form accepts only
 those, so a misspelled name fails at the call. Custom event names go through `with_hook`.
+
+## runtime block
+
+An app can have one [runtime](runtime.md), with [services](service.md) on it. Without this block
+it has none.
+
+```python
+class MyService(Service):
+    name = "my-service"
+
+    def run(self) -> None:
+        self.stopping.wait()  # its work, until it is told to stop
+
+
+app = (
+    AppBuilder("myapp")
+    .runtime(name="default")
+    .with_service(MyService())
+    .with_service(lambda config: Poller(config.poller.url))
+    .done()
+    .tools(ServeTool(), main="serve")
+    .build()
+)
+```
+
+- `runtime(name="default")` names the runtime's entry in the config's
+  [`runtime:` section](runtime.md#configuration); without one it runs on the defaults.
+- `with_service(service)` takes a service, or a function that makes one from the app's config.
+- The runtime starts before the tool runs, its services with it. The app does not wait for them:
+  a tool that needs one calls `self.app.services.wait_ready("my-service")`.
+- `app.runtime` and `app.services` are the running `Runtime` and `Services`, for a tool to spawn
+  more on; both raise `RuntimeError` when none runs.
+- Once the tool returns, or on a Ctrl-C or SIGTERM, the services stop in order, before the
+  shutdown hooks run. A second signal kills what still runs.
+
+`examples/13_runtime/app_services.py` is a runnable one.
 
 ## version block
 

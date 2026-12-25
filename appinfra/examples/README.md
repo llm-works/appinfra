@@ -100,6 +100,7 @@ Concurrency patterns on tasks and channels, within a process and across processe
 - `tasks.py` - Spawn and join, error group, cancellation tree, deadline, heartbeat
 - `channels.py` - Pipeline, fan-out/fan-in, worker pool, semaphore, timeout, rate limiting
 - `processes.py` - Process Chans between a process and its process tasks
+- `app_services.py` - An App with a runtime and services, declared on its builder
 - `service_jobs.py` - A service that handles its own tasks' failures, timeouts and losses
 
 ## Running Examples

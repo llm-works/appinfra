@@ -857,9 +857,11 @@ the runtime, as [Stopping](#stopping) says.
 
 The runtime installs no signal handler: it acts on a `KeyboardInterrupt`, which Python raises
 for SIGINT unless a handler of the program's own does otherwise. The App framework's handler
-raises it for SIGINT and SIGTERM alike, and ignores any signal after the first: under it, a
-SIGTERM stops in order as a Ctrl-C does, and a second Ctrl-C does not kill. A plain script's
-SIGTERM ends it on the spot unless the script maps it:
+raises it for SIGINT and SIGTERM alike: under it, a SIGTERM stops in order as a Ctrl-C does. A
+second signal kills under the App's own runtime
+([`AppBuilder.runtime()`](app-builder.md#runtime-block)); with a runtime the program makes
+itself, the App ignores any signal after the first. A plain script's SIGTERM ends it on the
+spot unless the script maps it:
 
 ```python
 def _interrupt(signum: int, frame: object) -> None:

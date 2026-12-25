@@ -145,6 +145,9 @@ For API stability guarantees and deprecation policy, see
   services by their dependencies wherever they run (under the App framework, a SIGTERM too); a
   second Ctrl-C kills what still runs. Children lead process groups of their own unless
   `process.own_process_group` is `false`. See `examples/13_runtime/ctrl_c.py`.
+- `AppBuilder.runtime(name="default")` gives the App a runtime, with services on it by
+  `.with_service()`: started before the tool, stopped after it or on a signal, a second one
+  killing what still runs. A tool reaches them as `app.runtime` and `app.services`.
 
 ### Changed
 - `make check`'s test runs freeze the collected tests and their results out of the garbage

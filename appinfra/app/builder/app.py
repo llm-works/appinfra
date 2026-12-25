@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from ...config import Config, ConfigSpec
 from ...dot_dict import DotDict
@@ -47,6 +47,10 @@ from .configurer.tool import ToolConfigurer
 from .configurer.version import VersionConfigurer, _register_startup_hook
 from .hook import HookManager
 from .plugin import PluginManager
+
+if TYPE_CHECKING:
+    from ..core.runtime import RuntimeSpec
+    from .configurer.runtime import RuntimeConfigurer
 
 # Helper functions for AppBuilder.build()
 
@@ -155,6 +159,7 @@ def _initialize_foundation(app: App, builder: AppBuilder) -> None:
     """Initialize app foundation: flags and metadata."""
     # Config spec; resolved at App.setup() time.
     app._config_spec = builder._config_spec
+    app._runtime_spec = builder._runtime_spec
     app._standard_args = builder._standard_args.copy()
     # _standard_arg_overrides is dict[str, dict[str, Any]] — copy one level deeper
     # than _standard_args (dict[str, bool]) so per-arg overrides don't alias the
@@ -226,7 +231,7 @@ class AppBuilder:
     Top level carries identity only: the name (constructor), a description
     and an optional ``App`` subclass. Everything else lives on a block:
     ``.config``, ``.cli``, ``.logging``, ``.tools``, ``.lifecycle``,
-    ``.version``.
+    ``.runtime()``, ``.version``.
     """
 
     def __init__(self, name: str | None = None):
@@ -249,6 +254,8 @@ class AppBuilder:
         self._plugins: PluginManager = PluginManager()
         # .lifecycle
         self._hooks: HookManager = HookManager()
+        # .runtime()
+        self._runtime_spec: RuntimeSpec | None = None
         # .version
         self._version_packages: list[str] = []
         self._version_tracker: PackageVersionTracker | None = None
@@ -455,6 +462,26 @@ class AppBuilder:
         """
         block = LifecycleConfigurer(self)
         self._open(block)
+        return block
+
+    def runtime(self, name: str = "default") -> RuntimeConfigurer:
+        """
+        Runtime block: the App's one runtime, the entry *name* of the config's
+        runtime section, and its services.
+
+        Example:
+            AppBuilder("myapp").runtime().with_service(MyService()).done()
+        """
+        # Imported here: an App without a runtime never does
+        from ..core.runtime import RuntimeSpec
+        from .configurer.runtime import RuntimeConfigurer
+
+        if self._runtime_spec is not None:
+            raise ValueError("runtime() was already called: an App has one runtime")
+        spec = RuntimeSpec(name)
+        block = RuntimeConfigurer(self, spec)
+        self._open(block)
+        self._runtime_spec = spec
         return block
 
     @property

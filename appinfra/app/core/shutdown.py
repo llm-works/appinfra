@@ -11,6 +11,8 @@ to allow proper cleanup before shutdown.
 
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 
@@ -35,6 +37,7 @@ class ShutdownManager:
     def __init__(self) -> None:
         """Initialize shutdown manager."""
         self._shutting_down = False
+        self._repeating = False
         self._signal_return_code: int = 130  # Default to SIGINT
         self._original_handlers: dict[signal.Signals, Any] = {}
 
@@ -73,11 +76,23 @@ class ShutdownManager:
             frame: Current stack frame (unused)
         """
         if self._shutting_down:
+            if self._repeating:
+                raise KeyboardInterrupt()
             return  # Ignore duplicate signals
 
         self._shutting_down = True
         self._signal_return_code = 130 if signum == signal.SIGINT else 143
         raise KeyboardInterrupt()
+
+    @contextmanager
+    def repeating(self) -> Iterator[None]:
+        """Raise KeyboardInterrupt for each signal in the block, not the first
+        alone: a second one kills what a runtime still runs."""
+        self._repeating = True
+        try:
+            yield
+        finally:
+            self._repeating = False
 
     def is_shutting_down(self) -> bool:
         """Check if shutdown is in progress."""
