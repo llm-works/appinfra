@@ -335,21 +335,6 @@ async def test_a_wait_to_be_sent_is_part_of_the_first_values(pass_time) -> None:
         await settled(value)
 
 
-async def test_a_wait_to_be_sent_is_part_of_the_first_values_in_a_thread(
-    pass_time,
-) -> None:
-    class Full(Chan[Any]):
-        """Has room once the whole timeout has passed."""
-
-        def send(self, value: Any, timeout: Any = None, *, stop: Any = None) -> None:
-            pass_time(timeout)
-            super().send(value, 0)
-
-    values = InboxClient(Full(1), InboxConfig()).stream("waits", DUE)
-    with pytest.raises(TimeoutError):  # a RuntimeError, on a loop, for a wait
-        next(values)
-
-
 async def test_each_later_value_has_the_whole_timeout(pass_time) -> None:
     inbox = Inbox(InboxConfig())
     async with Stream(inbox, "s") as stream:
@@ -358,6 +343,25 @@ async def test_each_later_value_has_the_whole_timeout(pass_time) -> None:
         await asyncio.sleep(0)  # to its wait
         assert inbox.reply(stream.key, "last")
         assert await value == "last"
+
+
+async def test_stream_counts_its_timeout_as_astream_does(pass_time) -> None:
+    """On a loop, a recv() that may wait raises a RuntimeError."""
+    inbox = Inbox(InboxConfig())
+
+    class Slow(Chan[Any]):
+        """Has room once the whole timeout has passed; the answer starts then."""
+
+        def send(self, value: Any, timeout: Any = None, *, stop: Any = None) -> None:
+            pass_time(timeout)
+            super().send(value, 0)
+            assert inbox.reply(inbox.recv(0)[0], "first", final=False)
+
+    inbox._requests = Slow(1)  # Private
+    values = inbox.client().stream("s", DUE)
+    assert next(values) == "first"  # with no time left to wait
+    with pytest.raises(RuntimeError, match="may block"):  # the whole timeout
+        next(values)
 
 
 # -- the client, and the end --------------------------------------------------
