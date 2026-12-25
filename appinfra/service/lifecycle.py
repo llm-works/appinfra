@@ -43,7 +43,7 @@ def as_is(step: Step) -> Step:
 
 @sync_lane
 async def run_on_sync_lane(
-    service: Service, ready: Handoff, inbox: Chan[Message]
+    service: Service, launch_id: int, ready: Handoff, inbox: Chan[Message]
 ) -> Any:
     """run(), for a sync service: its steps in one context, as one plain
     function's; on a Scheduler, it holds a sync slot."""
@@ -51,18 +51,26 @@ async def run_on_sync_lane(
     # Entered by one step at a time: a call waits for its step to end, but on
     # the loop's closing, after which run() calls no step
     return await run(
-        service, ready, inbox, lambda step: functools.partial(context.run, step)
+        service,
+        launch_id,
+        ready,
+        inbox,
+        lambda step: functools.partial(context.run, step),
     )
 
 
 # The task's function itself for an AsyncService: a coroutine between it and
 # the service's own would stay for the service's life
 async def run(
-    service: Service, ready: Handoff, inbox: Chan[Message], steps: Steps
+    service: Service,
+    launch_id: int,
+    ready: Handoff,
+    inbox: Chan[Message],
+    steps: Steps,
 ) -> Any:
     """The lifecycle, each step called as *steps* gives it; returns what
     run() returned, or None if it retired and ended on its stop."""
-    news = _begin(service, ready, inbox)
+    news = _begin(service, launch_id, ready, inbox)
     me = this_task()
     try:
         with _setting_up(service):
@@ -119,12 +127,14 @@ def _skip_finalize(service: Service) -> None:
     service.lg.warning("finalize skipped: the runtime closed during run()", extra=extra)
 
 
-def _begin(service: Service, ready: Handoff, inbox: Chan[Message]) -> _News:
+def _begin(
+    service: Service, launch_id: int, ready: Handoff, inbox: Chan[Message]
+) -> _News:
     """Begin a run of *service*; returns what tells *inbox* of its readiness
     and its retirement."""
     me = this_task()
     service.stopping = me.stop
-    news = _News(me, ready, inbox)
+    news = _News(me, launch_id, ready, inbox)
     service._announce, service._retire = news.announce, news.retire
     return news
 
@@ -133,10 +143,13 @@ class _News:
     """What a run tells its Services' manager."""
 
     # One slotted object, not a closure per call: an idle service keeps it
-    __slots__ = ("_me", "_ready", "_inbox", "retired")
+    __slots__ = ("_me", "_launch_id", "_ready", "_inbox", "retired")
 
-    def __init__(self, me: TaskContext, ready: Handoff, inbox: Chan[Message]) -> None:
-        self._me, self._ready, self._inbox = me, ready, inbox
+    def __init__(
+        self, me: TaskContext, launch_id: int, ready: Handoff, inbox: Chan[Message]
+    ) -> None:
+        self._me, self._launch_id = me, launch_id
+        self._ready, self._inbox = ready, inbox
         self.retired = False  # True once retire() sets the stop
 
     def announce(self) -> None:
@@ -154,7 +167,7 @@ class _News:
         assert name is not None, "a service's task is named after it"
         # In this order: the manager is told before the end the stop brings, and
         # though this process dies next, with no end of its own to tell
-        self._tell(Retired(name, self._me.id))
+        self._tell(Retired(name, self._me.id, self._launch_id))
         with contextlib.suppress(ChanClosedError):
             self._inbox.flush()
         self.retired = True  # before the stop, which may end the run at once

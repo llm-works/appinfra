@@ -380,6 +380,26 @@ def test_a_factory_makes_the_service_of_each_run(
     assert made[1].stopping is not made[0].stopping  # its own run began on it
 
 
+def test_one_that_retires_once_replaced_ends_the_service(
+    services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
+) -> None:
+    """Though twice: from a thread that outlived its run, on that run's service."""
+    made: list[Crashes] = []
+
+    def make() -> Crashes:
+        made.append(Crashes(lg, "api", steps, go))
+        return made[-1]
+
+    services.spawn(make, target=LOCAL, restart=NOW)
+    for _ in range(2):
+        steps.recv(timeout=DUE)
+        go.send("fail")
+    steps.recv(timeout=DUE)
+    last = services.current("api", timeout=DUE)
+    made[0].retire()
+    assert services.current("api", after=last, timeout=DUE) is None
+
+
 def test_a_factory_asking_its_services_fails_its_restart_at_once(
     services: Services, lg: Logger, steps: Chan[int], go: Chan[str]
 ) -> None:

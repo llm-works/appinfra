@@ -255,7 +255,7 @@ def _launch(
     go: Promise[None] = Promise()
     ready: Readiness = Promise()
     gate = After(spawner, go)
-    task = spawn(gate, scope, service, ready, launch.target, inbox, ends)
+    task = spawn(gate, scope, launch, ready, inbox, ends)
     return task, Spawned(task.id, service.name, depends_on, go, ready, launch)
 
 

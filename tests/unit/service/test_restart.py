@@ -406,38 +406,36 @@ class TestRetireOnceEnded:
     """A run's Retired that comes after its end: from another thread, as it crashed."""
 
     def test_the_restart_due_is_dropped(self, book: Book, scope: FakeScope) -> None:
-        spawn(book, scope, 1, restart=ONCE)
+        run = spawn(book, scope, 1, restart=ONCE)
         book.ended(fail(scope, 1, RuntimeError()))
-        book.retired(Retired("svc", 1))
+        book.retired(Retired("svc", 1, run.launch_id))
         assert lookup(book).wait(0) is None
         book.expire(5.0)
         assert scope.respawned == []
 
-    @pytest.mark.parametrize("restarts", [1, 2])
     def test_the_restart_spawned_is_cancelled(
-        self, book: Book, scope: FakeScope, restarts: int
+        self, book: Book, scope: FakeScope
     ) -> None:
         """Though it runs: it knows nothing of the decision to end."""
-        spawn(book, scope, 1, restart=NOW)
-        task_id = 1
-        for _ in range(restarts):
-            book.ended(fail(scope, task_id, RuntimeError()))
-            book.expire(0.0)
-            task_id, _ = scope.respawned[-1]
-        book.retired(Retired("svc", 1))
+        run = spawn(book, scope, 1, restart=NOW)
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.expire(0.0)
+        ((task_id, _),) = scope.respawned
+        book.retired(Retired("svc", 1, run.launch_id))
         scope.tasks[task_id].cancel.assert_called_once_with(None)
 
     def test_another_service_of_its_name_is_left_alone(
         self, book: Book, scope: FakeScope
     ) -> None:
-        """Running, and with a restart due."""
-        spawn(book, scope, 1)
-        book.ended(fail(scope, 1, None))
-        spawn(book, scope, 2, restart=NOW)
-        book.retired(Retired("svc", 1))
-        scope.tasks[2].cancel.assert_not_called()
-        book.ended(fail(scope, 2, RuntimeError()))
-        book.retired(Retired("svc", 1))
+        """Running, and with a restart due; taken last, though its id is lower."""
+        run = spawn(book, scope, 2)
+        book.ended(fail(scope, 2, None))
+        spawn(book, scope, 1, restart=NOW)
+        retired = Retired("svc", 2, run.launch_id)
+        book.retired(retired)
+        scope.tasks[1].cancel.assert_not_called()
+        book.ended(fail(scope, 1, RuntimeError()))
+        book.retired(retired)
         book.expire(0.0)
         assert len(scope.respawned) == 1
 
