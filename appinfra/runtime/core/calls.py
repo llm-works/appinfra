@@ -168,9 +168,9 @@ _home: contextvars.ContextVar[Home | None] = contextvars.ContextVar(
 
 
 def hold(task_id: int, context: contextvars.Context) -> Home | None:
-    """Hold a call thread for the sync calls of task *task_id*,
-    whose context is *context*: the Home to close as the task ends. None if
-    the task has a home already, a process task child's main thread."""
+    """Hold a call thread for the sync calls of the task whose context is
+    *context*, and whose this_task().id is *task_id*: the Home to close as the
+    task ends. None if it has one already, a process task child's main thread."""
     home = context.run(_home.get)
     if home is not None and home.task_id == task_id:
         return None

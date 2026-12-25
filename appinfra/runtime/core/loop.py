@@ -196,7 +196,8 @@ class _LoopTask(_Task):
         try:
             fn, args = call
             if self._sync_lane:  # its sync calls on one thread, as a sync task's
-                self._home = calls.hold(self.id, self._context)
+                # Not self.id: a Scheduler's job makes its calls as its Task
+                self._home = calls.hold(self.known_id(), self._context)
             coro = fn(*args)
         except BaseException as e:  # No coroutine, or no thread for its calls
             if self._home is not None:

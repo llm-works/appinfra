@@ -340,8 +340,9 @@ services.spawn(Indexer(lg), target=Target.ISOLATED)
 Where it runs, a service adds this to what its runtime runs (see the runtime's
 [What runs](runtime.md#what-runs)), and no more: an `AsyncService` one coroutine, its
 lifecycle's, besides its own, and no thread; a `Service` one thread, and three coroutines on the
-event loop, which call its steps and wait for them. The manager is one thread, whatever the
-number of its services.
+event loop, which call its steps and wait for them. A `Scheduler`'s worker adds coroutines of its
+own for each service it runs, which start it and wait for its end: five for an `AsyncService`, six
+for a `Service`, and no thread. The manager is one thread, whatever the number of its services.
 
 On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
 task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an

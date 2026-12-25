@@ -4,12 +4,15 @@
 """Count what a runtime runs for units of one kind: ``python -m
 tests.e2e.runtime.census <kind> <first> <more>`` prints, as one JSON line, a
 snapshot of this process with none, *first*, *first* + *more* and again no
-units running, and how many processes the units ran in."""
+units running, and how many processes the units ran in. A kind that begins
+with "worker-" runs on a Scheduler of one worker, whose process the snapshots
+are of."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import itertools
 import json
@@ -111,7 +114,7 @@ class Units(Protocol):
     """Units of one kind, in a runtime."""
 
     def add(self, count: int) -> set[int]:
-        """Run *count* more; the processes they run in, once all do."""
+        """Run *count* more; once all do, the processes they report from."""
 
     def stop(self) -> None:
         """Stop every unit, and wait for each to end."""
@@ -137,12 +140,17 @@ class TaskUnits:
 
 
 class ServiceUnits:
-    """Idle services of one kind, in a Services of the caller's process."""
+    """Idle services of one kind, run on *target*; their Services' manager is in
+    the caller's process."""
 
     def __init__(
-        self, rt: Runtime, lg: Logger, make: Callable[[Logger, str], Service]
+        self,
+        rt: Runtime,
+        lg: Logger,
+        make: Callable[[Logger, str], Service],
+        target: Target,
     ) -> None:
-        config = Config(target=Target.LOCAL)
+        config = Config(target=target)
         self._services, self._lg, self._make = Services.start(rt, config), lg, make
         self._names = (f"svc-{i}" for i in itertools.count())
         self._tasks: list[Task] = []
@@ -155,7 +163,7 @@ class ServiceUnits:
         for task in added:
             task.wait_ready(DUE)
         self._tasks += added
-        return {os.getpid()}
+        return set()  # a service reports no process
 
     def stop(self) -> None:
         _stop(self._tasks)
@@ -176,23 +184,56 @@ def _workers(rt: Runtime) -> Scheduler:
     return Scheduler(rt, SchedulerPolicy(max_workers=2), kind=TaskKind.PROCESS)
 
 
+# What a kind begins with whose units run in, and are counted in, one worker
+_IN_WORKER = "worker-"
+
+# More slots of each kind than units, and the snapshot's own job: the worker
+# starts this many runners for async jobs, and then adds none
+_WORKER_SLOTS = 256
+
+
+def _one_worker(rt: Runtime) -> Scheduler:
+    """The runtime's spawner: a Scheduler of one worker process."""
+    policy = SchedulerPolicy(
+        max_workers=1, sync_slots=_WORKER_SLOTS, async_slots=_WORKER_SLOTS
+    )
+    return Scheduler(rt, policy, kind=TaskKind.PROCESS)
+
+
+async def _counted() -> dict[str, Any]:
+    """snapshot() of the worker this runs in, this job in it."""
+    return snapshot()
+
+
+def _worker_snapshot(rt: Runtime) -> dict[str, Any]:
+    """snapshot() of the one worker of *rt*'s spawner."""
+    found: dict[str, Any] = rt.spawn(_counted, target=Target.SCHED).wait(DUE)
+    return found
+
+
+_JOBS: dict[str, Callable[[Chan[int]], Any]] = {
+    "async-task": jobs.parked_async,
+    "sync-task": jobs.parked_sync,
+    "async-call": jobs.in_async_call,
+    "plain-call": jobs.in_plain_call,
+    "held-call": jobs.in_held_call,
+    "held-task": jobs.held_parked,
+    "uninterrupted-call": jobs.in_uninterrupted_call,
+}
+_SERVICES: dict[str, Callable[[Logger, str], Service]] = {
+    "async-service": jobs.Logging,
+    "sync-service": jobs.LoggingSync,
+}
+
+
 def _units(kind: str, rt: Runtime, lg: Logger) -> Units:
     """The units of *kind*, none running yet."""
-    local = {
-        "async-task": jobs.parked_async,
-        "sync-task": jobs.parked_sync,
-        "async-call": jobs.in_async_call,
-        "plain-call": jobs.in_plain_call,
-        "held-call": jobs.in_held_call,
-        "held-task": jobs.held_parked,
-        "uninterrupted-call": jobs.in_uninterrupted_call,
-    }
-    if kind in local:
-        return TaskUnits(rt, local[kind], Target.LOCAL)
-    if kind == "async-service":
-        return ServiceUnits(rt, lg, jobs.Logging)
-    if kind == "sync-service":
-        return ServiceUnits(rt, lg, jobs.LoggingSync)
+    unit = kind.removeprefix(_IN_WORKER)
+    target = Target.LOCAL if unit == kind else Target.SCHED
+    if unit in _JOBS:
+        return TaskUnits(rt, _JOBS[unit], target)
+    if unit in _SERVICES:
+        return ServiceUnits(rt, lg, _SERVICES[unit], target)
     if kind == "isolated":
         return TaskUnits(rt, jobs.parked_sync, Target.ISOLATED)
     if kind == "scheduled":
@@ -224,17 +265,20 @@ def census(kind: str, first: int, more: int) -> dict[str, Any]:
     """Snapshots with no, *first*, *first* + *more* and no units of *kind*
     again, and the processes the units ran in at each size."""
     lg = quiet_lg()
-    with _recording_starters(), Runtime(lg) as rt:
+    in_worker = kind.startswith(_IN_WORKER)
+    spawner = _one_worker if in_worker else None
+    with _recording_starters(), Runtime(lg, spawner=spawner) as rt:
+        taken = functools.partial(_worker_snapshot, rt) if in_worker else snapshot
         units = _units(kind, rt, lg)
-        snapshots, pids, children = [snapshot()], {os.getpid()}, []
+        snapshots, pids, children = [taken()], {os.getpid()}, []
         for count in (first, more):
             pids |= units.add(count)
             children.append(len(pids) - 1)
             if kind in _ON_LOOP:
                 rt.spawn(_settled).wait(DUE)
-            snapshots.append(snapshot())
+            snapshots.append(taken())
         units.stop()
-        snapshots.append(snapshot())
+        snapshots.append(taken())
     return {"snapshots": snapshots, "children": children}
 
 
