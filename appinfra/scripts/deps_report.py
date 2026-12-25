@@ -19,7 +19,8 @@ the installed one, and a status:
 - behind: a newer release within the range is not installed
 - capped: a newer release exists outside the range. "capped by web" names who
   excludes the newest one; without a name only the project does
-- limited by web: not capped, but CI installs a release web's range excludes
+- limited by web: CI installs a release web's range excludes, and capped does
+  not name web already
 - out of range: the installed version does not satisfy the range
 - no release fits: no known release satisfies the range, as when two requirers'
   ranges exclude each other; a fresh install fails
@@ -187,6 +188,8 @@ def transitive(graph: Graph, requires: RequiresLookup) -> Graph:
     walked: dict[str, frozenset[str]] = {}
     while queue:
         name = queue.pop()
+        if name == graph.root:
+            continue  # what it declares counts, not what an installed copy requires
         extras = frozenset(graph.deps[name].extras)
         if walked.get(name) == extras:
             continue
@@ -293,15 +296,16 @@ def status(
 def name_limiters(labels: list[str], by: list[str], ci_by: list[str]) -> list[str]:
     """``labels`` with who sets the limit: "capped by web (1 major)" for ``by``.
 
-    Without a capped label, "limited by web" is added for ``ci_by``, who excludes
-    the version CI installs.
+    "limited by web" is added for ``ci_by``, who excludes the version CI installs,
+    without those a capped label names.
     """
     if any(label.startswith(CAPPED) for label in labels):
         capped = f"{CAPPED} by {', '.join(by)}" if by else CAPPED
-        return [
+        labels = [
             capped + label.removeprefix(CAPPED) if label.startswith(CAPPED) else label
             for label in labels
         ]
+        ci_by = [who for who in ci_by if who not in by]
     return [*labels, f"{LIMITED} by {', '.join(ci_by)}"] if ci_by else labels
 
 
@@ -372,7 +376,7 @@ def _row(
     by, ci_by = graph.excluding(name, latest), graph.excluding(name, resolved)
     own_limit = set(by) <= {graph.root, *graph.own}
     # the project's own limit needs no name, unless CI installs past it
-    named = sorted({*by, *ci_by}) if ci_by or not own_limit else []
+    named = by if {*by} & {*ci_by} or not own_limit else []
     labels = name_limiters(labels, named, ci_by)
     return Row(installed, in_range, latest, labels, ci, bool(ci_by), own_limit)
 

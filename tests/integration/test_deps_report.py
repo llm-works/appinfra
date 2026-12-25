@@ -120,26 +120,40 @@ class TestReport:
             "capped by proj, proj[gpu] (2 minors)",
         ]
 
-    def test_a_package_ci_skips_is_named_as_the_limit(self, dr: ModuleType) -> None:
-        """web, which only the gpu group brings in, requires lib<1.1."""
+    @pytest.mark.parametrize(
+        ("own", "web", "expected"),
+        [
+            ("lib>=1", "lib<1.1", ["1.2*", "1.2", "capped by web (2 minors)"]),
+            # web allows 1.2, so only the project caps
+            (
+                "lib<1.2",
+                "lib!=1.1",
+                ["1.1*", "1.2", "capped (2 minors), limited by web"],
+            ),
+        ],
+    )
+    def test_a_package_ci_skips_is_named_as_the_limit(
+        self, dr, own, web, expected
+    ) -> None:  # type: ignore[no-untyped-def]
+        """web, which only the gpu group brings in, excludes the version CI gets."""
         project = {
             "name": "proj",
-            "dependencies": ["lib>=1"],
+            "dependencies": [own],
             "optional-dependencies": {"gpu": ["web"]},
         }
-        requires = {"web": ["lib<1.1"]}
-        lines = self.run(dr, False, project=project, requires=requires, ci_extras=[])
-        cols = {row[0]: row[1:] for row in self.table(lines)}
-        assert cols["lib"][3:] == ["1.1*", "1.1", "capped by web (1 minor)"]
+        args = {"project": project, "requires": {"web": [web]}, "ci_extras": []}
+        with patch.dict(self.INDEX, {"lib": V("1.0", "1.1", "1.2")}):
+            cols = {row[0]: row[1:] for row in self.table(self.run(dr, False, **args))}
+        assert cols["lib"][3:] == expected
         assert cols["web"][3] == "-"
 
     def test_a_project_required_back_is_still_itself(self, dr: ModuleType) -> None:
-        """web requires the project, under the canonical spelling of its name."""
+        """web requires the project, whose installed copy still requires old."""
         project = {"name": "My_Proj", "dependencies": ["lib<1.1", "web"]}
-        requires = {"web": ["my-proj"], "my-proj": ["lib<1.1"]}
+        requires = {"web": ["my-proj"], "my-proj": ["lib<1.1", "old"]}
         lines = self.run(dr, False, project=project, requires=requires)
         cols = {row[0]: row[1:] for row in self.table(lines)}
-        assert cols["lib"][5] == "capped (1 minor)"
+        assert cols["lib"][5] == "capped (1 minor)" and "old" not in cols
 
     def test_the_limit_is_named_for_a_package_that_is_not_capped(
         self, dr: ModuleType
