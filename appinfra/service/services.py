@@ -72,22 +72,17 @@ class Services(Task):
         config: Config,
         *,
         scope: Scope[Any] | None = None,
-        timeout: float | None = None,
-        stop: StopSignal | None = None,
     ) -> Services:
-        """Start the manager task on *spawner*, a Runtime as a rule, which
-        spawns the services too; returns once it runs, which a full Pool or an
-        unsettled After holds back. It is in *scope*, or if None belongs to
-        *spawner*, a Runtime or this_task(). Not for an event loop's thread.
-        Given up on, the task is cancelled.
+        """Start the manager task; returns once it runs. *spawner*, a Runtime
+        as a rule, spawns the services alone: a Pool of N runs N of them. The
+        manager is in *scope*, or if None belongs to *spawner*, a Runtime or
+        this_task(). Not for an event loop's thread.
 
         Raises:
             RuntimeError: On an event loop's thread, or if the task ended
                 before it ran.
             TypeError: For a Scope as *spawner*, for a *scope* that is none,
                 or, with no *scope*, for a *spawner* that can own none.
-            TimeoutError: If it has not run within *timeout* seconds.
-            StoppedError: If *stop* is set meanwhile.
         """
         if asyncio._get_running_loop() is not None:  # before a manager is left
             raise RuntimeError(
@@ -99,7 +94,9 @@ class Services(Task):
         up: Promise[Scope[ServiceTask] | None] = Promise()
         done: Chan[TaskDone] = Chan(None)
         thread: list[int] = []
-        manager = spawner.spawn(
+        # Through its scope, not *spawner*: what that one holds back or bounds is
+        # the services
+        manager = Scope(_owner(spawner, scope), task_type=cls).spawn(
             _manage,
             spawner,
             inbox,
@@ -109,9 +106,8 @@ class Services(Task):
             name="services",
             target=Target.LOCAL,
             done=done,
-            scope=Scope(_owner(spawner, scope), task_type=cls),
         )
-        services = _scope_of(manager, up, done, timeout, stop)
+        services = _scope_of(manager, up, done)
         if services is None:
             raise RuntimeError("the Services ended before it started")
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
@@ -306,16 +302,13 @@ def _scope_of(
     manager: Task,
     up: Promise[Scope[ServiceTask] | None],
     done: Chan[TaskDone],
-    timeout: float | None,
-    stop: StopSignal | None,
 ) -> Scope[ServiceTask] | None:
     """The services' scope, which *manager* settles *up* with as it runs;
-    None if *done* tells it ended first. TimeoutError, StoppedError as
-    select(), *manager* then cancelled."""
+    None if *done* tells it ended first."""
     try:
-        select(ChanRecv(up), ChanRecv(done), timeout=timeout, stop=stop)
-    except BaseException:
-        manager.cancel()  # given up on: not left to take a slot later
+        select(ChanRecv(up), ChanRecv(done))
+    except BaseException:  # Ctrl-C: the caller gets no handle to stop it with
+        manager.cancel()
         raise
     # A no-op if it ran: then its scope, though it may have ended since
     up.settle(None)
@@ -329,9 +322,9 @@ def _manage(
     up: Promise[Scope[ServiceTask] | None],
     thread: list[int],
 ) -> None:
-    """The manager task's function: *spawner* spawns the services, as it did
-    the manager, in a scope of its own, so a cancel that reaches it reaches
-    them, in their order."""
+    """The manager task's function: *spawner* spawns the services, in a scope
+    of the manager's own, so a cancel that reaches it reaches them, in their
+    order."""
     me = this_task()
     thread.append(threading.get_ident())
     with ServicesScope(me, task_type=ServiceTask) as services:

@@ -74,20 +74,21 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, config, *, scope=None, timeout=None, stop=None)` starts the manager task
-on `spawner`, a `Runtime` as a rule, and returns it once it runs: a `Services`, which is a `Task`.
-It belongs to `spawner`, a `Runtime` or a task's `this_task()`, or to `scope`, a
-[`Scope`](runtime.md#scope), and is cancelled with it. Another spawner owns nothing: with one,
-`scope` is required, as in `Services.start(Pool(rt, 9), config, scope=Scope(rt))`, or `start()`
-raises `TypeError`.
+`Services.start(spawner, config, *, scope=None)` starts the manager task and returns it once it
+runs: a `Services`, which is a `Task`. It belongs to `spawner`, a `Runtime` or a task's
+`this_task()`, or to `scope`, a [`Scope`](runtime.md#scope), and is cancelled with it. Another
+spawner owns nothing: with one, `scope` is required, as in
+`Services.start(Pool(rt, 8), config, scope=Scope(rt))`, or `start()` raises `TypeError`.
 
-With a `Runtime` it runs at once; a `Pool` with no free slot, or an `After` whose promise is not
-settled yet, holds the task back, and `start()` with it: `timeout` and `stop` bound the wait, with
-`TimeoutError` or `StoppedError`, and the task is then cancelled. It waits, so it is not for an
-event loop's thread: there it raises `RuntimeError`, as it does if the task ended before it ran.
+`spawner` spawns the services, their restarts included, and not the manager: a
+[`Pool`](runtime.md#pool) of N runs N services at once, the others pending until a slot frees, and
+an [`After`](runtime.md#after) holds them all until its promise is settled. A service waiting for
+those in its `depends_on` takes no slot meanwhile.
+
 The manager runs in the caller's process; its services run where `spawn()` or `config.target`
-says (see [Where services run](#where-services-run)). A `Pool` as the spawner gives the manager
-one of its slots while it runs, so a pool of N runs at most N-1 services.
+says (see [Where services run](#where-services-run)). `start()` waits for the manager's thread to
+run, so it is not for an event loop's thread: there it raises `RuntimeError`, as it does if the
+task ended before it ran.
 
 `services.spawn(service, target=..., restart=...)` returns the `ServiceTask` of the service's
 first run at once, before the service is ready, and before it starts. In place of a service it
