@@ -20,7 +20,8 @@ class UvicornConfig:
     access_log: bool = False
     ssl_keyfile: str | None = None
     ssl_certfile: str | None = None
-    timeout_graceful_shutdown: int | None = None
+    # Within what a stop gives: 5 s of stop(), 2.9 s as the runtime shuts down
+    timeout_graceful_shutdown: int | None = 2
 
     def to_uvicorn_kwargs(self) -> dict[str, Any]:
         """uvicorn.run()'s keywords; unset ones left to uvicorn's defaults."""

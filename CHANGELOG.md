@@ -49,8 +49,6 @@ For API stability guarantees and deprecation policy, see
   `TypeError`.
 - `Chan.flush()`: on a channel of another process, wait until what was posted is written to the
   link, so that it arrives though the sender's process then dies.
-- `UvicornConfig.timeout_graceful_shutdown` (`with_timeout_graceful_shutdown()`), uvicorn's setting:
-  the seconds it waits for open requests as it shuts down; no limit unless set, as before.
 - `Inbox`, in `appinfra.runtime`: requests from any process, each answered by its key with one value
   or a stream, from any thread or event loop. It tells when a caller has left, and limits what a
   slow one leaves unread. `Factory.inbox()` reads its limits from a runtime section.
@@ -182,8 +180,10 @@ For API stability guarantees and deprecation policy, see
   former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
   records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
-- A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
-  process keeps what its route has not read.
+- **Breaking:** a FastAPI server that shuts down gives open requests 2 s to end, then cancels them
+  and runs its shutdown callbacks; it waited without a limit.
+  `UvicornConfig.timeout_graceful_shutdown` (`with_timeout_graceful_shutdown()`), uvicorn's
+  setting, changes the seconds; `None` for no limit.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
   contract: `execute()` is `run()`, `teardown()` is `finalize()`, readiness is announced with
   `ready()`, and `is_healthy()` is gone.

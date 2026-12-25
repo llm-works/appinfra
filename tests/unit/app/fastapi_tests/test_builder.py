@@ -521,14 +521,15 @@ class TestUvicornConfigurer:
 
         assert builder._api.uvicorn.timeout_keep_alive == 30
 
-    def test_timeout_graceful_shutdown(self, mock_lg):
+    @pytest.mark.parametrize("timeout", [4, None])
+    def test_timeout_graceful_shutdown(self, mock_lg, timeout: int | None):
         """Test timeout_graceful_shutdown configuration."""
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
-        builder.uvicorn.with_timeout_graceful_shutdown(4).done()
+        builder.uvicorn.with_timeout_graceful_shutdown(timeout).done()
 
-        assert builder._api.uvicorn.timeout_graceful_shutdown == 4
+        assert builder._api.uvicorn.timeout_graceful_shutdown == timeout
 
     def test_limit_concurrency(self, mock_lg):
         """Test limit_concurrency configuration."""

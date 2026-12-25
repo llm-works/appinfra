@@ -19,6 +19,7 @@ def test_each_section_loads_into_its_config() -> None:
     ipc = IPCConfig(**config["ipc"])
     api = ApiConfig(**config["api"], ipc=ipc)
     uvicorn = UvicornConfig(**config["uvicorn"])
-    assert (api.port, api.ipc, uvicorn.workers) == (8000, ipc, 1)
+    assert (api.port, api.ipc) == (8000, ipc)
+    assert uvicorn == UvicornConfig()  # the file shows the defaults
     assert api.telemetry == {"logs": False}
     assert (api.response_timeout, ipc.response_timeout) == (60.0, 60.0)

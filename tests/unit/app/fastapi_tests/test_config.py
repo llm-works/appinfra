@@ -62,10 +62,15 @@ class TestUvicornConfig:
         assert kwargs["backlog"] == 2048
         assert kwargs["log_level"] == "warning"
         assert kwargs["access_log"] is False
-        assert "timeout_graceful_shutdown" not in kwargs  # None excluded
+        assert kwargs["timeout_graceful_shutdown"] == 2
         assert "limit_concurrency" not in kwargs  # None excluded
         assert "limit_max_requests" not in kwargs  # None excluded
         assert "ssl_keyfile" not in kwargs  # None excluded
+
+    def test_no_limit_on_the_wait_for_open_requests(self):
+        """None leaves uvicorn's own default, which is no limit."""
+        kwargs = UvicornConfig(timeout_graceful_shutdown=None).to_uvicorn_kwargs()
+        assert "timeout_graceful_shutdown" not in kwargs
 
     def test_to_uvicorn_kwargs_full(self):
         """Test kwargs generation with all options."""
