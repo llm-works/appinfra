@@ -23,6 +23,7 @@ class UvicornFields(TypedDict, total=False):
 
     workers: int
     timeout_keep_alive: int
+    timeout_graceful_shutdown: int | None
     limit_concurrency: int | None
     limit_max_requests: int | None
     backlog: int
@@ -52,6 +53,11 @@ class UvicornConfigurer(Generic[P]):
     def with_timeout_keep_alive(self, timeout: int) -> Self:
         """Set keep-alive timeout in seconds."""
         self._config.timeout_keep_alive = timeout
+        return self
+
+    def with_timeout_graceful_shutdown(self, timeout: int) -> Self:
+        """Set the seconds uvicorn waits for open requests as it shuts down."""
+        self._config.timeout_graceful_shutdown = timeout
         return self
 
     def with_limit_concurrency(self, limit: int) -> Self:

@@ -51,6 +51,8 @@ For API stability guarantees and deprecation policy, see
   link, so that it arrives though the sender's process then dies.
 - `IPCConfig.reply_capacity` (`with_reply_capacity()`): the unread values a FastAPI IPC stream's
   reply Chan holds; `None` makes it unbounded.
+- `UvicornConfig.timeout_graceful_shutdown` (`with_timeout_graceful_shutdown()`), uvicorn's setting:
+  the seconds it waits for open requests as it shuts down; no limit unless set, as before.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
   that closes it as the response ends, its client gone included.
 - `Task.cancel(timeout)` and `Scope.cancel(timeout)` kill what still runs once `timeout` has run

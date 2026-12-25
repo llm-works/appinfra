@@ -554,6 +554,7 @@ server = (
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
     .with_timeout_keep_alive(30)
+    .with_timeout_graceful_shutdown(3)  # see Subprocess Shutdown
     .with_limit_concurrency(100)
     .with_limit_max_requests(1000)
     .with_backlog(4096)
@@ -610,6 +611,11 @@ timeout. A stop and the parent's death both stop the subprocess's run, failing t
 with `StoppedError` (from `appinfra.runtime`); a call still out on a dead parent's link fails with
 `ClosedError` (from `appinfra.runtime.chan`). Unhandled, either becomes a 500; an exception
 handler can map it to another status such as 503.
+
+uvicorn waits for open requests before it runs the shutdown callbacks, by default without a limit:
+one client that stops reading holds it until `stop()` kills the subprocess, and the callbacks do not
+run. `UvicornConfig.timeout_graceful_shutdown`, uvicorn's own setting, limits that wait in seconds;
+set it below `stop()`'s `timeout`, with time left for the callbacks.
 
 ## IPCChannel
 
@@ -918,6 +924,7 @@ from appinfra.app.fastapi import UvicornConfig
 config = UvicornConfig(
     workers=4,  # Worker processes
     timeout_keep_alive=5,  # Keep-alive timeout
+    timeout_graceful_shutdown=None,  # Seconds to wait for open requests at shutdown
     limit_concurrency=None,  # Max concurrent connections
     limit_max_requests=None,  # Max requests per worker
     backlog=2048,  # Socket backlog

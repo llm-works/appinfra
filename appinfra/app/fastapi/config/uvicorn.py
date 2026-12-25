@@ -13,6 +13,7 @@ class UvicornConfig:
 
     workers: int = 1
     timeout_keep_alive: int = 5
+    timeout_graceful_shutdown: int | None = None
     limit_concurrency: int | None = None
     limit_max_requests: int | None = None
     backlog: int = 2048
@@ -30,6 +31,9 @@ class UvicornConfig:
             "log_level": self.log_level,
             "access_log": self.access_log,
         }
+
+        if self.timeout_graceful_shutdown is not None:
+            kwargs["timeout_graceful_shutdown"] = self.timeout_graceful_shutdown
 
         if self.limit_concurrency is not None:
             kwargs["limit_concurrency"] = self.limit_concurrency

@@ -57,6 +57,7 @@ class TestUvicornConfig:
         assert kwargs["backlog"] == 2048
         assert kwargs["log_level"] == "warning"
         assert kwargs["access_log"] is False
+        assert "timeout_graceful_shutdown" not in kwargs  # None excluded
         assert "limit_concurrency" not in kwargs  # None excluded
         assert "limit_max_requests" not in kwargs  # None excluded
         assert "ssl_keyfile" not in kwargs  # None excluded
@@ -66,6 +67,7 @@ class TestUvicornConfig:
         config = UvicornConfig(
             workers=4,
             timeout_keep_alive=30,
+            timeout_graceful_shutdown=0,
             limit_concurrency=100,
             limit_max_requests=1000,
             log_level="info",
@@ -77,6 +79,7 @@ class TestUvicornConfig:
 
         assert kwargs["workers"] == 4
         assert kwargs["timeout_keep_alive"] == 30
+        assert kwargs["timeout_graceful_shutdown"] == 0  # not taken as unset
         assert kwargs["limit_concurrency"] == 100
         assert kwargs["limit_max_requests"] == 1000
         assert kwargs["log_level"] == "info"
