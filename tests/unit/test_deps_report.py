@@ -29,6 +29,11 @@ def dr(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return load_deps_report(monkeypatch)
 
 
+def graph_of(dr: ModuleType, own: str, web: str) -> Any:
+    """The graph of a project requiring ``own`` and web, which requires ``web``."""
+    return dr.transitive(dr.declared([own, "web"], "proj"), {"web": [web]}.get)
+
+
 class TestGraph:
     REQUIRES = {
         "a": ["b>=1", "c; extra == 'fast'", "nope; python_version < '3.0'"],
@@ -70,40 +75,22 @@ class TestGraph:
 
 
 class TestLimiters:
-    """Who sets a limit: cap_setters() and name_limiters()."""
-
-    PROJECT = {
-        "name": "proj",
-        "dependencies": ["a<3", "web"],
-        "optional-dependencies": {"gpu": ["a<2"]},
-    }
-
-    def graph(self, dr: ModuleType, web: str) -> Any:
-        """The project's graph with ``web`` installed, requiring the given range of a."""
-        declared = dr.declared(["a<3", "web", "a<2"], "proj")
-        graph = dr.transitive(declared, {"web": [web]}.get)
-        graph.own = dr.own_ranges(self.PROJECT)
-        return graph
+    """Who the status names as setting a limit."""
 
     @pytest.mark.parametrize(
-        ("web", "in_range", "expected"),
+        ("own", "web", "expected"),
         [
-            ("a<1.5", "1.4", ["web"]),  # web's limit comes first
-            ("a<2", "1.9", ["proj[gpu]", "web"]),  # both hold 2.1 back
+            ("a<2", "a", "capped (2 majors)"),  # only the project's own limit
+            ("a<3", "a!=2.1", "capped (2 majors)"),  # web allows 3.0
+            ("a!=2.1", "a<3", "capped by web (2 majors)"),  # the project allows 3.0
+            ("a<2", "a<3", "capped by proj, web (2 majors)"),  # both exclude 3.0
         ],
     )
-    def test_cap_setters(self, dr, web, in_range, expected) -> None:  # type: ignore[no-untyped-def]
-        versions = V("1.4", "1.9", "2.1", "3.0")
-        setters = dr.cap_setters(self.graph(dr, web), "a", versions, v(in_range), False)
-        assert setters == expected
-
-    def test_a_pre_release_past_the_range_counts_only_when_asked(
-        self, dr: ModuleType
-    ) -> None:
-        graph = self.graph(dr, "a!=1.10rc1")
-        versions = V("1.9", "1.10rc1", "2.1")
-        assert dr.cap_setters(graph, "a", versions, v("1.9"), False) == []
-        assert dr.cap_setters(graph, "a", versions, v("1.9"), True) == ["web"]
+    def test_who_excludes_the_newest_release(self, dr, own, web, expected) -> None:  # type: ignore[no-untyped-def]
+        graph, versions = graph_of(dr, own, web), {"a": V("1.9", "2.1", "3.0")}
+        found = {"a": v("1.9")}.get
+        rows = dr.build_rows(graph, graph, ["a"], found, versions, set(), False)
+        assert rows["a"].status == [expected]
 
     @pytest.mark.parametrize(
         ("labels", "expected"),
@@ -113,7 +100,7 @@ class TestLimiters:
         ],
     )
     def test_name_limiters(self, dr, labels, expected) -> None:  # type: ignore[no-untyped-def]
-        named = dr.name_limiters(labels, ["a", "web"], ci_outside=False)
+        named = dr.name_limiters(labels, ["a", "web"], ci_by=[])
         assert named == [*labels[:-1], expected]
 
 
@@ -523,6 +510,8 @@ class TestColor:
             ("a<2", "a", "1.9", ["", "gap1", ""]),  # capped: raise the ceil
             ("a<2", "a", "1.4", ["", "gap1", "ci"]),  # both
             ("a==1.9", "a", "1.9", ["gap1", "", ""]),  # a pin is in the floor column
+            ("a==1.*", "a<3", "1.9", ["gap1", "", ""]),  # web's ceil allows 2.1
+            ("a!=2.1", "a<3", "1.9", ["", "", ""]),  # an exclusion is not shown
             ("a<3", "a<2", "1.9", ["", "", ""]),  # web's to raise
             ("a<2", "a<2", "1.9", ["", "", ""]),  # raising one alone changes nothing
             ("a<2", "a", "2.1", ["", "", "red"]),  # out of range
@@ -532,8 +521,7 @@ class TestColor:
     def test_the_column_to_change_has_the_color_of_the_status(
         self, dr, own, web, installed, expected
     ) -> None:  # type: ignore[no-untyped-def]
-        graph = dr.transitive(dr.declared([own, "web"], "proj"), {"web": [web]}.get)
-        graph.own = dr.own_ranges({"name": "proj", "dependencies": [own, "web"]})
+        graph = graph_of(dr, own, web)
         versions = {"a": V("1.4", "1.9", "2.1")}
         found = {"a": v(installed)}.get
         rows = dr.build_rows(graph, graph, ["a", "web"], found, versions, set(), False)

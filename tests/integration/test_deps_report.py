@@ -104,18 +104,20 @@ class TestReport:
         """A group CI skips cannot cap what CI installs: lib<1.1 is in gpu only."""
         project = {
             "name": "proj",
-            "dependencies": ["lib>=1"],
+            "dependencies": ["lib>=1,<1.2"],
             "optional-dependencies": {"gpu": ["lib<1.1"]},
         }
-        every = self.table(self.run(dr, False, project=project))
-        ci_only = self.table(self.run(dr, False, project=project, ci_extras=[]))
+        with patch.dict(self.INDEX, {"lib": V("1.0", "1.1", "1.2")}):
+            every = self.table(self.run(dr, False, project=project))
+            ci_only = self.table(self.run(dr, False, project=project, ci_extras=[]))
         # with gpu, a fresh install keeps lib 1.0, and the cap is the project's own;
-        # without it, CI gets 1.1, which the range shown does not explain
-        assert {r[0]: r[4:] for r in every}["lib"] == ["✓", "1.1", "capped (1 minor)"]
+        # without it, CI gets 1.1, which the range shown does not explain. Both limits
+        # hold 1.2 back
+        assert {r[0]: r[4:] for r in every}["lib"] == ["✓", "1.2", "capped (2 minors)"]
         assert {r[0]: r[4:] for r in ci_only}["lib"] == [
             "1.1*",
-            "1.1",
-            "capped by proj[gpu] (1 minor)",
+            "1.2",
+            "capped by proj, proj[gpu] (2 minors)",
         ]
 
     def test_a_package_ci_skips_is_named_as_the_limit(self, dr: ModuleType) -> None:
@@ -130,6 +132,14 @@ class TestReport:
         cols = {row[0]: row[1:] for row in self.table(lines)}
         assert cols["lib"][3:] == ["1.1*", "1.1", "capped by web (1 minor)"]
         assert cols["web"][3] == "-"
+
+    def test_a_project_required_back_is_still_itself(self, dr: ModuleType) -> None:
+        """web requires the project, under the canonical spelling of its name."""
+        project = {"name": "My_Proj", "dependencies": ["lib<1.1", "web"]}
+        requires = {"web": ["my-proj"], "my-proj": ["lib<1.1"]}
+        lines = self.run(dr, False, project=project, requires=requires)
+        cols = {row[0]: row[1:] for row in self.table(lines)}
+        assert cols["lib"][5] == "capped (1 minor)"
 
     def test_the_limit_is_named_for_a_package_that_is_not_capped(
         self, dr: ModuleType
@@ -210,8 +220,8 @@ class TestReport:
         assert lines[-5:] == [
             "ci: ✓ = CI installs the same version, - = CI does not install it, else "
             "the version it installs",
-            "    ? = not known, * = outside the limit the status names, as CI does not "
-            "install what sets it",
+            "    ? = not known, * = outside a limit CI does not have, which the status "
+            "names (capped/limited by)",
             "available: newest release, if newer than the installed one",
             "status: ✓ = nothing to do, behind = upgrade the installed version, capped = "
             "raise the ceil,",

@@ -178,8 +178,8 @@ targets query the index, so they are not part of `make check`. Flags such as `--
 `--no-color` go in `APPINFRA_DEV_DEPS_ARGS`.
 
 `floor` and `ceil` combine the ranges of every package that requires the dependency. When another
-package holds a newer release back, the status names it: `capped by web (1 major)`. A cap without
-a name is the project's own.
+package excludes the newest release, the status names everyone who does: `capped by web (1 major)`.
+A cap without a name is the project's own.
 
 The status says what to do, and the column to change has its color:
 
@@ -190,6 +190,11 @@ The status says what to do, and the column to change has its color:
 | `missing`, `out of range` | run `make setup` | `installed` |
 | `capped`, `capped by myproj[gpu]` | raise the project's ceiling, or its pin | `ceil`, or `floor` for a pin |
 | `capped by web` | nothing here: `web` has to allow the release first | |
+| `capped by myproj, web` | raise the project's ceiling; `web` has to allow the release too | |
+| `limited by web` | nothing; it says why the `ci` version has a `*`, see below | |
+| `no release fits` | relax one of the ranges that exclude each other | |
+
+`local`, `pre-release` and `unknown` only describe the package.
 
 `ci` shows `?` when that version is not known, as for a package installed from a local path. It is
 resolved for the running Python. Where CI's Python versions get different releases, that is usually

@@ -18,7 +18,7 @@ the installed one, and a status:
 - ✓: up to date, the newest release within the range is installed
 - behind: a newer release within the range is not installed
 - capped: a newer release exists outside the range. "capped by web" names who
-  holds it back; without a name it is the project's own range
+  excludes the newest one; without a name only the project does
 - limited by web: not capped, but CI installs a release web's range excludes
 - out of range: the installed version does not satisfy the range
 - no release fits: no known release satisfies the range, as when two requirers'
@@ -33,7 +33,8 @@ Behind and capped say how far that release is: "(3 majors)", "(2 minors)" or
 "(patch)"; below 1.0 the minor counts as the major.
 
 The column to change has the color of the status: installed when behind, missing
-or out of range, ceil when only the project's own range is the limit.
+or out of range; ceil, or floor for a pin, when only the project's own range
+excludes the newest release.
 
 ``--deep`` shows the whole tree of installed dependencies; a package's range
 on each line is what its parent requires, its status uses every requirer's
@@ -110,8 +111,10 @@ class Graph:
         edges[name] = edges.get(name, SpecifierSet()) & req.specifier
         return name
 
-    def excluding(self, name: str, release: Version) -> list[str]:
+    def excluding(self, name: str, release: Version | None) -> list[str]:
         """Who requires ``name`` in a range without ``release``, by distribution or ``own`` key."""
+        if release is None:
+            return []
         # own has the root's key too: its base dependencies, in place of all it requires
         return sorted(
             who
@@ -130,7 +133,7 @@ class Row:
     status: list[str]  # its labels, see status() and name_limiters()
     ci: str  # what a fresh install resolves when it differs, see ci_version()
     ci_outside: bool  # CI gets a release outside the range every requirer here allows
-    own_limit: bool  # no other package holds a newer release back
+    own_limit: bool  # nobody but the project excludes the newest release
 
 
 # -- the dependency graph ----------------------------------------------------
@@ -153,7 +156,7 @@ def declared(requirements: Iterable[str], project: str) -> Graph:
 
 def own_ranges(project: dict[str, Any]) -> dict[str, dict[str, SpecifierSet]]:
     """What the project requires by where it says so: ``proj``, or ``proj[group]``."""
-    root = str(project["name"])
+    root = canonicalize_name(project["name"])
     declarations = {root: project.get("dependencies", [])}
     for group, requirements in project.get("optional-dependencies", {}).items():
         declarations[f"{root}[{group}]"] = requirements
@@ -287,39 +290,19 @@ def status(
     return labels or [UP_TO_DATE]
 
 
-def name_limiters(labels: list[str], by: list[str], ci_outside: bool) -> list[str]:
-    """``labels`` with who sets the limit: "capped by web (1 major)".
+def name_limiters(labels: list[str], by: list[str], ci_by: list[str]) -> list[str]:
+    """``labels`` with who sets the limit: "capped by web (1 major)" for ``by``.
 
-    Without a capped label, "limited by web" is added if CI installs past that limit.
+    Without a capped label, "limited by web" is added for ``ci_by``, who excludes
+    the version CI installs.
     """
-    if not by:
-        return labels
-    who = ", ".join(by)
     if any(label.startswith(CAPPED) for label in labels):
+        capped = f"{CAPPED} by {', '.join(by)}" if by else CAPPED
         return [
-            f"{CAPPED} by {who}{label.removeprefix(CAPPED)}"
-            if label.startswith(CAPPED)
-            else label
+            capped + label.removeprefix(CAPPED) if label.startswith(CAPPED) else label
             for label in labels
         ]
-    return [*labels, f"{LIMITED} by {who}"] if ci_outside else labels
-
-
-def cap_setters(
-    graph: Graph,
-    name: str,
-    versions: Iterable[Version],
-    in_range: Version | None,
-    include_pre: bool,
-) -> list[str]:
-    """Who excludes the first release past the range; empty if only the project does."""
-    if in_range is None:
-        return []
-    past = [
-        v for v in versions if v > in_range and (include_pre or not v.is_prerelease)
-    ]
-    by = graph.excluding(name, min(past)) if past else []
-    return [] if set(by) <= set(graph.own) else by
+    return [*labels, f"{LIMITED} by {', '.join(ci_by)}"] if ci_by else labels
 
 
 def _exact_pin(spec: SpecifierSet) -> bool:
@@ -386,14 +369,12 @@ def _row(
     else:
         resolved = newest(versions, ci_dep.spec, include_pre)
         ci = ci_version(installed, resolved)
-    if resolved is not None and not spec.contains(resolved, prereleases=True):
-        by, outside = graph.excluding(name, resolved), True
-    else:
-        by = cap_setters(graph, name, versions, in_range, include_pre)
-        outside = False
-    labels = name_limiters(labels, by, outside)
-    own_limit = set(by) <= set(graph.own)
-    return Row(installed, in_range, latest, labels, ci, outside, own_limit)
+    by, ci_by = graph.excluding(name, latest), graph.excluding(name, resolved)
+    own_limit = set(by) <= {graph.root, *graph.own}
+    # the project's own limit needs no name, unless CI installs past it
+    named = sorted({*by, *ci_by}) if ci_by or not own_limit else []
+    labels = name_limiters(labels, named, ci_by)
+    return Row(installed, in_range, latest, labels, ci, bool(ci_by), own_limit)
 
 
 CI_SAME = "✓"
@@ -583,14 +564,29 @@ def _status_cell(row: Row) -> Cell:
     return cell
 
 
-# The labels that ask for a change of the installed version, and of the project's range
-_INSTALL = ("missing", "out of range", "behind")
-_RAISE = (CAPPED, LIMITED)
-
-
-def _to_change(row: Row, labels: tuple[str, ...]) -> str:
+def _to_change(row: Row, *labels: str) -> str:
     """The style of a column ``labels`` ask to change: the label's, if the row has one."""
     return next((_label_style(row, x) for x in row.status if x.startswith(labels)), "")
+
+
+def _limit_styles(row: Row, spec: SpecifierSet) -> tuple[str, str]:
+    """The styles of the floor and ceil of ``spec``: a pin is in the floor column.
+
+    Only a limit that is the project's own and excludes the newest release has one.
+    """
+    if not row.own_limit or row.newest is None:
+        return "", ""
+    style = _to_change(row, CAPPED)
+    blocking = {
+        s.operator
+        for each in spec
+        for s in _compatible(each)
+        if not s.contains(row.newest, prereleases=True)
+    }
+    return (
+        style if blocking & {"==", "==="} else "",
+        style if blocking & {*_UPPER} else "",
+    )
 
 
 _OPERATORS = re.compile(r"([<>=]+)")
@@ -624,15 +620,17 @@ class _Tree:
         return self.lines
 
     def _range(
-        self, lead: str, name: str, spec: SpecifierSet, top: bool, limit: str
+        self,
+        lead: str,
+        name: str,
+        spec: SpecifierSet,
+        top: bool,
+        styles: tuple[str, str],
     ) -> list[Cell]:
-        """The package and floor / ceil cells of a line, its upper limit styled ``limit``."""
-        floor, ceil = bounds(spec)
-        pin = "==" in floor and not ceil  # the pin is the limit
+        """The package and floor / ceil cells of a line, the bounds in ``styles``."""
         return [
             [(lead, "gray"), (name, "bold" if top else "")],
-            _bound_cell(floor, limit if pin else ""),
-            _bound_cell(ceil, limit),
+            *map(_bound_cell, bounds(spec), styles),
         ]
 
     def _line(self, name: str, spec: SpecifierSet, lead: str, indent: str) -> None:
@@ -640,11 +638,10 @@ class _Tree:
         row = self.rows[name]
         installed = shown_version(row.installed) if row.installed is not None else "-"
         mark = CI_OUTSIDE if row.ci_outside else ""
-        limit = _to_change(row, _RAISE) if row.own_limit else ""
         self.lines.append(
-            self._range(lead, name, spec, not lead, limit)
+            self._range(lead, name, spec, not lead, _limit_styles(row, spec))
             + [
-                [(installed, _to_change(row, _INSTALL))],
+                [(installed, _to_change(row, "missing", "out of range", "behind"))],
                 [(row.ci, _CI_STYLES.get(row.ci, "ci")), (mark, "ci")],
                 available(row),
                 _status_cell(row),
@@ -662,7 +659,7 @@ class _Tree:
             if child in self.shown:
                 where = "(top level)" if child in dict(self.roots) else "(above)"
                 self.lines.append(
-                    self._range(lead, child, spec, False, "")
+                    self._range(lead, child, spec, False, ("", ""))
                     + [[(where, "gray")], [], [], []]
                 )
                 continue
@@ -673,7 +670,7 @@ class _Tree:
 _HEADER = ["package", "floor", "ceil", "installed", "ci", "available", "status"]
 _LEGEND = """\
 ci: ✓ = CI installs the same version, - = CI does not install it, else the version it installs
-    ? = not known, * = outside the limit the status names, as CI does not install what sets it
+    ? = not known, * = outside a limit CI does not have, which the status names (capped/limited by)
 available: newest release, if newer than the installed one
 status: ✓ = nothing to do, behind = upgrade the installed version, capped = raise the ceil,
     capped by a package = that package has to allow it first"""
@@ -799,7 +796,7 @@ def ci_project(project: dict[str, Any], ci_extras: list[str]) -> dict[str, Any]:
 
 def _graph(project: dict[str, Any]) -> tuple[Graph, list[str]]:
     """The project's requirements and the installed tree under them; and the direct ones."""
-    graph = declared(collect_deps(project), str(project["name"]))
+    graph = declared(collect_deps(project), canonicalize_name(project["name"]))
     graph.own = own_ranges(project)
     roots = list(graph.deps)
     return transitive(graph, _installed_requires), roots
