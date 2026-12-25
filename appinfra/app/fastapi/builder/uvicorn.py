@@ -55,8 +55,8 @@ class UvicornConfigurer(Generic[P]):
         self._config.timeout_keep_alive = timeout
         return self
 
-    def with_timeout_graceful_shutdown(self, timeout: int) -> Self:
-        """Set the seconds uvicorn waits for open requests as it shuts down."""
+    def with_timeout_graceful_shutdown(self, timeout: int | None) -> Self:
+        """Set the seconds open requests have as uvicorn shuts down; None: no limit."""
         self._config.timeout_graceful_shutdown = timeout
         return self
 

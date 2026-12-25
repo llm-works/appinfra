@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 from ..ratelimit.interface import RateLimiter
 
@@ -20,13 +20,13 @@ if TYPE_CHECKING:
 
 from dataclasses import replace
 
-from ....runtime import Chan, Lazy, Runtime
+from ....runtime import Inbox, Lazy, Runtime
+from ....runtime.chan.inbox import KeyOf
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
+from ..errors import ConfigError
 from ..ratelimit.middleware import RateLimitMiddleware
 from ..runtime.app import RATE_LIMIT, SentResponse, Step
-from ..runtime.inbox import KeyOf
-from ..runtime.ipc import requests_chan
 from ..runtime.server import Server
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
@@ -62,7 +62,7 @@ class ServerBuilder:
         # The builder's state is the config it will build; the facets are
         # views on it, so defaults live in the config dataclasses only.
         self._api = ApiConfig()
-        # Set by subprocess.with_ipc(): build() makes the requests Chan
+        # Set by subprocess.with_ipc(): build() makes the server's inbox
         self._ipc_enabled = False
         # Set by subprocess.with_reply_key(); None: the inbox issues the keys
         self._reply_key: KeyOf | None = None
@@ -243,25 +243,28 @@ class ServerBuilder:
         """Build the Server; the builder's later calls do not reach it.
 
         Raises:
-            ConfigError: If a reply key is set without IPC.
+            ConfigError: If a reply key is set without IPC, or an IPC limit is
+                not a positive number.
         """
-        if self._reply_key is not None and not self._ipc_enabled:
-            from ..errors import ConfigError
-
-            raise ConfigError("with_reply_key() needs with_ipc()")
         config = self._build_config()
-        requests: Chan[Any] | None = None
-        if self._ipc_enabled:
-            # The one IPCConfig both ends read: it sizes requests here and
-            # bounds the requests in flight in the subprocess
-            config.ipc = config.ipc or IPCConfig()
-            requests = requests_chan(config.ipc)
         return Server(
             lg=self._lg,
             name=self._name,
             config=config,
             steps=list(self._steps),
-            requests=requests,
+            inbox=self._build_inbox(config),
             runtime=self._runtime,
-            reply_key=self._reply_key,
         )
+
+    def _build_inbox(self, config: ApiConfig) -> Inbox | None:
+        """The inbox of the server's requests, with the limits of *config*;
+        None without IPC."""
+        if not self._ipc_enabled:
+            if self._reply_key is not None:
+                raise ConfigError("with_reply_key() needs with_ipc()")
+            return None
+        config.ipc = config.ipc or IPCConfig()
+        try:
+            return Inbox(config.ipc.inbox_config(), self._reply_key)
+        except ValueError as e:
+            raise ConfigError(f"ipc: {e}") from e

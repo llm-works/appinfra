@@ -24,7 +24,7 @@ from appinfra.app.fastapi.errors import CallbackError, ConfigError
 from appinfra.app.fastapi.ratelimit.middleware import RateLimitMiddleware
 from appinfra.app.fastapi.runtime.app import Child, build_app
 from appinfra.app.fastapi.runtime.ipc import IPCChannel
-from appinfra.runtime import Chan, Lazy
+from appinfra.runtime import Inbox, InboxConfig, Lazy
 
 pytest.importorskip("fastapi", reason="FastAPI is not installed")
 
@@ -201,7 +201,7 @@ class TestSubprocessMode:
 
     @pytest.mark.asyncio
     async def test_the_ipc_channel_is_on_the_app_with_its_health_route(self):
-        ipc = IPCChannel(Chan(1), IPCConfig(max_pending=3), (1, 1))
+        ipc = IPCChannel(Inbox(InboxConfig(max_pending=3)).client())
         builder = _builder().subprocess.with_ipc().done()
         builder._api.ipc = IPCConfig()
 
@@ -213,7 +213,7 @@ class TestSubprocessMode:
 
     @pytest.mark.asyncio
     async def test_no_health_route_when_disabled(self):
-        ipc = IPCChannel(Chan(1), IPCConfig(), (1, 1))
+        ipc = IPCChannel(Inbox(InboxConfig()).client())
         builder = _builder().subprocess.with_ipc().with_health_reporting(False).done()
 
         app = _built(builder, ipc)
@@ -715,18 +715,18 @@ def test_the_ipc_channel_answers_in_lifecycle_callbacks():
         got.append(await app.state.ipc_channel.submit("down", timeout=5.0))
 
     async def main() -> None:
-        requests: Chan[Any] = Chan(1)
+        inbox = Inbox(InboxConfig())
 
         async def answer() -> None:
-            async for body, reply, _, _ in requests:
-                reply.answer(body * 2)
+            async for key, body in inbox:
+                inbox.reply(key, body * 2)
 
         answering = asyncio.create_task(answer())
         builder = _builder().with_on_startup(up).with_on_shutdown(down)
-        app = _built(builder, IPCChannel(requests, IPCConfig(), (1, 1)))
+        app = _built(builder, IPCChannel(inbox.client()))
         async with app.router.lifespan_context(app):
             assert got == ["upup"]
-        requests.close()
+        inbox.close()
         await answering
 
     asyncio.run(main())

@@ -49,10 +49,11 @@ For API stability guarantees and deprecation policy, see
   `TypeError`.
 - `Chan.flush()`: on a channel of another process, wait until what was posted is written to the
   link, so that it arrives though the sender's process then dies.
-- `IPCConfig.reply_capacity` (`with_reply_capacity()`): the unread values a FastAPI IPC stream's
-  reply Chan holds; `None` makes it unbounded.
-- `UvicornConfig.timeout_graceful_shutdown` (`with_timeout_graceful_shutdown()`), uvicorn's setting:
-  the seconds it waits for open requests as it shuts down; no limit unless set, as before.
+- `Inbox`, in `appinfra.runtime`: requests from any process, each answered by its key with one value
+  or a stream, from any thread or event loop. It tells when a caller has left, and limits what a
+  slow one leaves unread. `Factory.inbox()` reads its limits from a runtime section.
+- `IPCConfig.max_unread` (`with_max_unread()`, 16 MB): the bytes of one answer a FastAPI client may
+  leave unread before its request is ended; `None` for no limit.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
   that closes it as the response ends, its client gone included.
 - `Task.cancel(timeout)` and `Scope.cancel(timeout)` kill what still runs once `timeout` has run
@@ -179,8 +180,10 @@ For API stability guarantees and deprecation policy, see
   former `max_size` key was never read.
 - **Breaking:** a log handler running on the log thread (`appinfra-rt-log`), for a child process's
   records, refuses the runtime's blocking calls with `RuntimeError`, as on the I/O thread.
-- A FastAPI IPC stream's reply Chan holds 64 values by default, not 1; past that, the main
-  process keeps what its route has not read.
+- **Breaking:** a FastAPI server that shuts down gives open requests 2 s to end, then cancels them
+  and runs its shutdown callbacks; it waited without a limit.
+  `UvicornConfig.timeout_graceful_shutdown` (`with_timeout_graceful_shutdown()`), uvicorn's
+  setting, changes the seconds; `None` for no limit.
 - **Breaking:** `Service` and `ScheduledService` of `appinfra.service` keep their names, not their
   contract: `execute()` is `run()`, `teardown()` is `finalize()`, readiness is announced with
   `ready()`, and `is_healthy()` is gone.
@@ -204,9 +207,9 @@ For API stability guarantees and deprecation policy, see
   (its own, or `.subprocess.with_runtime()`'s); `UvicornService` is removed. `start_subprocess()`
   returns `None` and raises `StartError` if the run does not serve (`StartTimeoutError`, also a
   `TimeoutError`, if not in time); `server.process`, `pid` and `is_running` give the current run.
-- **Breaking:** the FastAPI server's IPC runs on runtime Chans: `server.inbox` yields each
+- **Breaking:** the FastAPI server's IPC runs on a runtime `Inbox`: `server.inbox` yields each
   `(key, request)`, answered with `inbox.reply(key, value)` (`final=False` to stream) or
-  `inbox.fail(key, error)` from any thread but an event loop's, never waiting for a client,
+  `inbox.fail(key, error)` from any thread or event loop, never waiting for a client,
   replacing `server.request_queue` and `server.response_queue`. `.subprocess.with_reply_key()`
   keys requests by a field unique to each. `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.

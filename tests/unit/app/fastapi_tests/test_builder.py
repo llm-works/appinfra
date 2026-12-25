@@ -10,7 +10,7 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
-from appinfra.runtime import Chan
+from appinfra.runtime import InboxConfig
 
 
 @pytest.fixture
@@ -201,20 +201,27 @@ class TestRouteConfigurer:
 class TestSubprocessConfigurer:
     """Tests for SubprocessConfigurer."""
 
-    def test_with_ipc_gives_the_server_a_process_chan(self, mock_lg):
-        """Holding max_pending as set when the server is built, as many
-        give-ups, and the inbox's one wake."""
+    def test_with_ipc_the_inbox_has_the_limits_set(self, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
-        builder = ServerBuilder(mock_lg, "test-api")
-        builder.subprocess.with_ipc().with_max_pending(7).done()
-        requests = builder.build()._requests  # Private: the Chan under inbox
+        subprocess = ServerBuilder(mock_lg, "test-api").subprocess.with_ipc()
+        subprocess.with_max_pending(7).with_max_unread(None)
+        server = subprocess.with_response_timeout(5.0).done().build()
 
-        assert requests is not None
-        for i in range(15):
-            requests.send((i, None), timeout=0)
-        with pytest.raises(TimeoutError):
-            requests.send((15, None), timeout=0)
+        assert server.inbox.client().config == InboxConfig(
+            max_unread=None, max_pending=7, response_timeout=5.0
+        )
+
+    def test_a_limit_that_is_not_positive_is_refused(self, mock_lg):
+        """In the parent, not by every request in the subprocess."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+        from appinfra.app.fastapi.errors import ConfigError
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.subprocess.with_ipc().with_max_unread(0).done()
+
+        with pytest.raises(ConfigError, match="max_unread must be a positive int"):
+            builder.build()
 
     def test_a_reply_key_without_ipc_is_refused(self, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
@@ -226,24 +233,15 @@ class TestSubprocessConfigurer:
         with pytest.raises(ConfigError, match="with_ipc"):
             builder.build()
 
-    def test_with_ipc_alone_sizes_requests_from_the_servers_config(self, mock_lg):
-        """One IPCConfig, the server's, sizes the requests Chan and is what
-        its subprocess bounds requests in flight by."""
+    def test_with_ipc_alone_the_inbox_has_the_defaults(self, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
-        from appinfra.app.fastapi.config.ipc import IPCConfig
 
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().done()
         server = builder.build()
 
-        ipc = server.config.ipc
-        assert isinstance(ipc, IPCConfig)
-        requests = server._requests  # Private: the Chan under inbox
-        assert requests is not None
-        for i in range(2 * ipc.max_pending + 1):
-            requests.send((i, None), timeout=0)
-        with pytest.raises(TimeoutError):
-            requests.send((2 * ipc.max_pending + 1, None), timeout=0)
+        assert server.config.ipc == IPCConfig()
+        assert server.inbox.client().config == InboxConfig()
 
     def test_without_ipc_the_server_has_no_inbox(self, mock_lg):
         from appinfra.app.fastapi.builder.server import ServerBuilder
@@ -372,25 +370,14 @@ class TestSubprocessConfigurer:
 
         assert builder._api.ipc.max_pending == 200
 
-    def test_reply_capacity(self, mock_lg):
-        """None included: an unbounded reply Chan."""
-        from appinfra.app.fastapi.builder.server import ServerBuilder
-
-        builder = ServerBuilder(mock_lg, "test-api")
-        builder.subprocess.with_ipc().with_reply_capacity(None).done()
-
-        assert builder._api.ipc.reply_capacity is None
-
     def test_reply_key(self, mock_lg):
         """The built server's inbox takes each request under that key."""
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_ipc().with_reply_key(str.upper).done()
-        server = builder.build()
-        server._requests.send(("abc", Chan(1), (1, 1), 1))  # Private: a route's
 
-        assert server.inbox.recv(timeout=0) == ("ABC", "abc")
+        assert builder.build().inbox._key is str.upper  # Private
 
     def test_health_reporting(self, mock_lg):
         """Test health reporting configuration."""
@@ -534,14 +521,15 @@ class TestUvicornConfigurer:
 
         assert builder._api.uvicorn.timeout_keep_alive == 30
 
-    def test_timeout_graceful_shutdown(self, mock_lg):
+    @pytest.mark.parametrize("timeout", [4, None])
+    def test_timeout_graceful_shutdown(self, mock_lg, timeout: int | None):
         """Test timeout_graceful_shutdown configuration."""
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
-        builder.uvicorn.with_timeout_graceful_shutdown(4).done()
+        builder.uvicorn.with_timeout_graceful_shutdown(timeout).done()
 
-        assert builder._api.uvicorn.timeout_graceful_shutdown == 4
+        assert builder._api.uvicorn.timeout_graceful_shutdown == timeout
 
     def test_limit_concurrency(self, mock_lg):
         """Test limit_concurrency configuration."""

@@ -37,7 +37,7 @@ uvicorn:
   log_level: "warning"         # Uvicorn log level: debug, info, warning, error, critical
   access_log: false            # Enable HTTP access logging (increases verbosity)
   timeout_keep_alive: 5        # Keep-alive timeout in seconds
-  timeout_graceful_shutdown: null  # Seconds to wait for open requests at shutdown (null = no limit)
+  timeout_graceful_shutdown: 2  # Seconds open requests have at shutdown (null = no limit)
   backlog: 2048                # Socket connection backlog size
   limit_concurrency: null      # Max concurrent connections (null = unlimited)
   limit_max_requests: null     # Max requests per worker before restart (null = unlimited)
@@ -53,7 +53,7 @@ ipc:
   response_timeout: !duration 60s  # Default timeout waiting for response from main process
   max_pending: 100             # Max requests in flight before rejection
   enable_health_reporting: true  # Include IPC status in /_health endpoint
-  reply_capacity: 64           # Unread values each stream's reply Chan holds; null = unbounded; server.inbox keeps what does not fit
+  max_unread: !size 16MB       # Bytes of one answer its client may leave unread before the next value finds no room; null = no limit
 
 # Usage Examples
 # ==============

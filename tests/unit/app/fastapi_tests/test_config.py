@@ -6,6 +6,7 @@
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
+from appinfra.runtime import InboxConfig
 
 
 class TestUvicornConfig:
@@ -61,10 +62,15 @@ class TestUvicornConfig:
         assert kwargs["backlog"] == 2048
         assert kwargs["log_level"] == "warning"
         assert kwargs["access_log"] is False
-        assert "timeout_graceful_shutdown" not in kwargs  # None excluded
+        assert kwargs["timeout_graceful_shutdown"] == 2
         assert "limit_concurrency" not in kwargs  # None excluded
         assert "limit_max_requests" not in kwargs  # None excluded
         assert "ssl_keyfile" not in kwargs  # None excluded
+
+    def test_no_limit_on_the_wait_for_open_requests(self):
+        """None leaves uvicorn's own default, which is no limit."""
+        kwargs = UvicornConfig(timeout_graceful_shutdown=None).to_uvicorn_kwargs()
+        assert "timeout_graceful_shutdown" not in kwargs
 
     def test_to_uvicorn_kwargs_full(self):
         """Test kwargs generation with all options."""
@@ -101,20 +107,21 @@ class TestIPCConfig:
         assert config.response_timeout == 60.0
         assert config.max_pending == 100
         assert config.enable_health_reporting is True
-        assert config.reply_capacity == 64
+        assert config.max_unread == 16 << 20
+        assert config.inbox_config() == InboxConfig()
 
     def test_custom_values(self):
-        """Test custom configuration values."""
+        """Each limit reaches the inbox."""
         config = IPCConfig(
             response_timeout=30.0,
             max_pending=50,
             enable_health_reporting=False,
-            reply_capacity=None,
+            max_unread=None,
         )
-        assert config.response_timeout == 30.0
-        assert config.max_pending == 50
         assert config.enable_health_reporting is False
-        assert config.reply_capacity is None
+        assert config.inbox_config() == InboxConfig(
+            max_unread=None, max_pending=50, response_timeout=30.0
+        )
 
 
 class TestApiConfig:

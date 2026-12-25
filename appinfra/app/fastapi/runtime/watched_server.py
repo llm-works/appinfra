@@ -16,7 +16,7 @@ import uvicorn
 from ....net.address import ip_of
 from ....runtime import StopSignal
 from ..errors import StartTimeoutError
-from .ipc import Bound
+from .child import Bound
 
 
 class WatchedServer(uvicorn.Server):

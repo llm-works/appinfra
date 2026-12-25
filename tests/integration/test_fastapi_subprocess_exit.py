@@ -13,6 +13,7 @@ timeout.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import multiprocessing as mp
 import os
@@ -34,6 +35,7 @@ import pytest
 import requests
 from starlette.requests import Request
 
+from appinfra.runtime import StoppedError
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
 
@@ -68,6 +70,13 @@ async def _wait_on_ipc(request: Request) -> dict[str, str]:
     ipc = request.app.state.ipc_channel
     await ipc.submit(_IPCRequest(id=str(uuid.uuid4())), timeout=60.0)
     return {"status": "answered"}
+
+
+async def _never_ends(request: Request) -> None:
+    """Tell the parent it is open, then hold on, through a stop too."""
+    with contextlib.suppress(StoppedError):
+        await _wait_on_ipc(request)
+    await asyncio.Event().wait()
 
 
 def _build_server() -> Any:
@@ -189,7 +198,8 @@ def _make_shutdown_marker_callback(marker_path_str: str) -> Any:
 
 
 def _build_server_with_shutdown_callback(marker_path: Path) -> Any:
-    """Build a server, on an OS-picked port, that writes a marker file on shutdown."""
+    """Build a server, on an OS-picked port, that writes a marker file on shutdown,
+    open requests given no time to end."""
     from appinfra.app.fastapi.builder.server import ServerBuilder
     from appinfra.log import Logger
     from appinfra.runtime import Lazy
@@ -200,6 +210,9 @@ def _build_server_with_shutdown_callback(marker_path: Path) -> Any:
         .with_host("127.0.0.1")
         .with_port(0)
         .routes.with_route("/ping", _ping_handler, methods=["GET"])
+        .with_route("/wait", _never_ends, methods=["GET"])
+        .done()
+        .uvicorn.with_timeout_graceful_shutdown(0)
         .done()
         .with_on_shutdown(
             Lazy(
@@ -248,6 +261,25 @@ class TestSubprocessExit:
                 assert marker.read_text() == "shutdown"
             finally:
                 crash(process)  # nothing to signal once it has ended
+
+    def test_a_request_that_does_not_end_leaves_the_shutdown_its_callbacks(
+        self, tmp_path: Path
+    ) -> None:
+        """It is cancelled once timeout_graceful_shutdown is over."""
+        server = _build_server_with_shutdown_callback(tmp_path / "marker")
+        server.start_subprocess()
+        process = server.process
+        assert process is not None
+        try:
+            _wait_ready(server.port)
+            _start_pending_request(
+                server.port, lambda: server.inbox.recv(timeout=30.0) is not None
+            )
+            server.stop(timeout=5.0)
+            assert process.detail().exitcode == 0
+            assert (tmp_path / "marker").read_text() == "shutdown"
+        finally:
+            crash(process)  # nothing to signal once it has ended
 
     def test_stop_fails_request_waiting_on_ipc(self) -> None:
         """A request waiting on IPC fails at once instead of blocking stop()."""

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Runtimes, Schedulers and Pools by name, from a config's runtime section."""
+"""Runtimes, Schedulers, Pools and Inboxes by name, from a config's runtime
+section."""
 
 from __future__ import annotations
 
@@ -12,7 +13,8 @@ from types import MappingProxyType
 from typing import Any
 
 from ..log import Logger, LoggerFactory
-from .config import Config, _check_keys, _check_mapping, _subsection
+from .chan.inbox import Inbox, InboxConfig, KeyOf
+from .config import Config, _check_keys, _check_mapping, _seconds, _subsection
 from .core.runtime import Runtime
 from .core.task import Spawner, Target
 from .pool import Pool
@@ -22,18 +24,19 @@ from .scheduler import Scheduler
 from .scheduler.policy import DEFAULT_POLICY
 
 DEFAULT = "default"
-# The keys of a runtime's entry for what is made on the runtime
+# The keys of a runtime's entry for what is made besides the runtime
 SCHEDULER = "scheduler"
 POOL = "pool"
+INBOX = "inbox"
 _NO_CONFIG: Mapping[str, Any] = MappingProxyType({})
 
 
 class Factory:
     """Makes what a runtime section describes, by name. Each <name> in it
     holds the fields of a Config, under ``scheduler`` those of a
-    SchedulerConfig, and under ``pool`` a Pool's ``limit``; a key left out
-    keeps its default, but for the limit, which has none. The default name
-    needs no entry.
+    SchedulerConfig, under ``inbox`` those of an InboxConfig, and under
+    ``pool`` a Pool's ``limit``; a key left out keeps its default, but for the
+    limit, which has none. The default name needs no entry.
 
     runtime() gives a runtime that starts with a Scheduler of its own for its
     spawner; its default_target is SCHED unless the entry sets one.
@@ -66,7 +69,7 @@ class Factory:
             ValueError: If its entry is invalid.
         """
         entry = self._entry(name)
-        own = {k: v for k, v in entry.items() if k not in (SCHEDULER, POOL)}
+        own = {k: v for k, v in entry.items() if k not in (SCHEDULER, POOL, INBOX)}
         config = Config.from_config(own)
         if "default_target" in own:
             return config
@@ -120,6 +123,25 @@ class Factory:
             return Pool(spawner, section["limit"])
         except TypeError as e:  # a value read, not a call: as any invalid one
             raise ValueError(f"pool {e}") from e
+
+    def inbox_config(self, name: str = DEFAULT) -> InboxConfig:
+        """The config of the Inbox named *name*; its response_timeout may be a
+        duration string. Raises as runtime_config()."""
+        section = _subsection(self._entry(name), INBOX)
+        known = {f.name for f in dataclasses.fields(InboxConfig)}
+        _check_keys("runtime inbox", section, known)
+        given = dict(section)
+        if "response_timeout" in given:
+            given["response_timeout"] = _seconds(
+                "response_timeout", given["response_timeout"]
+            )
+        return InboxConfig(**given)
+
+    def inbox(self, name: str = DEFAULT, key: KeyOf | None = None) -> Inbox:
+        """An Inbox configured as the one named *name*, its requests under
+        what *key* reads from them, as Inbox() takes it. Raises as
+        runtime_config()."""
+        return Inbox(self.inbox_config(name), key)
 
     def _entry(self, name: str) -> Mapping[str, Any]:
         """The section's entry named *name*; KeyError as runtime_config()."""

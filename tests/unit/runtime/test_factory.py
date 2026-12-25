@@ -16,6 +16,7 @@ from appinfra.log import LogConfig, Logger, LoggerFactory
 from appinfra.runtime import (
     Config,
     Factory,
+    InboxConfig,
     Runtime,
     SchedulerConfig,
     SchedulerPolicy,
@@ -33,6 +34,7 @@ RUNTIMES = DotDict(
                 "stop_timeout": "30s",
                 "scheduler": {"kind": "thread", "max_workers": 3},
                 "pool": {"limit": 4},
+                "inbox": {"max_unread": None, "response_timeout": "2m"},
             },
             "io": {"default_target": "local"},
         }
@@ -137,6 +139,24 @@ class TestPool:
             factory.pool(MagicMock(), "x")
 
 
+class TestInbox:
+    def test_its_limits_are_its_entrys(self) -> None:
+        inbox = Factory(MagicMock(), RUNTIMES).inbox("compute", key=str)
+        expected = InboxConfig(max_unread=None, response_timeout=120.0)
+        assert inbox.client().config == expected and inbox._key is str
+
+    def test_without_a_section_it_has_the_defaults(self) -> None:
+        assert Factory(MagicMock(), RUNTIMES).inbox_config() == InboxConfig()
+
+    @pytest.mark.parametrize(
+        "section",
+        [{"unread": 1}, {"max_unread": "16MB"}, {"response_timeout": "soon"}],
+    )
+    def test_a_bad_section_is_refused(self, section: dict[str, object]) -> None:
+        with pytest.raises(ValueError, match="unread|response_timeout"):
+            Factory(MagicMock(), {"x": {"inbox": section}}).inbox("x")
+
+
 def read(factory: Factory, what: str) -> object:
     """What *factory* makes of its entry "x": the config, or the pool."""
     if what == "pool":
@@ -153,6 +173,7 @@ class TestNotAMapping:
             ({"scheduler": "thread"}, "scheduler"),
             ({"scheduler": 0}, "scheduler"),
             ({"pool": 16}, "pool"),
+            ({"inbox": 16}, "inbox"),
         ],
     )
     def test_it_is_refused(self, entry: object, what: str) -> None:
@@ -164,10 +185,10 @@ class TestNotAMapping:
         with pytest.raises(ValueError, match="must be a mapping"):
             Factory(MagicMock(), section)  # type: ignore[arg-type]
 
-    @pytest.mark.parametrize("what", ["runtime", "scheduler"])
+    @pytest.mark.parametrize("what", ["runtime", "scheduler", "inbox"])
     def test_none_is_an_empty_one(self, what: str) -> None:
         """A key with no value in YAML."""
-        entries = {"x": {"process": None, "scheduler": None}}
+        entries = {"x": {"process": None, "scheduler": None, "inbox": None}}
         assert read(Factory(MagicMock(), entries), what) == read(
             Factory(MagicMock(), {"x": None}), what
         )

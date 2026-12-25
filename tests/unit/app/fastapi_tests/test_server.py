@@ -14,7 +14,8 @@ from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError, StartTimeoutError
 from appinfra.app.fastapi.runtime.app import Step
 from appinfra.runtime import (
-    Chan,
+    Inbox,
+    InboxConfig,
     RuntimeFailedError,
     StoppedError,
     Target,
@@ -70,7 +71,7 @@ class TestServer:
             server.is_own_address("localhost", 8123)
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
-        """Test is_subprocess_mode without a requests Chan."""
+        """Test is_subprocess_mode without an inbox."""
         from appinfra.app.fastapi.runtime.server import Server
 
         server = Server(mock_lg, name="test", config=ApiConfig(), steps=[])
@@ -78,18 +79,14 @@ class TestServer:
         assert server.is_subprocess_mode is False
 
     def test_is_subprocess_mode_true(self, mock_dependencies, mock_lg):
-        """Test is_subprocess_mode with a requests Chan."""
+        """Test is_subprocess_mode with an inbox."""
         from appinfra.app.fastapi.runtime.server import Server
 
-        server = Server(
-            mock_lg,
-            name="test",
-            config=ApiConfig(),
-            steps=[],
-            requests=Chan(1),
-        )
+        inbox = Inbox(InboxConfig())
+        server = Server(mock_lg, name="test", config=ApiConfig(), steps=[], inbox=inbox)
 
         assert server.is_subprocess_mode is True
+        assert server.inbox is inbox
 
     def test_is_running_no_subprocess(self, mock_dependencies, mock_lg):
         """Test is_running when no subprocess started."""
@@ -98,22 +95,6 @@ class TestServer:
         server = Server(mock_lg, name="test", config=ApiConfig(), steps=[])
 
         assert server.is_running is False
-
-    def test_inbox_reads_the_requests_chan(self, mock_dependencies, mock_lg):
-        from appinfra.app.fastapi.runtime.server import Server
-
-        requests: Chan = Chan(1)
-        server = Server(
-            mock_lg,
-            name="test",
-            config=ApiConfig(),
-            steps=[],
-            requests=requests,
-        )
-        requests.send(("x", Chan(1), (1, 7), 1))
-
-        assert server.inbox is not None
-        assert server.inbox.recv(timeout=0) == (1, "x")
 
     def test_app_property_builds_on_demand(self, mock_dependencies, mock_lg):
         """Test app property builds app on first access."""
@@ -165,7 +146,7 @@ def _subprocess_server(config: ApiConfig | None = None, **kwargs):
         name="test",
         config=config or ApiConfig(),
         steps=[],
-        requests=Chan(1),
+        inbox=Inbox(InboxConfig()),
         **kwargs,
     )
 
@@ -549,7 +530,7 @@ class TestServerSubprocessMode:
 
 
 class TestServerRuns:
-    """The inbox takes each run's requests, and ends them as the run ends."""
+    """The follower of the runs."""
 
     def test_the_services_end_once_no_run_follows(self, runtime_deps):
         """Ended cleanly, or failed with no restart left: no stop() comes to
@@ -559,104 +540,9 @@ class TestServerRuns:
         services.current.return_value = None
 
         with patch("appinfra.app.fastapi.runtime.server.this_task"):
-            server._follow(services, 1, run)  # Private: the follower's loop
+            server._follow(services, run)  # Private: the follower's loop
 
         services.cancel.assert_called_once()
-
-    def test_no_run_following_ends_the_requests_of_every_run_of_the_start(
-        self, runtime_deps
-    ):
-        """A restart that ended before the follower looked, the last: it never
-        saw that run end."""
-        server = _subprocess_server()
-        server._requests.send(("x", Chan(1), (1, 8), 1))  # Private
-        key, _ = server.inbox.recv(timeout=0)
-        services = MagicMock()
-        services.current.return_value = None
-
-        with patch("appinfra.app.fastapi.runtime.server.this_task"):
-            server._follow(services, 1, MagicMock(id=7))  # Private
-
-        assert server.inbox.pending_count == 0
-        assert not server.inbox.reply(key, "late")
-
-    def test_a_first_run_that_fails_ends_its_requests(self, runtime_deps):
-        """Sent from its startup, say: no follower or stop() ends them."""
-        runtime_deps["run"].id = 7
-        server = _subprocess_server()
-        taken = []
-
-        def fails(*_args, **_kwargs):
-            server._requests.send(("x", Chan(1), (1, 7), 1))  # Private
-            taken.append(server.inbox.recv(timeout=0)[0])
-            raise NotReadyError("uvicorn-test")
-
-        runtime_deps["run"].wait_ready.side_effect = fails
-
-        with pytest.raises(StartError):
-            server.start_subprocess()
-
-        assert server.inbox.pending_count == 0
-        assert not server.inbox.reply(taken[0], "late")
-
-    def test_a_restarts_request_is_taken_before_its_run_is_followed(self, runtime_deps):
-        """The first request of a restart can come before the follower sees
-        the run it came from."""
-        runtime_deps["run"].id = 7
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        server._requests.send(("x", Chan(1), (1, 8), 1))  # Private
-
-        assert server.inbox.recv(timeout=0)[1] == "x"
-
-    def test_stop_ends_the_current_runs_requests(self, runtime_deps):
-        runtime_deps["run"].id = 7
-        runtime_deps["services"].remove.return_value = runtime_deps["run"]
-        server = _subprocess_server()
-        server.start_subprocess()
-        server._requests.send(("x", Chan(1), (1, 7), 1))  # Private
-        key, _ = server.inbox.recv(timeout=0)
-
-        server.stop()
-
-        assert server.inbox.pending_count == 0
-        assert not server.inbox.reply(key, "late")
-
-    def test_a_stop_ends_its_own_starts_run_not_a_later_starts(self, runtime_deps):
-        """A start on another thread, while the stop waits for the run's end:
-        its run may have the task id of the one stopped."""
-        runtime_deps["run"].id = 7
-        runtime_deps["services"].remove.return_value = runtime_deps["run"]
-        server = _subprocess_server()
-        server.start_subprocess()
-
-        def ended_meanwhile(run, timeout):
-            server._starts += 1  # Private: the later start's
-
-        with patch("appinfra.app.fastapi.runtime.server._end", ended_meanwhile):
-            server.stop()
-        server._requests.send(("new", Chan(1), (2, 7), 1))  # Private
-
-        assert server.inbox.recv(timeout=0)[1] == "new"
-
-    def test_a_server_started_again_takes_its_new_runs_requests(self, runtime_deps):
-        """Its runtime of its own starts anew, task ids too: a run of the new
-        start may have the task id of one ended before it."""
-        runtime_deps["run"].id = 7
-        runtime_deps["services"].remove.return_value = runtime_deps["run"]
-        server = _subprocess_server()
-        server.start_subprocess()
-        server.stop()
-        runtime_deps["run"].alive.return_value = False  # stop() ended it
-        server.start_subprocess()
-
-        server._requests.send(("old", Chan(1), (1, 7), 1))  # Private
-        with pytest.raises(TimeoutError):  # takes it, of a run that ended
-            server.inbox.recv(timeout=0)
-        server._requests.send(("new", Chan(1), (2, 7), 1))  # Private
-
-        assert server.inbox.recv(timeout=0)[1] == "new"
 
 
 class TestServerRun:
@@ -940,16 +826,3 @@ class TestCheckConfig:
         from appinfra.app.fastapi.runtime.child import check_config
 
         check_config(ApiConfig(port=port))
-
-    def test_rejects_a_negative_reply_capacity(self):
-        """Refused in the parent, not by every request in the subprocess."""
-        from appinfra.app.fastapi.runtime.child import check_config
-
-        with pytest.raises(ConfigError, match="reply_capacity"):
-            check_config(ApiConfig(ipc=IPCConfig(reply_capacity=-1)))
-
-    @pytest.mark.parametrize("capacity", [0, 64, None])
-    def test_accepts_a_reply_capacity_of_0_or_more_or_none(self, capacity: int | None):
-        from appinfra.app.fastapi.runtime.child import check_config
-
-        check_config(ApiConfig(ipc=IPCConfig(reply_capacity=capacity)))

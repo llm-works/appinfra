@@ -29,7 +29,6 @@ try:
     from .builder.server import ServerBuilder
     from .handlers import ExceptionHandler, LoggerInjectable
     from .runtime.app import SentResponse
-    from .runtime.inbox import Inbox
     from .runtime.ipc import IPCChannel
     from .runtime.server import Server
     from .runtime.streaming import IPCStreamingResponse
@@ -42,7 +41,6 @@ except ImportError:
         from .handlers import ExceptionHandler as ExceptionHandler
         from .handlers import LoggerInjectable as LoggerInjectable
         from .runtime.app import SentResponse as SentResponse
-        from .runtime.inbox import Inbox as Inbox
         from .runtime.ipc import IPCChannel as IPCChannel
         from .runtime.server import Server as Server
         from .runtime.streaming import IPCStreamingResponse as IPCStreamingResponse
@@ -63,12 +61,6 @@ except ImportError:
 
         class IPCChannel:
             """Stub for IPCChannel when FastAPI is not installed."""
-
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                raise ImportError(_INSTALL_MSG)
-
-        class Inbox:
-            """Stub for Inbox when FastAPI is not installed."""
 
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 raise ImportError(_INSTALL_MSG)
@@ -103,7 +95,6 @@ __all__ = [
     "ServerBuilder",
     # Runtime
     "Server",
-    "Inbox",
     "IPCChannel",
     "IPCStreamingResponse",
     "SentResponse",
