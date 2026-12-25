@@ -1042,6 +1042,37 @@ A pickle method only builds and restores state. If it does more:
   does not return, a stop or a kill does not reach a child, and a `kill_timeout` does not run out.
   If what it blocks on is itself delivered by the I/O thread, it never ends
 
+### Work that holds the GIL
+
+The I/O thread is a Python thread, and Python has no thread priorities: while other threads of its
+process keep the GIL from it, the process delivers nothing between processes. A task whose cancel
+is held up past its timeout is killed, or lost, though it would have stopped in time. Another
+process can be held up too: one handed a `Chan` homed in the busy process (see
+[Channels across processes](#channels-across-processes)).
+
+Threads that wait, on I/O, a lock or a sleep, do not hold it, however many they are. What does:
+- **one long call into C** that does not release it, e.g. `pickle.dumps()` of a large value, a slow
+  regular expression, or a garbage collection of a large heap. Nothing cuts it short: run such
+  work in a process of its own
+- **many threads that compute**: the I/O thread waits its turn among them
+- **one thread that computes, and releases the GIL briefly every few milliseconds**, e.g. to
+  decompress or hash the next few KB: the I/O thread may wait for seconds, a CPython issue
+  ([python/cpython#161868](https://github.com/python/cpython/issues/161868))
+
+For the last two, a shorter switch interval helps. The runtime leaves it at Python's default, 5 ms:
+
+```python
+import sys
+
+sys.setswitchinterval(0.0005)  # seconds
+```
+
+It applies to one process. At the top level of the main script it is set in every child too, a
+`Scheduler`'s workers included, as each imports that script; under `if __name__ == "__main__":`
+it is set in the main process only. It costs some throughput where many threads compute, 7% with
+100 of them in one measurement, and does not help against a thread that releases the GIL more often
+than the interval.
+
 ### When a thread of the runtime's dies
 
 The I/O thread and the log thread run the caller's code guarded: a pickle method or a log handler
@@ -1294,10 +1325,12 @@ result = reply.recv(timeout=5.0)
   Its calls go to its home over a link of the two children, which the main process sets up the
   first time one of them needs it and records; it carries none of their traffic. A value
   carrying such a Chan is handled where it arrives once the Chan's home has named it there, and
-  what follows it on the same link waits meanwhile. If the process that handed it on ends before
-  its home learns of it, the value is lost where it arrives, as one that does not unpickle there,
-  with `ChanClosedError`. A link ends with either of its processes, and is set up again for a
-  process started anew. It costs a descriptor in each of the two; a child that never uses
+  what follows it on the same link waits meanwhile, a cancel or a new task for a `Scheduler`'s
+  worker included: a home slow to answer holds all of it up (see
+  [Work that holds the GIL](#work-that-holds-the-gil)). If the process that handed it on ends
+  before its home learns of it, the value is lost where it arrives, as one that does not unpickle
+  there, with `ChanClosedError`. A link ends with either of its processes, and is set up again for
+  a process started anew. It costs a descriptor in each of the two; a child that never uses
   another child's Chan has none. If the main process cannot set the link up, out of
   descriptors, each value carrying such a Chan between the two is lost the same way, with that
   `OSError`; nothing is retried, and the next value that needs the link asks for it again. A
