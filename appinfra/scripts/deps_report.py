@@ -432,6 +432,7 @@ _STYLES = {
     "gap1": "\033[1;93m",  # bright bold yellow: one major behind
     "gap2": "\033[1;91m",  # bright bold red: two majors or more
     "ci": "\033[1;95m",  # bright bold magenta: CI resolves another version
+    "muted": "\033[22;2m",  # dims the color before it, or the terminal's own
 }
 _RESET = "\033[0m"
 _STATUS_STYLES = {
@@ -592,6 +593,16 @@ def _to_change(row: Row, labels: tuple[str, ...]) -> str:
     return next((_label_style(row, x) for x in row.status if x.startswith(labels)), "")
 
 
+_OPERATORS = re.compile(r"([<>=]+)")
+
+
+def _bound_cell(bound: str, style: str) -> Cell:
+    """A floor or ceil: its versions in ``style``, their operators in a muted shade of it."""
+    muted = f"{style} muted".strip()
+    parts = [part for part in _OPERATORS.split(bound) if part]
+    return [(p, muted if _OPERATORS.fullmatch(p) else style) for p in parts]
+
+
 class _Tree:
     """Lines of the report: the project's requirements, with their subtrees if deep."""
 
@@ -620,8 +631,8 @@ class _Tree:
         pin = "==" in floor and not ceil  # the pin is the limit
         return [
             [(lead, "gray"), (name, "bold" if top else "")],
-            [(floor, limit if pin else "")],
-            [(ceil, "" if pin else limit)],
+            _bound_cell(floor, limit if pin else ""),
+            _bound_cell(ceil, limit),
         ]
 
     def _line(self, name: str, spec: SpecifierSet, lead: str, indent: str) -> None:
@@ -674,9 +685,11 @@ def _plain(cell: Cell) -> str:
 
 
 def _paint(cell: Cell, color: bool) -> str:
-    """The cell's text, with its styles when ``color``."""
+    """The cell's text, with its styles when ``color``; "ci muted" is two of them."""
     return "".join(
-        f"{_STYLES[style]}{text}{_RESET}" if color and style and text else text
+        f"{''.join(_STYLES[s] for s in style.split())}{text}{_RESET}"
+        if color and style and text
+        else text
         for text, style in cell
     )
 

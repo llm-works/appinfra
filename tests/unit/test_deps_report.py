@@ -537,9 +537,15 @@ class TestColor:
         versions = {"a": V("1.4", "1.9", "2.1")}
         found = {"a": v(installed)}.get
         rows = dr.build_rows(graph, graph, ["a", "web"], found, versions, set(), False)
-        line = dr._Tree(graph, rows, deep=False).build()[0]
-        # floor, ceil, installed
-        assert [style for ((_, style),) in line[1:4]] == expected
+        cells = dr._Tree(graph, rows, deep=False).build()[0][1:4]
+        # floor, ceil, installed: the version is the last part of its cell
+        assert [cell[-1][1] if cell else "" for cell in cells] == expected
+
+    def test_an_operator_is_a_muted_shade_of_its_version(self, dr: ModuleType) -> None:
+        muted = "\033[22;2m"  # not bold, dim
+        plain, pin = dr._bound_cell("<2", ""), dr._bound_cell("==1.9", "gap1")
+        assert dr._paint(plain, color=True) == f"{muted}<{RESET}2"
+        assert dr._paint(pin, color=True) == f"{GAP1}{muted}=={RESET}{GAP1}1.9{RESET}"
 
     def test_other_labels_keep_their_color(self, dr: ModuleType) -> None:
         row = dr.Row(v("3.0"), v("1.9"), v("3.0"), ["out of range"], "", False, True)
