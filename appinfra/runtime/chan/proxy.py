@@ -53,6 +53,10 @@ class Caller(Protocol):
         """Run *op* on the object homed across the link, without waiting;
         False, and nothing posted, once the link is closed."""
 
+    def flush(self) -> bool:
+        """Wait until the frames posted so far are written; False if the link
+        closed first."""
+
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
         """Hand *follower* every value of the object; returns what ends that."""
         ...
@@ -114,6 +118,11 @@ class _ChanProxy(Chan[T]):
     def _post(self, value: T) -> None:
         """post(), its Chan unbounded: posted to the home, unanswered."""
         if not self._endpoint.post(self._object_id, "send", (value,)):
+            raise ClosedError("link closed")
+
+    def flush(self) -> None:
+        """As Chan.flush()."""
+        if not self._endpoint.flush():
             raise ClosedError("link closed")
 
     def _bounded(self) -> bool:

@@ -13,16 +13,15 @@ from ..runtime import (
     ChanRecv,
     Scope,
     StopSignal,
-    Target,
     Task,
     TaskDone,
     aselect,
     select,
 )
-from .base import AsyncService, Service
+from .base import AsyncService
 from .errors import NotReadyError
 from .lifecycle import as_is, run, run_on_sync_lane
-from .messages import READY, Message, Readiness
+from .messages import READY, Launch, Message, Readiness
 
 
 class ServiceTask(Task):
@@ -93,20 +92,20 @@ class ServiceTask(Task):
 def spawn(
     gate: After,
     scope: Scope[ServiceTask],
-    service: Service,
+    launch: Launch,
     ready: Readiness,
-    target: Target,
     inbox: Chan[Message],
     done: Chan[TaskDone],
 ) -> ServiceTask:
-    """Spawn *service*'s task in *scope* through *gate*, with *ready* its
-    readiness."""
+    """Spawn the task of *launch*'s service in *scope* through *gate*, with
+    *ready* its readiness."""
+    service, target = launch.service, launch.target
     call: tuple[Any, ...]
     # The same lifecycle either way; a sync service is placed as sync work
     if isinstance(service, AsyncService):
-        call = (run, service, [ready], inbox, as_is)
+        call = (run, service, launch.id, [ready], inbox, as_is)
     else:
-        call = (run_on_sync_lane, service, [ready], inbox)
+        call = (run_on_sync_lane, service, launch.id, [ready], inbox)
     task = gate.spawn(*call, name=service.name, target=target, done=done, scope=scope)
     task._ready = ready
     return task

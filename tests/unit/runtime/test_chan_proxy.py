@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from appinfra.runtime.chan import ClosedError
 from appinfra.runtime.chan.chan import Chan
 from appinfra.runtime.chan.proxy import _ChanProxy
 
@@ -40,3 +41,11 @@ def test_a_chans_local_state_is_not_made() -> None:
     proxy: _ChanProxy[int] = _ChanProxy(MagicMock(), 1, bounded=True)
     with pytest.raises(AttributeError):
         proxy._lock  # noqa: B018
+
+
+def test_a_flush_raises_if_the_link_ended_first() -> None:
+    endpoint = MagicMock()
+    endpoint.flush.return_value = False
+    proxy: _ChanProxy[int] = _ChanProxy(endpoint, 1, bounded=False)
+    with pytest.raises(ClosedError):
+        proxy.flush()

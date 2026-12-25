@@ -140,13 +140,17 @@ class Restarts(Generic[P]):
             heapq.heappop(self._due)  # dropped
         return None
 
+    def payload(self, name: str) -> P | None:
+        """The payload of *name*'s restart, if one is wanted or due."""
+        entry = self._wanted.get(name) or self._at.get(name)
+        return None if entry is None else entry[2]
+
     def drop(self, name: str) -> P | None:
         """Restart *name* no more; its payload, if one was pending."""
-        wanted = self._wanted.pop(name, None)
-        at = self._at.pop(name, None)  # its heap entry is skipped from now on
-        if wanted is not None:
-            return wanted[2]
-        return None if at is None else at[2]
+        payload = self.payload(name)
+        self._wanted.pop(name, None)
+        self._at.pop(name, None)  # its heap entry is skipped from now on
+        return payload
 
     def cancel(self) -> list[tuple[str, P]]:
         """Restart none of those wanted or due; their payloads, by name."""

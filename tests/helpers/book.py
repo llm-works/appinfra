@@ -76,6 +76,7 @@ class Run:
     def __init__(self) -> None:
         self.go: Promise[None] = Promise()
         self.ready: Readiness = Promise()
+        self.launch_id = -1  # its Launch's, once told
 
     @property
     def let_go(self) -> bool:
@@ -111,6 +112,7 @@ def told(
     """The Spawned of *run*, a stub service's, spawned with *restart* and *make*."""
     service = stub(name, depends_on)
     launch = Launch(service, Target.LOCAL, restart, make)
+    run.launch_id = launch.id
     return Spawned(task_id, name, depends_on, run.go, run.ready, launch)
 
 

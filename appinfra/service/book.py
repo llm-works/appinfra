@@ -38,6 +38,7 @@ from .messages import (
     Readiness,
     Ready,
     Remove,
+    Retired,
     Spawned,
 )
 from .restart import RestartPolicy, Restarts, counter
@@ -45,8 +46,12 @@ from .restart import RestartPolicy, Restarts, counter
 # Spawns a service's next run, as Services.spawn() does: its Spawned
 Respawn = Callable[[Launch], Spawned]
 
-# What a restart spawns again, and how the run before it ended
-_Next = tuple[Launch, BaseException | None]
+
+class _Next(NamedTuple):
+    """A restart to come: what it spawns again, and the end it follows."""
+
+    launch: Launch
+    error: BaseException | None  # how that run ended
 
 
 @dataclass(slots=True)
@@ -60,7 +65,7 @@ class _Run:
     launch: Launch  # what a restart spawns again
     task: Task
     refused: bool = False  # stopped before it started: never restarted
-    removed: bool = False  # its service removed: never restarted
+    removed: bool = False  # its service removed, or retired: never restarted
     # The restarts counted before it, passed on from run to run of one spawn
     counted: deque[float] | None = None
 
@@ -244,7 +249,8 @@ class Book:
         policy = self._restart_policy(run, done)
         if policy is not None:
             counted = counter(policy) if run.counted is None else run.counted
-            self._restarts.want(run.name, policy, counted, (run.launch, done.error))
+            follows = _Next(run.launch, done.error)
+            self._restarts.want(run.name, policy, counted, follows)
             self._answer(run.name)
         else:
             self._give_up(run.name, done.error)
@@ -287,20 +293,41 @@ class Book:
         return None if self._stopping else self._restart(now)
 
     def remove(self, msg: Remove) -> None:
-        """End service *msg.name* for good: cancel its run as
-        Task.cancel(*msg.timeout*) does, or drop its restart."""
-        holder = self._names.get(msg.name)
+        """End service *msg.name* for good, and answer with the run cancelled."""
+        msg.reply.answer(self._remove(msg.name, msg.timeout))
+
+    def retired(self, msg: Retired) -> None:
+        """The service of *msg* ends for good: the run that says so is not
+        restarted; if it has ended, its restart is dropped, or cancelled if it
+        runs already."""
+        run = self._runs.get(msg.task_id)
+        if run is not None:
+            run.removed = True  # not cancelled: it ends in its own time
+        elif self._launch_id(msg.name) == msg.launch_id:
+            self._remove(msg.name, None)
+
+    def _remove(self, name: str, timeout: float | None) -> Task | None:
+        """End service *name* for good: cancel its run as
+        Task.cancel(*timeout*) does, or drop its restart. The run, if any."""
+        holder = self._names.get(name)
         if holder is not None:  # its task may have ended, its end yet to come
             self._runs[holder].removed = True
             task = self._scope.task(holder)
             if task is not None:
-                task.cancel(msg.timeout)
-            msg.reply.answer(task)
-            return
-        dropped = self._restarts.drop(msg.name)
+                task.cancel(timeout)
+            return task
+        dropped = self._restarts.drop(name)
         if dropped is not None:
-            self._give_up(msg.name, dropped[1])
-        msg.reply.answer(None)
+            self._give_up(name, dropped.error)
+        return None
+
+    def _launch_id(self, name: str) -> int | None:
+        """The id of *name*'s Launch, if it runs or its restart is due."""
+        holder = self._names.get(name)
+        if holder is not None:
+            return self._runs[holder].launch.id
+        due = self._restarts.payload(name)
+        return None if due is None else due.launch.id
 
     def current(self, msg: Current) -> None:
         """Answer *msg*, at once or once its next run is spawned or none will be."""
@@ -314,8 +341,8 @@ class Book:
     def stop_restarts(self) -> None:
         """Restart nothing from now on; those waiting on a restart fail."""
         self.stop_starts()  # no cancel has, if no service ran
-        for name, (_, error) in self._restarts.cancel():
-            self._give_up(name, error)
+        for name, follows in self._restarts.cancel():
+            self._give_up(name, follows.error)
         for name in self._lookups.names():
             self._answer(name)
 
@@ -344,57 +371,49 @@ class Book:
     def _restart(self, now: float) -> float | None:
         """Schedule each restart wanted, spawn each due; the next due, if any."""
         self._schedule(now)
-        for name, counted, (launch, error) in self._restarts.due(now):
-            self._run_again(name, counted, launch, error)
+        for name, counted, follows in self._restarts.due(now):
+            self._run_again(name, counted, follows)
         self._schedule(now)  # those a factory failed, counted as failed runs
         return self._restarts.next_due()
 
     def _schedule(self, now: float) -> None:
         """Schedule each restart wanted; give up on those past the limit."""
-        for name, (_, error) in self._restarts.schedule(now):
+        for name, follows in self._restarts.schedule(now):
             self._lg.warning(
                 "service not restarted: restart limit", extra={"service": name}
             )
-            self._give_up(name, error)
+            self._give_up(name, follows.error)
 
-    def _run_again(
-        self,
-        name: str,
-        counted: deque[float],
-        launch: Launch,
-        error: BaseException | None,
-    ) -> None:
-        """Spawn the next run of *name* from *launch*, its restart due."""
+    def _run_again(self, name: str, counted: deque[float], follows: _Next) -> None:
+        """Spawn the next run of *name*, its restart *follows* due."""
+        launch = follows.launch
         try:
-            launch = _remade(launch)
+            follows = follows._replace(launch=_remade(launch))
         except Exception as e:
             self._lg.warning(
                 "service factory failed", extra={"service": name, "exception": e}
             )
             assert launch.restart is not None, "restarted by its policy"
-            self._restarts.want(name, launch.restart, counted, (launch, e))
+            again = follows._replace(error=e)
+            self._restarts.want(name, launch.restart, counted, again)
             return
-        made = getattr(launch.service, "name", None)  # a factory's, unchecked
+        # A factory's, unchecked
+        made = getattr(follows.launch.service, "name", None)
         if made != name:
             self._lg.warning(
                 "service not restarted: factory made another",
                 extra={"service": name, "made": made},
             )
-            self._give_up(name, error)
+            self._give_up(name, follows.error)
             return
-        self._spawn_again(name, counted, launch, error)
+        self._spawn_again(name, counted, follows)
 
-    def _spawn_again(
-        self,
-        name: str,
-        counted: deque[float],
-        launch: Launch,
-        error: BaseException | None,
-    ) -> None:
-        """Spawn the next run of *name* from *launch*, *counted* passed on to
-        it; give up if refused."""
+    def _spawn_again(self, name: str, counted: deque[float], follows: _Next) -> None:
+        """Spawn the next run of *name*, *counted* passed on to it; give up if
+        refused."""
+        error = follows.error
         try:
-            msg = self._respawn(launch)
+            msg = self._respawn(follows.launch)
         # The Services is closing, or a factory's object cannot run
         except Exception as e:
             self._lg.warning(

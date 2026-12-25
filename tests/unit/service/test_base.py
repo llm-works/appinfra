@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Service.ready() and ScheduledService's tick loop."""
+"""Service.ready(), retire(), and ScheduledService's tick loop."""
 
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -86,6 +87,7 @@ class TestReady:
         svc.ready()
         svc._announce.assert_called_once_with()
 
-    def test_outside_a_run_it_is_refused(self) -> None:
+    @pytest.mark.parametrize("call", [Service.ready, Service.retire])
+    def test_outside_a_run_it_is_refused(self, call: Callable[[Service], None]) -> None:
         with pytest.raises(RuntimeError, match="'idle' is not running here"):
-            Idle().ready()
+            call(Idle())

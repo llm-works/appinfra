@@ -1123,6 +1123,7 @@ a depth means: log it, alert, or slow its senders.
 |-------------|-----------|---------|
 | `ch.send(v, timeout=None, *, stop=None)` | `await ch.asend(v, timeout=None, *, stop=None)` | send, waiting for room |
 | `ch.post(v)` | `ch.post(v)` | send on an unbounded channel, waiting for nothing |
+| `ch.flush()` | `ch.flush()` | on a channel of another process: wait until what was posted is written |
 | `ch.recv(timeout=None, *, stop=None)` | `await ch.arecv(timeout=None, *, stop=None)` | receive, waiting for a value |
 | `for v in ch:` | `async for v in ch:` | receive until closed and drained |
 | `ch.close()` | | end the channel |
@@ -1317,7 +1318,7 @@ result = reply.recv(timeout=5.0)
 - a close on any side closes the channel for all of them; the home exiting fails the calls of
   every proxy with `ChanClosedError`; a proxy's process exiting drops its waiting calls, and the
   values it already sent stay. A process task's child that returns or raises writes what it
-  posted before its link closes; one killed may lose it
+  posted before its link closes; one killed may lose what it did not `flush()`
 - values a proxy sends or posts before its `close()` reach the home before the close, so a
   receiver gets each of them, then `ChanClosedError`. That holds for a `post()` too, which waits
   for nothing, and through a proxy handed on to a third process. It covers calls made on one
@@ -1344,6 +1345,11 @@ result = reply.recv(timeout=5.0)
   home closed is dropped without a log. A value that does not pickle raises at the call, and
   once the link to the home has ended `post()` raises `ChanClosedError`; a post racing that end
   is dropped instead. For a sender that must know its value arrived, `send()` or `asend()`
+- `flush()` on a proxy waits until what its process posted is written to the link, so that it
+  arrives though the process then dies. It is not told of a value the home drops, and raises
+  `ChanClosedError` if the link ends first. Any thread may call it but the runtime's I/O thread: on
+  an event loop's thread it blocks the loop, some 50 µs, or as long as the link is backed up. In
+  the home it does nothing
 - limits of `post()`: as any send on an unbounded channel it has no back-pressure, so values a
   receiver does not keep up with pile up in the home's memory. A bounded channel of another
   process has no send that never waits: `send(v, timeout=0)` still waits for the home's answer,

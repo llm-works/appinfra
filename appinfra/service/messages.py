@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..runtime import ChanReply, Promise, Target, Task
 from .base import Service
@@ -31,6 +32,8 @@ class Launch:
     target: Target
     restart: RestartPolicy | None
     make: Callable[[], Service] | None = None
+    # The spawn's own, kept by its restarts
+    id: int = field(default_factory=itertools.count().__next__)
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,16 @@ class Ready:
     """The service of task *task_id* announced itself ready."""
 
     task_id: int
+
+
+@dataclass(frozen=True)
+class Retired:
+    """Service *name*, of the Launch *launch_id*, ends for good, says its run
+    of task *task_id*."""
+
+    name: str
+    task_id: int
+    launch_id: int
 
 
 @dataclass(frozen=True)
@@ -81,4 +94,4 @@ class Forget:
 
 # What the manager is told: by a spawn, by a service's run, by a lookup and
 # by a removal
-Message = Spawned | Ready | Current | Forget | Remove
+Message = Spawned | Ready | Retired | Current | Forget | Remove
