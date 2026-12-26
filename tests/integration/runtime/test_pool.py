@@ -35,6 +35,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.core.process import _ProcessTask
+from appinfra.runtime.core.task import _Task
 from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.runtime.gated import Gated
 from appinfra.runtime.pool import _COMPACT_MIN
@@ -720,22 +721,27 @@ class TestFullBehindAGate:
         assert first.cancel().join(DUE)
         assert front.spawn(double, 21).wait(DUE) == 42
 
+    @pytest.mark.parametrize("fn", [double, adouble, "isolated"])
     def test_a_kill_as_it_is_refused_ends_it_once(
-        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fn: Any
     ) -> None:
         """The kill lands after the task left the pending ones and before the
-        refusal ends it: whichever ends it first, it ends once."""
+        refusal ends it: whichever ends it first, it ends once, and in full."""
+        rt.spawn(adouble, 1).wait(DUE)  # its loop runs: a join() asks it
+        target = Target.ISOLATED if fn == "isolated" else None
         pool, done = Pool(rt, 1, capacity=0), Chan[TaskDone](None)
         hold(pool)
-        never_called = _ThreadTask._never_called
+        never_called = _Task._never_called
 
-        def killed_first(t: _ThreadTask) -> bool:
+        def killed_first(t: _Task) -> bool:
             Task._of(rt, t).kill()
             return never_called(t)
 
-        monkeypatch.setattr(_ThreadTask, "_never_called", killed_first)  # Private
-        task = Pool(pool, 1).spawn(double, 1, done=done)
+        monkeypatch.setattr(_Task, "_never_called", killed_first)  # Private
+        call = double if fn == "isolated" else fn
+        task = Pool(pool, 1).spawn(call, 1, done=done, target=target)
         assert task.join(DUE)
+        assert task._t.join(DUE)  # Private: what the runtime's end waits for
         assert isinstance(done.recv(timeout=DUE).error, StoppedError)
         with pytest.raises(TimeoutError):
             done.recv(timeout=0)

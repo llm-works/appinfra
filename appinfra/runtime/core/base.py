@@ -392,8 +392,10 @@ class _Runtime:
         if error is None:
             t.stop.set()  # a cancel's own may be still to come
             self._discard(t)
-        elif t._never_called():  # else a kill ended it meanwhile
+        elif t._never_called():
             t.end_unlaunched(error)
+        else:  # a kill ended it meanwhile: only its join() is still to be told
+            self._discard(t)
         return True
 
     def _launched(self, t: _Task) -> Exception | None:

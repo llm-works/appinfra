@@ -265,6 +265,7 @@ class RemoteTask(ChildHandle):
         launch() did not take lets go of its Chans."""
         call, self._call = self._call, None
         if call is not None:
+            self._request = dataclasses.replace(self._request, call=b"")
             call.unsent()
         self._shared.io.call_soon(functools.partial(self._failed, error))
 

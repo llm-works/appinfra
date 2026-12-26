@@ -1957,8 +1957,10 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   stopped task is on its way through that pool
 - for a caller that is to wait rather than be refused, wait for each task's slot before spawning
   the next, `task.wait_accepted()`, or `await task.accepted` in a coroutine: the caller then runs at
-  most one task ahead of the limit. Not in a task of the same pool, which holds a slot meanwhile:
-  see [Deadlocks](#deadlocks)
+  most one task ahead of the limit. The next task needs a place to wait in, so a `capacity` is at
+  least the number of callers that do this. With `capacity=0` there is none: wait for a task to end
+  before spawning past the limit, or handle the `PoolFullError`. Not in a task of the same pool,
+  which holds a slot meanwhile: see [Deadlocks](#deadlocks)
 - a pool in front of a `Scheduler` with [limits](#policy) has a `limit` no higher than theirs,
   `max_workers` times the limit in each: a task launched past those ends with `SchedulerFullError`
 - the function may be a plain one, a coroutine function, or run in a process of its own,

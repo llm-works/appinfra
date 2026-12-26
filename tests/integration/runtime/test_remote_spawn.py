@@ -459,14 +459,16 @@ def holds_after_a_pooled_request_past_a_frame() -> tuple[str, int]:
     return raised, held_here() - before
 
 
-def holds_after_a_full_pool(gated: bool) -> tuple[str, int, bool]:
+def holds_after_a_full_pool(gated: bool) -> tuple[str, int, bool, int]:
     """A spawn, with a Chan in its arguments, through a Pool that is full, or
     that was once its task came to it: the error, what the link holds more
-    after it, and whether the task, if there is one, has ended for join()."""
+    after it, and of the task, if there is one, whether it has ended for
+    join() and the size of the encoded call its handle still holds."""
     pool, go = Pool(this_task(), 1, capacity=0), Promise[None]()
     release: Chan[None] = Chan(None)
     first = pool.spawn(release.recv, target=Target.LOCAL)
-    before, task = held_here(), None
+    before = held_here()
+    task: Any = None
     try:
         on = After(pool, go) if gated else pool
         task = on.spawn(sends, Chan(None), "x", target=Target.SCHED)
@@ -478,7 +480,8 @@ def holds_after_a_full_pool(gated: bool) -> tuple[str, int, bool]:
     release.send(None)
     first.wait(DUE)
     ended = task is None or task._t.join(DUE)  # Private
-    return raised, held_here() - before, ended
+    kept = 0 if task is None else len(task._t._request.call)
+    return raised, held_here() - before, ended, kept
 
 
 def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
@@ -1083,7 +1086,7 @@ class TestWhatDoesNotCross:
         with Scope(rt) as scope:  # which is told of no task refused
             fn = holds_after_a_full_pool
             t = rt.spawn(fn, gated, target=Target.ISOLATED, scope=scope)
-            assert t.wait(DUE) == ("PoolFullError", 0, True)
+            assert t.wait(DUE) == ("PoolFullError", 0, True, 0)
             assert scope.join(DUE)
 
     def test_a_join_past_a_frame_keeps_no_receiver(self, rt: Runtime) -> None:
