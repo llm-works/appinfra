@@ -169,6 +169,37 @@ class TestPending:
             task.wait(DUE)
         assert ran == [0, 1, 2, 3, 4]
 
+    def test_two_slots_that_free_together_go_in_spawn_order(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The thread that frees the first is held as it gives it to a task."""
+        entered, leave = threading.Event(), threading.Event()
+        launched: list[str] = []
+        when_returned = Task._when_returned
+
+        class Records(Gated):
+            def _gate(self, task: Task, go: Callable[[], None]) -> None:
+                launched.append(task.name)
+                go()
+
+        def holds(task: Task, fn: Callable[[], None]) -> None:
+            if task.name == "one":
+                entered.set()
+                leave.wait(DUE)
+            when_returned(task, fn)
+
+        pool = Pool(Records(rt), 2)
+        first, second = hold(pool), hold(pool)
+        tasks = [pool.spawn(double, 1, name=name) for name in ("one", "two")]
+        launched.clear()
+        monkeypatch.setattr(Task, "_when_returned", holds)  # Private
+        first.cancel()
+        assert entered.wait(DUE)
+        assert second.cancel().join(DUE)
+        leave.set()
+        assert [task.wait(DUE) for task in tasks] == [2, 2]
+        assert launched == ["one", "two"]
+
     def test_on_the_loop_it_spawns(self, rt: Runtime) -> None:
         """It never waits, so a coroutine calls it as any caller does."""
         pool = Pool(rt, 1)
@@ -575,6 +606,7 @@ class TestCapacity:
         behind = HoldsLaunch(rt)
         pool = Pool(behind, 2, capacity=2)
         (task,) = with_slots_not_launched(pool, 2, behind)
+        assert pool.spawn(double, 1).cancel().join(DUE)  # passed over
         waiting = [pool.spawn(double, n) for n in range(2)]
         with pytest.raises(PoolFullError):
             pool.spawn(double, 1)
@@ -584,6 +616,8 @@ class TestCapacity:
             pool.spawn(double, 1)
         behind.leave.set()
         assert [task.wait(DUE) for task in waiting] == [0, 2, 4]
+        # Private: no slot came back twice; the one whose launch was held has one
+        assert pool._free == 1 and not pool._slotless
 
     def test_a_group_goes_on_without_one_refused(self, rt: Runtime) -> None:
         pool = Pool(rt, 1, capacity=1)
@@ -758,6 +792,23 @@ class SpawnsAtItsEnd:
 
 class TestItsLock:
     """No task is let go of under it: what that finalizes may use the pool."""
+
+    def test_a_cancel_of_one_not_launched_yet_takes_it_not(self, rt: Runtime) -> None:
+        """It may come from a finalizer, on a thread that has the lock."""
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=2)
+        (task,) = with_slots_not_launched(pool, 2, behind)
+
+        def cancels() -> None:
+            with pool._lock:  # Private
+                task.cancel()
+
+        thread = threading.Thread(target=cancels, daemon=True)
+        thread.start()
+        thread.join(DUE)
+        behind.leave.set()
+        assert not thread.is_alive()
+        assert pool.spawn(double, 21).wait(DUE) == 42
 
     @pytest.mark.parametrize("dropped", [_COMPACT_MIN, 2], ids=["compact", "launch"])
     def test_a_finalizer_of_a_dropped_task_spawns_through_the_pool(

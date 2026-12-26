@@ -69,6 +69,8 @@ class Pool(Gated):
         # Those a slot came back to, until launched, and whether a thread does it
         self._starting: collections.deque[_Entry] = collections.deque()
         self._launching = False
+        # The ids of those in _starting that have no slot any more: _reclaim()
+        self._slotless: set[int] = set()
         self._full = f"the pool is full: limit={limit}, capacity={capacity}"
 
     def _admission(self) -> Admit | None:
@@ -79,6 +81,7 @@ class Pool(Gated):
         """Take a slot for the task *task_id*, else a place among the pending;
         PoolFullError if there is neither. Returns what then gates the task."""
         with self._lock:
+            self._reclaim()
             now = self._free > 0
             if now:
                 self._free -= 1
@@ -103,6 +106,8 @@ class Pool(Gated):
         with PoolFullError if no place is left."""
         entry, dropped = (task, go), None
         with self._lock:
+            if not placed:
+                self._reclaim()
             now = self._free > 0  # for one placed: a slot came back since
             if now:
                 self._free -= 1
@@ -143,45 +148,58 @@ class Pool(Gated):
         with self._lock:
             # At once, also if another thread launches it: a pool in front
             # passes its own slot on next, and counts on this one
-            entry, ended = self._pass_on()
+            ended = self._pass_on()
+            if self._launching:
+                return
+            self._launching = True
         del ended
-        if entry is None:
-            return
-        # Not at its launch, which may wait for others: a task cancelled before it
-        # gives the slot back at once. Nor once it is in _starting: launched from
-        # there, it could end, and a pool in front pass its slot on, before this
-        entry[0]._when_returned(self._give_back)
-        with self._lock:
-            self._starting.append(entry)
-            launches, self._launching = not self._launching, True
-        del entry  # before the lock is taken again
-        if launches:
-            self._launch()
-
-    def _launch(self) -> None:
-        """Launch the tasks of _starting in turn, until none is left."""
         while True:
             with self._lock:
                 if not self._starting:
                     self._launching = False
                     return
                 task, go = self._starting.popleft()
-            go()
+                has_slot = task.id not in self._slotless
+                self._slotless.discard(task.id)
+            if has_slot:
+                self._run(task, go)
+            else:
+                go()  # stopped, so not launched
             del task, go  # before the lock is taken again
 
-    def _pass_on(self) -> tuple[_Entry | None, list[_Entry]]:
-        """Under the lock: the next pending task, for a slot that came back, or
-        None, the slot then free; and the ended ones it dropped, to be let go
-        of once the lock is released."""
+    def _pass_on(self) -> list[_Entry]:
+        """Under the lock: give a slot that came back to the next pending
+        task, or free it. Returns the ended ones it dropped, to be let go of
+        once the lock is released."""
         ended: list[_Entry] = []
         while self._pending:
             entry = self._pending.popleft()
             if entry[0].alive():
                 self._placed.discard(entry[0].id)
-                return entry, ended
+                self._starting.append(entry)
+                return ended
             ended.append(entry)
         self._free += 1
-        return None, ended
+        return ended
+
+    def _reclaim(self) -> None:
+        """Under the lock: if the pool is full, pass on the slots of the tasks
+        that were stopped as they waited for the launch of others."""
+        if self._capacity is None or self._free or len(self._placed) < self._capacity:
+            return
+        # A task whose stop is set is not launched any more. Its end does not
+        # give the slot back itself: that takes the lock (see _placed)
+        stopped = [
+            task.id
+            for task, _ in self._starting
+            if task.id not in self._slotless and task._t.stop.is_set()
+        ]
+        self._slotless.update(stopped)
+        for _ in stopped:
+            ended = self._pass_on()
+            # Kept, for the thread that launches to let go of
+            self._slotless.update(task.id for task, _ in ended)
+            self._starting.extend(ended)
 
 
 def _check_int(name: str, value: object, least: int) -> None:
