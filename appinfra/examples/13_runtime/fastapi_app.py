@@ -93,12 +93,12 @@ class Serve(Tool):
 
 
 def build() -> App:
-    """The App: a ticker, and the server and its pinger made from the config."""
+    """The App: a ticker, and the server and its pinger, made as the App runs."""
     ticker = Ticker()
 
-    def api(config: Any) -> Service:
+    def api(lg: Logger, config: Any) -> Service:
         return (
-            ServerBuilder(Logger("api"), "api")
+            ServerBuilder(lg, "api")
             .with_host("127.0.0.1")
             .with_port(config.api.port)
             .routes.with_route("/ticks", ticker.ticks)
@@ -114,7 +114,7 @@ def build() -> App:
         .runtime()
         .with_service(ticker)
         .with_service(api)
-        .with_service(lambda config: Pinger(config.api.port))
+        .with_service(lambda lg, config: Pinger(config.api.port))
         .done()
         .tools(Serve(), main="serve")
         .build()

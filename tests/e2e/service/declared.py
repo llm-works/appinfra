@@ -79,7 +79,9 @@ def main() -> int:
     else:
         block.with_service(Worker(markers, "db", Target.ISOLATED, ()))
         block.with_service(Indexer(markers))
-        block.with_service(lambda config: Worker(markers, "api", Target.SCHED, ("db",)))
+        block.with_service(
+            lambda lg, cfg: Worker(markers, "api", Target.SCHED, ("db",))
+        )
         web = Signals if returns else Worker
         block.with_service(web(markers, "web", Target.LOCAL, ("api", "indexer")))
     app = (

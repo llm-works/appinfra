@@ -19,8 +19,8 @@ class MyService(Service):
         self.stopping.wait()
 
 
-def make(config: object) -> Service:
-    """A service made from the config."""
+def make(lg: object, config: object) -> Service:
+    """A service made with the App's logger and config."""
     return MyService()
 
 

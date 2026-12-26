@@ -107,9 +107,9 @@ An app with a [runtime](app-builder.md#runtime-block) runs the server as one of 
 instead, declared on the builder:
 
 ```python
-def api(config):
+def api(lg, config):
     return (
-        ServerBuilder(Logger("api"), "api")
+        ServerBuilder(lg, "api")
         .with_port(config.server.port)
         .routes.with_route("/items", items)
         .done()
@@ -306,8 +306,8 @@ services.wait_ready("api", timeout=30.0)
 
 - It has the builder's name, and is ready once it serves. `depends_on` names the services its
   routes need: it starts once they are ready, and is stopped before them.
-- It runs on a thread of the program, so its routes share the program's objects. Its log lines go
-  through the program's logging.
+- It runs on a thread of the program, so its routes share the program's objects. uvicorn's own log
+  lines, such as each request's, go to the console, not to the program's log handlers.
 - With `.subprocess.with_ipc()` it runs in a process of its own. The routes' requests come to
   `api.inbox`, which outlives a restart. Pass the service itself to `with_service()` then: a
   function would make a new inbox for each restart.

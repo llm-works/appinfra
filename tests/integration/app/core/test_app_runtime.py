@@ -15,6 +15,7 @@ import pytest
 
 from appinfra.app import App, AppBuilder
 from appinfra.app.tools.base import Tool, ToolConfig
+from appinfra.log import Logger
 from appinfra.runtime import Chan, NotRunningError, Runtime, Target
 from appinfra.service import Service
 
@@ -60,12 +61,15 @@ def builder(monkeypatch: pytest.MonkeyPatch) -> AppBuilder:
 
 
 def test_the_services_run_while_the_tool_does(builder: AppBuilder) -> None:
-    """One given, one made from the config; ended before the shutdown hooks."""
+    """One given, one made with the App's logger and config; ended before the
+    shutdown hooks."""
     seen: list[Any] = []
     made: list[Greeter] = []
+    loggers: list[Logger] = []
     runtimes: list[Runtime] = []
 
-    def make(config: Any) -> Service:
+    def make(lg: Logger, config: Any) -> Service:
+        loggers.append(lg)
         made.append(Greeter("made", config.greeting))
         return made[0]
 
@@ -97,6 +101,7 @@ def test_the_services_run_while_the_tool_does(builder: AppBuilder) -> None:
     assert app.main() == 0
     assert seen == [True, True, 4, "hook"]
     assert made[0].greeting == "hi"
+    assert loggers == [app.lg]
     with pytest.raises(RuntimeError, match="runs no runtime"):
         _ = app.runtime
 

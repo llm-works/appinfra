@@ -29,8 +29,8 @@ class RuntimeConfigurer:
         self._spec = spec
 
     def with_service(self, service: ServiceSource) -> Self:
-        """Add a service, or a function that makes one from the App's config,
-        called again for each restart."""
+        """Add a service, or a function that makes one, called with the App's
+        logger and config as the App runs, and again for each restart."""
         if not isinstance(service, Service) and not callable(service):
             raise TypeError(
                 f"with_service() takes a Service or a function that makes one, "

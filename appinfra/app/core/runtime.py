@@ -17,8 +17,8 @@ from ...runtime import Factory, Runtime
 from ...service import Service, Services
 from .shutdown import ShutdownManager
 
-# A service, or a function that makes one from the App's config
-ServiceSource = Service | Callable[[DotDict], Service]
+# A service, or a function that makes one with the App's logger and config
+ServiceSource = Service | Callable[[Logger, DotDict], Service]
 
 
 @dataclass
@@ -43,7 +43,7 @@ def open_runtime(
             services = Services.start(rt)
             for source in spec.services:
                 if not isinstance(source, Service):
-                    source = functools.partial(source, config)
+                    source = functools.partial(source, lg, config)
                 services.spawn(source)
             yield rt, services
         except KeyboardInterrupt:
