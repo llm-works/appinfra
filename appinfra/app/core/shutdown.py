@@ -73,7 +73,7 @@ class ShutdownManager:
         This allows tool code to unwind properly (finally blocks, __aexit__, etc.)
         before App.main() catches the exception and calls lifecycle.shutdown().
         A second signal is ignored, but in repeating() it raises too and cuts
-        that short.
+        that short. A first one after stop_begins() is raised as repeating() ends.
 
         Args:
             signum: Signal number (SIGINT=2, SIGTERM=15)
@@ -94,7 +94,8 @@ class ShutdownManager:
     @contextmanager
     def repeating(self) -> Iterator[None]:
         """Raise KeyboardInterrupt for each signal in the block, not the first
-        alone: a second one kills what a runtime still runs."""
+        alone: a second one kills what a runtime still runs. A first one after
+        stop_begins() is raised at the block's end."""
         self._repeating = True
         try:
             yield
