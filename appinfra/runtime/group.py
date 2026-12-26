@@ -66,6 +66,8 @@ class Group:
             RuntimeError: Once a task of the group has failed; and for a
                 spawner that spawned the task on another thread, which
                 does not join the group.
+            PoolFullError: If the spawner is a Pool that is full, and the
+                group has no limit: the group goes on without the task.
         """
         self._check()
         # Its gate before the pool's: the task joins the group before it runs,
@@ -80,6 +82,7 @@ class Group:
                 derive_lg=derive_lg,
                 scope=scope,
             ),
+            holds=False,
         )
 
     def _join(self, task: Task, go: Callable[[], None]) -> None:

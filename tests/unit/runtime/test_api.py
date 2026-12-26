@@ -50,6 +50,7 @@ def test_the_runtime_exports_its_api() -> None:
         "Lazy",
         "NotRunningError",
         "Pool",
+        "PoolFullError",
         "Promise",
         "ProcessConfig",
         "ProcessDetail",

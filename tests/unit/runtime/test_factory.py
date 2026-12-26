@@ -127,12 +127,28 @@ class TestPool:
         spawner = MagicMock()
         pool = Factory(MagicMock(), RUNTIMES).pool(spawner, "compute")
         assert pool._spawner is spawner and pool._free == 4
+        assert pool._capacity is None
+
+    @pytest.mark.parametrize("capacity", [100, 0, None])
+    def test_its_capacity_is_its_entrys(self, capacity: int | None) -> None:
+        section = {"x": {"pool": {"limit": 4, "capacity": capacity}}}
+        pool = Factory(MagicMock(), section).pool(MagicMock(), "x")
+        assert pool._capacity == capacity
 
     def test_an_entry_without_a_limit_is_refused(self) -> None:
         with pytest.raises(KeyError, match="no pool limit"):
             Factory(MagicMock(), {"x": {"pool": {}}}).pool(MagicMock(), "x")
 
-    @pytest.mark.parametrize("section", [{"limit": "4"}, {"limit": True}, {"max": 4}])
+    @pytest.mark.parametrize(
+        "section",
+        [
+            {"limit": "4"},
+            {"limit": True},
+            {"max": 4},
+            {"limit": 4, "capacity": "9"},
+            {"limit": 4, "capacity": -1},
+        ],
+    )
     def test_a_bad_section_is_refused(self, section: dict[str, object]) -> None:
         factory = Factory(MagicMock(), {"x": {"pool": section}})
         with pytest.raises(ValueError, match="pool"):

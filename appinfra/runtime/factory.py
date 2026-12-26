@@ -35,8 +35,8 @@ class Factory:
     """Makes what a runtime section describes, by name. Each <name> in it
     holds the fields of a Config, under ``scheduler`` those of a
     SchedulerConfig, under ``inbox`` those of an InboxConfig, and under
-    ``pool`` a Pool's ``limit``; a key left out keeps its default, but for the
-    limit, which has none. The default name needs no entry.
+    ``pool`` a Pool's ``limit`` and ``capacity``; a key left out keeps its
+    default, but for the limit, which has none. The default name needs no entry.
 
     runtime() gives a runtime that starts with a Scheduler of its own for its
     spawner; its default_target is SCHED unless the entry sets one.
@@ -108,7 +108,8 @@ class Factory:
         return _scheduler(self.scheduler_config(name, policy), f"sched-{name}", rt)
 
     def pool(self, spawner: Spawner, name: str = DEFAULT) -> Pool:
-        """A Pool in front of *spawner*, with the limit of the one named *name*.
+        """A Pool in front of *spawner*, with the limit and the capacity of
+        the one named *name*.
 
         Raises:
             KeyError: If the section has no entry of that name, or the entry
@@ -116,12 +117,12 @@ class Factory:
             ValueError: If the pool's section is invalid.
         """
         section = _subsection(self._entry(name), POOL)
-        _check_keys("runtime pool", section, {"limit"})
+        _check_keys("runtime pool", section, {"limit", "capacity"})
         if "limit" not in section:
             raise KeyError(f"no pool limit in the section for {name!r}")
         try:
-            return Pool(spawner, section["limit"])
-        except TypeError as e:  # a value read, not a call: as any invalid one
+            return Pool(spawner, section["limit"], section.get("capacity"))
+        except (TypeError, ValueError) as e:  # a value read, not a call
             raise ValueError(f"pool {e}") from e
 
     def inbox_config(self, name: str = DEFAULT) -> InboxConfig:

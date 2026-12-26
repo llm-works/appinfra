@@ -201,6 +201,11 @@ class _ProcessTask(_Task):
         self.stopped = True
         self._complete()
 
+    def end_unlaunched(self, error: Exception) -> None:
+        """_Task.end_unlaunched()."""
+        self._raised(error)
+        self._complete()
+
     def cancel(self) -> None:
         """Set the task's stop and tell the child, which cancels its own tasks."""
         self.stop.set()

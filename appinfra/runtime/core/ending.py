@@ -215,7 +215,9 @@ class Ending:
             self._drop(t)
             self._delivery.begin(t)
             lost, t.returned = t.lost, True
-            on_returned, t.on_returned = t.on_returned or [], None
+            # Latest first: a pool has its slot back before one in front of it,
+            # which registered first, passes its own on
+            on_returned, t.on_returned = (t.on_returned or [])[::-1], None
             if not lost and on_returned:
                 # As end hooks, after those registered: what a freed slot lets
                 # run finds what they recorded. Before the end is seen

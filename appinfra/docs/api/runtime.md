@@ -948,6 +948,7 @@ runtime:
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
 | `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `max_threads`, `max_coroutines`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float`, `float \| None` or `Optional[float]` in seconds or a duration |
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
+| `pool.capacity` | `null` | the most tasks that may wait for one of its slots: `0` for none, `null` for no bound |
 | `inbox.max_unread` | `16777216` | bytes of one request's answer that the caller of `Factory.inbox()`'s Inbox may leave unread before the next value finds no room; `null` for no limit |
 | `inbox.max_pending` | `100` | requests each client may have unanswered at once |
 | `inbox.response_timeout` | `60s` | how long a caller waits for an answer, and between two values of a stream, unless it gives its own time; seconds or a duration |
@@ -1130,7 +1131,17 @@ program. One case comes with a `Pool`, which makes tasks wait: tasks that spawn 
 run in, and wait for what they spawned, need a limit above the number that can wait at once, or a
 pool of their own for the tasks they spawn. What they spawned stays pending for good otherwise.
 What a task spawns through `this_task()` takes no slot, whatever its `scope=`: only a spawn on the
-pool does.
+pool does. The same holds for every wait a task of a full pool makes on that pool:
+
+- `task.wait_accepted()` and `await task.accepted`, which wait for a slot, and a `Group` on the pool
+- a task of one pool waiting for a task it spawned in another, whose tasks wait for tasks in the
+  first
+- `Pool(After(rt, promise), n)`: its tasks hold their slots while they wait for `promise`, so what
+  settles it is not a task of that pool. In `After(Pool(rt, n), promise)` they hold none
+
+A pool with `capacity=0` has no task wait for a slot: a spawn into it from its own tasks raises
+[`PoolFullError`](#pool) once it is full. A larger `capacity` only bounds how many wait; those can
+still wait for good.
 
 A `Scheduler` makes no task wait for another to end: one past [its limits](#policy) fails instead.
 
@@ -1582,8 +1593,13 @@ def versions_of(names: list[str]) -> list[str]:
   then on. A task that was stopped or
   lost is no failure: the others run on, and the wait raises its `StoppedError` or
   `TaskLostError` if nothing failed
-- a task the spawner refuses to start fails that `spawn()`, not the group. One registered whose
-  launch fails, as a thread that cannot start, ends with the error, as a `Pool`'s does
+- a task the spawner refuses to start fails that `spawn()`, not the group: a `Pool` that is
+  [full](#pool), say. One registered whose launch fails, as a thread that cannot start, ends with
+  the error, as a `Pool`'s does
+- a `limit` puts a pool of the group's own in front of the spawner. If that is a `Pool` with a
+  `capacity`, a task that finds it full ends with `PoolFullError`, and so fails the group. None does
+  with a `limit` no higher than that pool's `limit` and `capacity` together, nothing else spawned
+  through that pool, and no task [cancelled or killed](#pool)
 
 A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
 is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
@@ -1894,9 +1910,10 @@ for tasks that live as long as their owner, each on its own.
 
 ## Pool
 
-`Pool(spawner, limit)` is a gate in front of something that spawns: a `Runtime`, `this_task()`,
-a `Scheduler`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the tasks
-spawned through it run at once. It runs nothing itself: each task is the spawner's own, returned
+`Pool(spawner, limit, capacity=None)` is a gate in front of something that spawns: a `Runtime`,
+`this_task()`, a `Scheduler`, another `Pool` or an `After`, each a `Spawner`. At most `limit` of the
+tasks spawned through it run at once, and at most `capacity` wait for a slot, `None` for no
+bound. It runs nothing itself: each task is the spawner's own, returned
 unchanged, and `name`, `done`, `target`, `derive_lg` and `scope` go to the spawner as given. A
 `Spawner` of the caller's own has one of these spawn the task within its `spawn()` call, on the
 calling thread: for one that spawns on another thread, `spawn()` raises `RuntimeError` once the
@@ -1922,14 +1939,28 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   no slot
 - a task whose launch fails, as a thread that cannot start, ends with the error, and `wait()`
   raises it, with a slot free at the spawn or not: `spawn()` raises only what the spawner raises
-  before the task is registered
+  before the task is registered, and `PoolFullError`
 - the pool bounds the task it spawns, not what that one spawns: `this_task().spawn()` in it
   goes to its spawner directly
 - the pool owns no task: one pool bounds the tasks of several [scopes](#scope), each spawned with
   its `scope=`, and a cancel of one scope gives its slots to the others' tasks
-- the pending tasks are held in memory, as many as are spawned: nothing slows the caller. For
-  backpressure, wait for each task's slot before spawning the next, `task.wait_accepted()`, or
-  `await task.accepted` in a coroutine: the caller then runs at most one task ahead of the limit.
+- without a `capacity` the pending tasks are held in memory, as many as are spawned: nothing slows
+  the caller. With one, `spawn()` raises `PoolFullError` while `limit` tasks run and `capacity` are
+  pending; nothing of that task is left, in its scope or on its `done` channel. With
+  `limit=40, capacity=100` that is the 141st, with `capacity=0` the 41st. There is room again once
+  a running task gives its slot back, or a pending one has ended, cancelled or killed
+- a task that comes to a full pool from a gate in front, an `After` or another `Pool`, ends with
+  `PoolFullError` instead, also one that gate let through at once: only the pool that is spawned
+  through raises. A pool in front of one with a `capacity` has none refused if its `limit` is no
+  higher than that one's `limit` and `capacity` together, and nothing else spawns through that one.
+  As tasks are cancelled or killed, another may still be refused, rarely: one that comes while a
+  stopped task is on its way through that pool
+- for a caller that is to wait rather than be refused, wait for each task's slot before spawning
+  the next, `task.wait_accepted()`, or `await task.accepted` in a coroutine: the caller then runs at
+  most one task ahead of the limit. The next task needs a place to wait in, so a `capacity` is at
+  least the number of callers that do this. With `capacity=0` there is none: wait for a task to end
+  before spawning past the limit, or handle the `PoolFullError`. Not in a task of the same pool,
+  which holds a slot meanwhile: see [Deadlocks](#deadlocks)
 - a pool in front of a `Scheduler` with [limits](#policy) has a `limit` no higher than theirs,
   `max_workers` times the limit in each: a task launched past those ends with `SchedulerFullError`
 - the function may be a plain one, a coroutine function, or run in a process of its own,
@@ -1942,6 +1973,21 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   runs
 - the pool has no stop, close or wait of its own. A task is waited for, cancelled and stopped
   as any task of its spawner's is
+
+A server that sheds load rather than queue it without bound:
+
+```python
+from appinfra.runtime import Pool, PoolFullError
+
+pool = Pool(rt, limit=40, capacity=100)
+
+
+def serve(conn: Connection) -> None:
+    try:
+        pool.spawn(handle, conn)
+    except PoolFullError:
+        conn.close()  # 40 run and 100 wait: turned away
+```
 
 The pool is a gate the runtime passes the task through as it registers it: a slot free launches
 the task then, else the pool keeps it in a queue, and a slot coming back launches the first
@@ -2288,6 +2334,7 @@ turns on the scheduler's decisions alone.
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
 | `SchedulerFullError` | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later or one the policy's `place()` finds no worker for |
+| `PoolFullError` | a `RuntimeError`: a task past the `limit` and `capacity` of a `Pool`, raised by `spawn()`, or by `wait()` for one that came to the pool from a gate in front |
 | `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
@@ -2303,7 +2350,7 @@ turns on the scheduler's decisions alone.
 | `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
 | `TimeoutPolicy` | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
 | `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `policy`, `default`, `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `requested`, `limit` |
-| `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
+| `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest, at most `capacity`, pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |
 | `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `has_room`, `place`, `start`, `retire`, `next_check` |

@@ -85,7 +85,9 @@ spawner owns nothing: with one, `scope` is required, as in
 [`Pool`](runtime.md#pool) of N runs N services at once, the others pending until a slot frees, and
 an [`After`](runtime.md#after) holds them all until its promise is settled; if that fails, each
 ends stopped without running, and is not restarted. A service waiting for those in its
-`depends_on` takes no slot meanwhile.
+`depends_on` takes no slot meanwhile. With a `capacity`, a service or a restart that finds the pool
+full ends with `PoolFullError`, its `spawn()` having returned; a restart refused so counts as a
+failed run, toward `max_restarts`.
 
 The manager runs in the caller's process; its services run where `spawn()`, their class or the
 runtime says (see [Where services run](#where-services-run)). `start()` waits for the manager's

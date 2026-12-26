@@ -8,6 +8,7 @@ is pending until a slot frees. The task is the spawner's own."""
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 import threading
 from collections.abc import Callable, Iterator
@@ -16,11 +17,16 @@ from typing import Any
 import pytest
 
 from appinfra.runtime import (
+    After,
     Chan,
     Group,
     Pool,
+    PoolFullError,
+    Promise,
     Runtime,
+    Scheduler,
     Scope,
+    Spawner,
     StoppedError,
     Target,
     Task,
@@ -29,9 +35,12 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.core.process import _ProcessTask
+from appinfra.runtime.core.task import _Task
 from appinfra.runtime.core.thread import _ThreadTask
+from appinfra.runtime.gated import Gated
 from appinfra.runtime.pool import _COMPACT_MIN
 from tests.helpers.crash import crash
+from tests.helpers.interleave import Round, rounds
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import Finalized, local_config
 
@@ -160,6 +169,37 @@ class TestPending:
         for task in tasks:
             task.wait(DUE)
         assert ran == [0, 1, 2, 3, 4]
+
+    def test_two_slots_that_free_together_go_in_spawn_order(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The thread that frees the first is held as it gives it to a task."""
+        entered, leave = threading.Event(), threading.Event()
+        launched: list[str] = []
+        when_returned = Task._when_returned
+
+        class Records(Gated):
+            def _gate(self, task: Task, go: Callable[[], None]) -> None:
+                launched.append(task.name)
+                go()
+
+        def holds(task: Task, fn: Callable[[], None]) -> None:
+            if task.name == "one":
+                entered.set()
+                leave.wait(DUE)
+            when_returned(task, fn)
+
+        pool = Pool(Records(rt), 2)
+        first, second = hold(pool), hold(pool)
+        tasks = [pool.spawn(double, 1, name=name) for name in ("one", "two")]
+        launched.clear()
+        monkeypatch.setattr(Task, "_when_returned", holds)  # Private
+        first.cancel()
+        assert entered.wait(DUE)
+        assert second.cancel().join(DUE)
+        leave.set()
+        assert [task.wait(DUE) for task in tasks] == [2, 2]
+        assert launched == ["one", "two"]
 
     def test_on_the_loop_it_spawns(self, rt: Runtime) -> None:
         """It never waits, so a coroutine calls it as any caller does."""
@@ -433,9 +473,405 @@ class TestPending:
             assert task.wait(DUE) is True
 
 
+def this_task_waits() -> None:
+    """Run until stopped. Module level: a worker imports it."""
+    this_task().stop.wait()
+
+
 def sees_its_stop() -> bool:
     """Wait for this task's stop; True if it came."""
     return this_task().stop.wait(DUE * 2)
+
+
+async def adouble(n: int) -> int:
+    return n * 2
+
+
+class HoldsLaunch(Gated):
+    """A gate behind a pool: holds the thread that launches the task "held"."""
+
+    def __init__(self, spawner: Spawner) -> None:
+        super().__init__(spawner)
+        self.entered, self.leave = threading.Event(), threading.Event()
+
+    def _gate(self, task: Task, go: Callable[[], None]) -> None:
+        if task.name == "held":
+            self.entered.set()
+            self.leave.wait(DUE)
+        go()
+
+
+async def athis_task_waits() -> None:
+    await this_task().stop.stopped()
+
+
+def with_slots_not_launched(
+    pool: Pool,
+    limit: int,
+    behind: HoldsLaunch,
+    fn: Callable[[], Any] = this_task_waits,
+) -> list[Task]:
+    """Tasks of *fn* spawned through *pool* that have all but one of the *limit*
+    slots in front of *behind*: launched after the one in the last slot, held."""
+    running = [hold(pool) for _ in range(limit)]
+    pool.spawn(this_task_waits, name="held")
+    tasks = [pool.spawn(fn) for _ in range(limit - 1)]
+    running[0].cancel()
+    assert behind.entered.wait(DUE)
+    assert all(task.cancel().join(DUE) for task in running[1:])
+    return tasks
+
+
+class TestCapacity:
+    """At most so many wait: past them spawn() raises, and never blocks."""
+
+    @pytest.mark.parametrize("capacity", [0, 2])
+    def test_past_it_a_spawn_raises(self, rt: Runtime, capacity: int) -> None:
+        """And leaves nothing of the task, in its scope or on its done Chan."""
+        pool, scope = Pool(rt, 2, capacity), Scope(rt)
+        running = [hold(pool), hold(pool)]
+        waiting = [pool.spawn(double, n) for n in range(capacity)]
+        done: Chan[TaskDone] = Chan(None)
+        with pytest.raises(PoolFullError, match=f"limit=2, capacity={capacity}"):
+            pool.spawn(double, 1, done=done, scope=scope)
+        assert scope.tasks == () and scope.cancel().join(DUE)
+        assert all(task.cancel().join(DUE) for task in running)
+        assert [task.wait(DUE) for task in waiting] == [n * 2 for n in range(capacity)]
+        assert pool.spawn(double, 21).wait(DUE) == 42
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
+    def test_on_the_loop_it_raises_as_well(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1, capacity=0)
+
+        async def spawns() -> None:  # it holds the one slot itself
+            pool.spawn(double, 1)
+
+        with pytest.raises(PoolFullError):
+            pool.spawn(spawns).wait(DUE)
+
+    @pytest.mark.parametrize("fn", [double, adouble])
+    @pytest.mark.parametrize("ending", [Task.cancel, Task.kill])
+    def test_a_waiting_one_that_is_stopped_leaves_its_place(
+        self, rt: Runtime, ending: Callable[[Task], Task], fn: Callable[..., Any]
+    ) -> None:
+        pool = Pool(rt, 1, capacity=1)
+        first, waiting = hold(pool), pool.spawn(fn, 1)
+        for _ in range(3):
+            with pytest.raises(PoolFullError):
+                pool.spawn(double, 1)
+            assert ending(waiting).join(DUE)
+            waiting = pool.spawn(fn, 21)
+        first.cancel()
+        assert waiting.wait(DUE) == 42
+
+    def test_a_waiting_one_that_starts_leaves_its_place(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1, capacity=1)
+        first, held = hold(pool), Held()
+        second = pool.spawn(held)
+        first.cancel()
+        assert held.entered.wait(DUE)
+        third = pool.spawn(double, 21)
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        second.cancel()
+        assert third.wait(DUE) == 42
+
+    def test_a_slot_that_frees_as_a_task_comes_to_wait_is_its(
+        self, rt: Runtime
+    ) -> None:
+        """It has its place, but is not in the queue yet: the slot finds none
+        to go to, and the task must, or it would wait for good."""
+        pool = Pool(rt, 1, capacity=1)
+        first = hold(pool)
+
+        class Slow(Group):
+            def _join(self, task: Task, go: Callable[[], None]) -> None:
+                assert first.cancel().join(DUE)  # between the two
+                super()._join(task, go)
+
+        assert Slow(pool).spawn(double, 21).wait(DUE) == 42
+        assert not pool._placed  # Private: its place too is free again
+
+    def test_a_slot_back_as_another_is_passed_on_counts(self, rt: Runtime) -> None:
+        """The thread that passes slots on is held as it launches a task."""
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=1)
+        first, second = hold(pool), hold(pool)
+        held = pool.spawn(double, 1, name="held")
+        first.cancel()
+        assert behind.entered.wait(DUE)
+        assert second.cancel().join(DUE)
+        pool.spawn(this_task_waits)  # the slot of the second
+        waiting = pool.spawn(double, 21)
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        behind.leave.set()
+        assert held.wait(DUE) == 2 and waiting.wait(DUE) == 42
+
+    @pytest.mark.parametrize("ending", [Task.cancel, Task.kill])
+    def test_one_stopped_with_a_slot_and_not_launched_yet_leaves_it(
+        self, rt: Runtime, ending: Callable[[Task], Task]
+    ) -> None:
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=2)
+        (task,) = with_slots_not_launched(pool, 2, behind)
+        assert pool.spawn(double, 1).cancel().join(DUE)  # passed over
+        waiting = [pool.spawn(double, n) for n in range(2)]
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        assert ending(task).join(DUE)
+        waiting.append(pool.spawn(double, 2))  # the first of them has the slot
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        behind.leave.set()
+        assert [task.wait(DUE) for task in waiting] == [0, 2, 4]
+        # Private: no slot came back twice; the one whose launch was held has one
+        assert pool._free == 1 and not pool._slotless
+
+    def test_a_group_goes_on_without_one_refused(self, rt: Runtime) -> None:
+        pool = Pool(rt, 1, capacity=1)
+        first, g = hold(pool), Group(pool)
+        g.spawn(double, 21)
+        with pytest.raises(PoolFullError):
+            g.spawn(double, 1)
+        first.cancel()
+        assert g.wait(DUE) == [42]
+
+    def test_tasks_that_spawn_into_their_own_full_pool_do_not_wait(
+        self, rt: Runtime
+    ) -> None:
+        """With no place to wait in, what would wait for good raises."""
+        pool = Pool(rt, 2, capacity=0)
+        both = threading.Barrier(2)
+
+        def spawns_into_its_pool() -> int:
+            both.wait(DUE)  # the other holds its slot too
+            try:
+                result: int = pool.spawn(double, 21).wait(DUE)
+            finally:
+                both.wait(DUE)
+            return result
+
+        for holder in [pool.spawn(spawns_into_its_pool) for _ in range(2)]:
+            with pytest.raises(PoolFullError):
+                holder.wait(DUE)
+
+    def test_whatever_comes_and_goes_a_task_still_runs(self, rt: Runtime) -> None:
+        """No slot and no place is lost, and no thread waits for another."""
+
+        def scenario(round: Round) -> None:
+            pool = Pool(rt, 2, capacity=2)
+            behind = Pool(pool, 3)  # what it lets go may find the pool full
+
+            def spawns() -> None:
+                for n in range(8):
+                    through = round.rng.choice((pool, behind))
+                    with contextlib.suppress(PoolFullError):
+                        task = through.spawn(round.rng.choice((double, adouble)), n)
+                        round.jitter()
+                        round.rng.choice((Task.alive, Task.cancel, Task.kill))(task)
+                        tasks.append(task)
+
+            tasks: list[Task] = []
+            for _ in range(4):
+                round.actor(spawns)
+            round.run()
+            assert all(task.join(DUE) for task in tasks)
+            assert behind.spawn(double, 21).wait(DUE) == 42
+            assert not pool._placed and not pool._pending  # Private
+
+        rt.spawn(adouble, 1).wait(DUE)  # its loop's thread runs: no round's own
+        rounds(scenario, 50)
+
+
+class TestFullBehindAGate:
+    """A task that comes to a full pool from a gate in front ends with the error."""
+
+    @pytest.mark.parametrize("fn", [double, adouble, "isolated", "scheduled"])
+    def test_whatever_it_runs_as(self, rt: Runtime, fn: Any) -> None:
+        """Once, never placed, and leaving nothing that a shutdown waits for."""
+        rt.spawn(adouble, 1).wait(DUE)  # its loop runs: a join() asks it
+        on: Spawner = Scheduler(rt) if fn == "scheduled" else rt
+        target = Target.ISOLATED if fn == "isolated" else None
+        pool, go = Pool(on, 1, capacity=0), Promise[None]()
+        pool.spawn(this_task_waits)
+        done: Chan[TaskDone] = Chan(None)
+        call = double if isinstance(fn, str) else fn
+        task = After(pool, go).spawn(call, 1, done=done, target=target)
+        go.settle(None)
+        with pytest.raises(PoolFullError, match="limit=1, capacity=0"):
+            task.wait(DUE)
+        with pytest.raises(PoolFullError):
+            task.wait_accepted(0)
+        assert task._t.join(DUE)  # Private: what the runtime's end waits for
+        task.kill()
+        assert isinstance(done.recv(timeout=DUE).error, PoolFullError)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
+    def test_a_pool_in_front_passes_its_slot_on(self, rt: Runtime) -> None:
+        """One a pool lets go at once is no different; its slot is not lost."""
+        pool = Pool(rt, 1, capacity=0)
+        front = Pool(pool, 1)
+        first = hold(pool)
+        for _ in range(3):
+            with pytest.raises(PoolFullError):
+                front.spawn(double, 1).wait(DUE)
+        assert first.cancel().join(DUE)
+        assert front.spawn(double, 21).wait(DUE) == 42
+
+    @pytest.mark.parametrize("fn", [double, adouble, "isolated"])
+    def test_a_kill_as_it_is_refused_ends_it_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch, fn: Any
+    ) -> None:
+        """The kill lands after the task left the pending ones and before the
+        refusal ends it: whichever ends it first, it ends once, and in full."""
+        rt.spawn(adouble, 1).wait(DUE)  # its loop runs: a join() asks it
+        target = Target.ISOLATED if fn == "isolated" else None
+        pool, done = Pool(rt, 1, capacity=0), Chan[TaskDone](None)
+        hold(pool)
+        never_called = _Task._never_called
+
+        def killed_first(t: _Task) -> bool:
+            Task._of(rt, t).kill()
+            return never_called(t)
+
+        monkeypatch.setattr(_Task, "_never_called", killed_first)  # Private
+        call = double if fn == "isolated" else fn
+        task = Pool(pool, 1).spawn(call, 1, done=done, target=target)
+        assert task.join(DUE)
+        assert task._t.join(DUE)  # Private: what the runtime's end waits for
+        assert isinstance(done.recv(timeout=DUE).error, StoppedError)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
+    def test_a_group_with_a_limit_fails(self, rt: Runtime) -> None:
+        """Its limit is a pool in front of the full one."""
+        pool = Pool(rt, 1, capacity=0)
+        hold(pool)
+        g = Group(pool, limit=1)
+        with pytest.raises(PoolFullError):
+            g.spawn(double, 1).wait(DUE)
+        with pytest.raises(PoolFullError):
+            g.wait(DUE)
+
+
+class TestRoomBehindAGate:
+    """A pool refuses none of a gate in front that lets go no more than it takes."""
+
+    @pytest.mark.parametrize("fn", [double, adouble])
+    @pytest.mark.parametrize("limit, capacity", [(1, 0), (2, 2)])
+    def test_of_a_pool(
+        self, rt: Runtime, limit: int, capacity: int, fn: Callable[..., Any]
+    ) -> None:
+        """Its slot is back before the one in front passes its own on."""
+        front, go = Pool(Pool(rt, limit, capacity), limit + capacity), threading.Event()
+        first = [front.spawn(go.wait, DUE) for _ in range(limit + capacity)]
+        pending = [front.spawn(fn, n) for n in range(6)]
+        go.set()
+        assert all(task.wait(DUE) for task in first)
+        assert [task.wait(DUE) for task in pending] == [n * 2 for n in range(6)]
+
+    def test_of_a_pool_with_tasks_cancelled(self, rt: Runtime) -> None:
+        """Those that have a slot behind, and are not launched yet."""
+        behind = HoldsLaunch(rt)
+        front = Pool(Pool(behind, 3, capacity=3), 6)
+        tasks = with_slots_not_launched(front, 3, behind)
+        others = [front.spawn(double, n) for n in range(6)]
+        assert all(task.cancel().join(DUE) for task in tasks)
+        behind.leave.set()
+        assert [task.wait(DUE) for task in others] == [n * 2 for n in range(6)]
+
+    @pytest.mark.parametrize("ending", [Task.cancel, Task.kill])
+    def test_of_a_full_pool_with_tasks_stopped(
+        self, rt: Runtime, ending: Callable[[Task], Task]
+    ) -> None:
+        """Coroutines, which come to the pool behind before the loop ends them."""
+        behind = HoldsLaunch(Pool(rt, 3, capacity=0))
+        front = Pool(behind, 3, capacity=3)
+        tasks = with_slots_not_launched(front, 3, behind, athis_task_waits)
+        entered, leave = threading.Event(), threading.Event()
+
+        async def holds_the_loop() -> None:
+            entered.set()
+            leave.wait(DUE)
+
+        rt.spawn(holds_the_loop)
+        assert entered.wait(DUE)
+        for task in tasks:
+            ending(task)
+        others = [front.spawn(double, n) for n in range(4)]  # the last finds it full
+        behind.leave.set()
+        try:
+            assert [task.wait(DUE) for task in others] == [0, 2, 4, 6]
+        finally:
+            leave.set()
+
+    def test_of_a_group(self, rt: Runtime) -> None:
+        g, go = Group(Pool(rt, 2, capacity=0), limit=2), threading.Event()
+        for _ in range(6):
+            g.spawn(go.wait, DUE)
+        go.set()
+        assert g.wait(DUE) == [True] * 6
+
+
+# What only the context a task was spawned in holds
+_HELD: contextvars.ContextVar[object] = contextvars.ContextVar("held")
+
+
+class SpawnsAtItsEnd:
+    """An object whose finalizer spawns through *pool*."""
+
+    def __init__(self, pool: Pool, ran: Chan[None]) -> None:
+        self._pool, self._ran = pool, ran
+
+    def __del__(self) -> None:
+        self._pool.spawn(self._ran.send, None)
+
+
+class TestItsLock:
+    """No task is let go of under it: what that finalizes may use the pool."""
+
+    def test_a_cancel_of_one_not_launched_yet_takes_it_not(self, rt: Runtime) -> None:
+        """It may come from a finalizer, on a thread that has the lock."""
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=2)
+        (task,) = with_slots_not_launched(pool, 2, behind)
+
+        def cancels() -> None:
+            with pool._lock:  # Private
+                task.cancel()
+
+        thread = threading.Thread(target=cancels, daemon=True)
+        thread.start()
+        thread.join(DUE)
+        behind.leave.set()
+        assert not thread.is_alive()
+        assert pool.spawn(double, 21).wait(DUE) == 42
+
+    @pytest.mark.parametrize("dropped", [_COMPACT_MIN, 2], ids=["compact", "launch"])
+    def test_a_finalizer_of_a_dropped_task_spawns_through_the_pool(
+        self, rt: Runtime, dropped: int
+    ) -> None:
+        """Cancelled tasks leave the queue as it grows, or as a slot frees;
+        with one goes the last reference to its context."""
+        pool, ran = Pool(rt, 1), Chan[None](None)
+        first = hold(pool)
+
+        def spawns_a_cancelled_one() -> None:
+            _HELD.set(SpawnsAtItsEnd(pool, ran))
+            pool.spawn(double, 1).cancel()
+
+        def drops_them() -> None:
+            contextvars.Context().run(spawns_a_cancelled_one)
+            for _ in range(dropped):
+                pool.spawn(double, 1).cancel()
+            first.cancel()
+
+        # A thread of its own: with the lock held it would wait for itself
+        threading.Thread(target=drops_them, daemon=True).start()
+        ran.recv(timeout=DUE)
 
 
 class TestTheTask:

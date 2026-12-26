@@ -66,6 +66,12 @@ class SchedulerFullError(RuntimeError):
     place() finds no worker for it."""
 
 
+class PoolFullError(RuntimeError):
+    """spawn() on a Pool with a *capacity*, all its slots taken and as many
+    tasks waiting for one. A task ends with it if it comes to a full Pool from
+    a gate in front: another Pool, or an After."""
+
+
 class WorkerNotReadyError(Exception):
     """A Scheduler worker was not ready within its policy's ready_timeout, and
     was killed: what the tasks given to it, or a scheduler that fails of it,
