@@ -324,7 +324,7 @@ class Server:
             run.wait_ready(timeout, stop=_current_stop())
         except (TimeoutError, NotReadyError, RuntimeError) as e:
             self._raise_start_error(e, name)
-        if self._stop_asked:  # in its startup: ready all the same, then stopped
+        if self._stop_asked:  # as its startup completed: ready, then stopped
             raise StartError(f"{name}: stopped while starting")
         follow = f"{name}-runs"
         self._follower = rt.spawn(

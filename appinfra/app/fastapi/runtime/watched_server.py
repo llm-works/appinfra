@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,10 @@ from ....net.address import ip_of
 from ....runtime import StopSignal
 from ..errors import StartTimeoutError
 from .child import Bound
+
+# For the lifespan of a stopped startup: its errors, but not that it was cancelled
+_stopped_log = logging.getLogger("uvicorn.error.stopped")
+_stopped_log.addFilter(lambda r: not r.getMessage().endswith("CancelledError\n"))
 
 
 class WatchedServer(uvicorn.Server):
@@ -54,6 +59,7 @@ class WatchedServer(uvicorn.Server):
         except TimeoutError:
             if self._stopping.is_set():
                 self.should_exit = True
+                self.lifespan.logger = _stopped_log
                 return
             raise StartTimeoutError(
                 "uvicorn not serving by its start deadline"

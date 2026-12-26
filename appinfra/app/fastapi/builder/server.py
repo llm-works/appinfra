@@ -283,8 +283,9 @@ class ServerBuilder:
     def build_service(self, *, depends_on: tuple[str, ...] = ()) -> Uvicorn:
         """Build the server as a service, for an App's runtime().with_service()
         or a Services: on a thread of this process, or with IPC in a subprocess,
-        its requests taken by the service's inbox. *depends_on* names the
-        services its routes need.
+        its requests taken by the service's inbox. Each call makes a new inbox:
+        with IPC, not for a function given to with_service(), which is called
+        again for each restart. *depends_on* names the services its routes need.
 
         Raises:
             ConfigError: As build() does, for a config it cannot serve by, or

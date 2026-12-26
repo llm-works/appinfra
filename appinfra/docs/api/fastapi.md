@@ -312,6 +312,8 @@ services.wait_ready("api", timeout=30.0)
   `api.inbox`, which outlives a restart. In an app, build it in the tool's `run()` then, and spawn
   it on `self.app.services`: a function given to `with_service()` is called again for each restart,
   and would make a new inbox.
+- A stop while it starts cancels the startup callbacks. Work one has put on a thread
+  (`asyncio.to_thread()`) cannot be cancelled: the stop waits for it, up to its timeout.
 - A configuration it cannot serve by raises `ConfigError` in `build_service()`.
 - It does not report its port, so it needs a fixed one: nothing tells which one port 0 became.
 

@@ -7,6 +7,7 @@ ServerBuilder.build_service() makes, in this process and in a subprocess."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import threading
 from collections.abc import Iterator
@@ -110,8 +111,16 @@ def test_it_starts_and_stops_in_its_place_among_them(
     assert seen == ["client: pong", "store: refused"]
 
 
-def test_a_stop_ends_one_still_starting(services: Services, builder: Any) -> None:
-    """Its startup callback cancelled: a thread cannot be killed."""
+def test_a_stop_ends_one_still_starting(
+    services: Services,
+    builder: Any,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its startup callback cancelled, which uvicorn reports as no error: a
+    thread cannot be killed."""
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(uvicorn_log, "handlers", [caplog.handler])
     starting = threading.Event()
 
     async def never_done(app: Any) -> None:
@@ -123,6 +132,7 @@ def test_a_stop_ends_one_still_starting(services: Services, builder: Any) -> Non
 
     assert run.cancel(DUE).join(DUE)
     assert run.state is TaskState.STOPPED
+    assert [r for r in caplog.records if r.name.startswith("uvicorn")] == []
 
 
 def test_a_crashed_subprocess_is_restarted_and_asks_the_same_inbox(

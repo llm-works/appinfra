@@ -291,8 +291,8 @@ class TestStop:
     def test_a_stop_during_the_childs_startup_fails_the_start(
         self, rt: Runtime
     ) -> None:
-        """stop() once the child runs its startup callbacks: uvicorn binds and
-        the run is ready after it, but the start fails all the same."""
+        """stop() once the child runs its startup callbacks: they are cancelled,
+        and the start fails."""
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(DUE)  # the timeout is the failure path
             hold = functools.partial(_signal_then_hold, listener.getsockname()[1])
