@@ -474,7 +474,6 @@ def test_the_package_exports_its_api() -> None:
     """A name added here is added to the API on purpose."""
     assert sorted(appinfra.service.__all__) == [
         "AsyncService",
-        "Config",
         "DependencyCycleError",
         "DependencyError",
         "DuplicateServiceError",

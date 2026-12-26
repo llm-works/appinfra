@@ -25,11 +25,12 @@ READY.settle(None)
 
 @dataclass(frozen=True, slots=True)
 class Launch:
-    """A service as spawned: where its runs go, its restart policy, and what
-    makes the service of each restart (None: the same object)."""
+    """A service as spawned: where its runs go (None: the spawner's default),
+    its restart policy, and what makes the service of each restart (None: the
+    same object)."""
 
     service: Service
-    target: Target
+    target: Target | None
     restart: RestartPolicy | None
     make: Callable[[], Service] | None = None
     # The spawn's own, kept by its restarts

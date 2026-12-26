@@ -47,7 +47,7 @@ from appinfra.runtime import (
     TaskLostError,
     this_task,
 )
-from appinfra.service import Config, RestartPolicy, Service, Services
+from appinfra.service import RestartPolicy, Service, Services
 
 TRIES = 3  # per table
 LIMIT = 0.5  # seconds a job has until it is cancelled
@@ -132,7 +132,7 @@ def main() -> int:
     lg = LoggerFactory.create_root(LogConfig.from_params(level="info"))
     tables, settled = ["users", "orders", "events", "images"], Chan[str](None)
     with Runtime(lg) as rt:
-        services = Services.start(rt, Config())
+        services = Services.start(rt)
         backup = Backup(lg, tables, settled)
         task = services.spawn(backup, restart=RestartPolicy())
         for _ in tables:

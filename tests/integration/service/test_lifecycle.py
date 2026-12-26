@@ -28,8 +28,8 @@ from appinfra.runtime import (
     TaskState,
     this_task,
 )
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import (
-    Config,
     NotReadyError,
     RestartPolicy,
     Service,
@@ -53,9 +53,10 @@ def workers(rt: Runtime) -> Scheduler:
 
 @pytest.fixture
 def services(lg: Logger) -> Iterator[Services]:
-    """Services on a runtime whose SCHED tasks run in workers."""
-    with Runtime(lg, spawner=workers) as rt:
-        services = Services.start(rt, Config())
+    """Services on a runtime whose tasks run in workers."""
+    config = RuntimeConfig(default_target=Target.SCHED)
+    with Runtime(lg, config, spawner=workers) as rt:
+        services = Services.start(rt)
         yield services
         assert services.cancel().join(DUE)
 
@@ -330,7 +331,7 @@ def test_a_run_the_runtime_closes_under_skips_its_finalize() -> None:
     rt = Runtime(quiet_lg(), local_config(kill_timeout=0))
     rt.start()
     try:
-        services = Services.start(rt, Config(target=Target.LOCAL))
+        services = Services.start(rt)
         services.spawn(deaf)
         assert deaf.running.wait(DUE)
         assert services.cancel(0.01).join(DUE)

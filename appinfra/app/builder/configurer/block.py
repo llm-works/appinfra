@@ -14,7 +14,7 @@ _BUILDER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class Block(Protocol):
-    """A block of the AppBuilder: opened by a property, closed by ``done()``."""
+    """A block of the AppBuilder: opened on it, closed by ``done()``."""
 
     block_name: str
 

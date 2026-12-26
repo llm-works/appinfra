@@ -23,7 +23,6 @@ from appinfra.runtime import (
     Target,
 )
 from appinfra.runtime import Config as RuntimeConfig
-from appinfra.service import Config as ServicesConfig
 from appinfra.service import ScheduledService, Service, Services
 
 DEPENDENTS = {"db": ("api", "indexer"), "api": ("web",), "indexer": ("web",)}
@@ -126,8 +125,9 @@ class OrderedApp(App):
         assert self.args is not None  # parsed before _run() is called
         markers = self.args.markers
         spawner = lambda rt: Scheduler(rt, SchedulerPolicy(max_workers=1))  # noqa: E731
-        with Runtime(self.lg, RuntimeConfig(stop_timeout=60.0), spawner=spawner) as rt:
-            services = Services.start(rt, ServicesConfig())
+        config = RuntimeConfig(stop_timeout=60.0, default_target=Target.SCHED)
+        with Runtime(self.lg, config, spawner=spawner) as rt:
+            services = Services.start(rt)
             asked: Chan[ChanReply[None]] = Chan(None)
             services.spawn(Worker(markers, "db", Target.ISOLATED, ()))
             services.spawn(Indexer(markers))

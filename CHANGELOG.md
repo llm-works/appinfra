@@ -32,7 +32,7 @@ For API stability guarantees and deprecation policy, see
 - `APPINFRA_DEV_CHECK_INLINE_FAILURES`: `make check.all` prints each failed check's cause below
   the summary, as `make check` does, for runs whose `.build/check/` logs are out of reach.
 - `appinfra.service`, rebuilt on `appinfra.runtime`: each service is a task (`ServiceTask`), run
-  in a `Scheduler` worker by default, ready as its `run()` begins or once it calls `ready()`.
+  where the runtime's `default_target` says, ready as its `run()` begins or on its `ready()`.
   `Services`, itself a task, keeps names unique, starts a service once those in its `depends_on`
   are ready (pending until then, on no worker; `DependencyError` if one ends first) and stops it
   before them. A start takes as long as it takes; a wait on it has a timeout of its own, and
@@ -145,6 +145,10 @@ For API stability guarantees and deprecation policy, see
   services by their dependencies wherever they run (under the App framework, a SIGTERM too); a
   second Ctrl-C kills what still runs. Children lead process groups of their own unless
   `process.own_process_group` is `false`. See `examples/13_runtime/ctrl_c.py`.
+- `AppBuilder.runtime(name="default")` gives the App a runtime, with services on it by
+  `.with_service()`: started before the tool, stopped after it or on a signal, a second one
+  killing what still runs. A tool reaches them as `app.runtime` and `app.services`, names that an
+  `App` subclass can no longer set as attributes.
 
 ### Changed
 - `make check`'s test runs freeze the collected tests and their results out of the garbage
@@ -158,11 +162,12 @@ For API stability guarantees and deprecation policy, see
   `timeout` no longer bounds the wait for the manager's answer.
 - **Breaking:** a `Services` owns its services' scope, so a stop of the runtime stops them as
   `services.cancel(timeout)` does: each once the services depending on it have ended.
-  `service.Config.stop_timeout` (30 s) is removed: the cancel's timeout bounds the stop, the
-  runtime's `stop_timeout` (5 s) if none is given. At 5 s, the first to stop in a chain of three
-  has 1.0 s, where the former `Manager` gave each service 5 s: a longer drain needs a longer one.
-  `Services.start()` returns once its task runs. The spawner it is given spawns the services
-  alone: a `Pool` of N runs N of them.
+  `service.Config` is removed, with its `stop_timeout` (30 s) and `target`: `Services.start(rt)`
+  takes none, and the runtime's `default_target` places the services. The cancel's timeout bounds
+  the stop, the runtime's `stop_timeout` (5 s) if none is given. At 5 s, the first to stop in a
+  chain of three has 1.0 s, where the former `Manager` gave each service 5 s: a longer drain needs
+  a longer one. `Services.start()` returns once its task runs. The spawner it is given spawns the
+  services alone: a `Pool` of N runs N of them.
 - `Runtime.join()` closes the runtime once its tasks have ended, in stages of 200 ms and what those
   before left: its spawner with the workers, which `cancel()` leaves running until then (one that
   takes over 150 ms to exit is killed), the ends still on their way, the event loop, the I/O and the

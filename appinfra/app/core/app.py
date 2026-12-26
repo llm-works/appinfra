@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
@@ -22,6 +23,9 @@ from ...dot_dict import DotDict
 if TYPE_CHECKING:
     from ...config import ConfigWatcher
     from ...log import Logger
+    from ...runtime import Runtime
+    from ...service import Services
+    from .runtime import RuntimeSpec
 
 from ... import time
 from ...yaml import deep_merge
@@ -69,6 +73,12 @@ class App(Traceable):
     - Logging and configuration
     """
 
+    # The runtime to run (set by the builder's runtime block), and while it
+    # runs, it and its services
+    _runtime_spec: RuntimeSpec | None = None
+    _runtime: Runtime | None = None
+    _services: Services | None = None
+
     def __init__(self, config: Config | DotDict | None = None):
         """
         Initialize the app.
@@ -104,6 +114,27 @@ class App(Traceable):
         # Include-authorization root for the loaded config; forwarded to
         # ConfigWatcher so reloads use the same boundary as the initial load.
         self._origin: Path | None = None
+
+    @property
+    def runtime(self) -> Runtime:
+        """The App's runtime, while a tool runs; RuntimeError without one."""
+        return self._require_running(self._runtime)
+
+    @property
+    def services(self) -> Services:
+        """The services on the App's runtime, while a tool runs; RuntimeError
+        without a runtime."""
+        return self._require_running(self._services)
+
+    @staticmethod
+    def _require_running(value: _T | None) -> _T:
+        """*value*, set while the App's runtime runs; RuntimeError if none does."""
+        if value is None:
+            raise RuntimeError(
+                "the App runs no runtime: AppBuilder.runtime() declares one, "
+                "which runs while the tool does"
+            )
+        return value
 
     @property
     def config_watcher(self) -> ConfigWatcher | None:
@@ -567,10 +598,28 @@ class App(Traceable):
 
     def run(self) -> int:
         """Run the application and finalize lifecycle."""
-        return_code = self._run()
+        with self._declared_runtime():
+            return_code = self._run()
         # Normal exit path - call shutdown for proper cleanup
         self.lifecycle.shutdown(return_code)
         return return_code
+
+    @contextmanager
+    def _declared_runtime(self) -> Iterator[None]:
+        """Run the App's runtime for the block, if it has one."""
+        if self._runtime_spec is None:
+            yield
+            return
+        from .runtime import open_runtime  # an App without one never imports it
+
+        signals = self.lifecycle._shutdown_manager
+        assert signals is not None  # made in setup()
+        opened = open_runtime(self.lg, self._runtime_spec, self.config, signals)
+        try:
+            with opened as (self._runtime, self._services):
+                yield
+        finally:
+            self._runtime = self._services = None
 
     def _run(self) -> int:
         """Internal run method that executes the selected tool."""

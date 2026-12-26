@@ -25,7 +25,6 @@ from ..runtime.bench import (
     task_cost,
 )
 from .base import AsyncService, Service
-from .config import Config
 from .services import Services
 from .task import ServiceTask
 
@@ -75,10 +74,9 @@ ServiceMaker = Callable[[Logger, str], Service]
 def service_cost(rt: Runtime, lg: Logger, count: int) -> TaskCost:
     """Bytes per idle service: *count* plain asyncio tasks parked on the loop of
     *rt* (the base), and what *count* Idle services of a Services on it add."""
-    config = Config(target=Target.LOCAL)
     return task_cost(
         lambda: _start_plain(rt, count),
-        lambda: _start_services(rt, lg, Idle, count, config),
+        lambda: _start_services(rt, lg, Idle, count, Target.LOCAL),
         lambda end: end(),
         count,
     )
@@ -90,10 +88,10 @@ def service_rates(
     """Services per second a Services on *rt* spawns and has ready, over
     *count* idle ones *make* makes, on *target*, and services per second a
     cancel() of each, then a wait for each, stops."""
-    end, services = _manager(rt, Config(target=target))
+    end, services = _manager(rt)
     try:
         began = time.perf_counter()
-        tasks = _spawn_ready(services, lg, make, count)
+        tasks = _spawn_ready(services, lg, make, count, target)
         start = count / (time.perf_counter() - began)
         began = time.perf_counter()
         cancel_all(tasks)
@@ -108,7 +106,7 @@ def service_stop_all_rate(
     """Services per second one cancel() of their Services stops, over *count*
     idle ones *make* makes, on *target*: in reverse dependency order, which
     none of these have."""
-    end = _start_services(rt, lg, make, count, Config(target=target))
+    end = _start_services(rt, lg, make, count, target)
     began = time.perf_counter()
     end()
     return count / (time.perf_counter() - began)
@@ -152,11 +150,12 @@ def service_latencies(
     """Latencies from a spawn() into a running Services on *rt* to its
     service's run() of *count* services *make* makes (Stamp, StampSync), on
     *target*, spawned one at a time."""
-    end, services = _manager(rt, Config(target=target))
+    end, services = _manager(rt)
     names = itertools.count()
     try:
         return start_latencies(
-            lambda: services.spawn(make(lg, f"stamp-{next(names)}")), count
+            lambda: services.spawn(make(lg, f"stamp-{next(names)}"), target=target),
+            count,
         )
     finally:
         end()
@@ -218,22 +217,22 @@ def service_round_trip_rate(
     check_count(count)
     inbox, outbox = Chan[int](1), Chan[int](1)
     caller = _Caller(lg, inbox, outbox, count)
-    end, services = _manager(rt, Config(target=target))
+    end, services = _manager(rt)
     try:
-        services.spawn(caller)
-        services.spawn(_Doubler(lg, inbox, outbox))
+        services.spawn(caller, target=target)
+        services.spawn(_Doubler(lg, inbox, outbox), target=target)
         return caller.rate.wait(300.0)
     finally:
         end()
 
 
 def _start_services(
-    rt: Runtime, lg: Logger, make: ServiceMaker, count: int, config: Config
+    rt: Runtime, lg: Logger, make: ServiceMaker, count: int, target: Target
 ) -> End:
     """Start a Services with *count* ready services; what stops them all."""
-    end, services = _manager(rt, config)
+    end, services = _manager(rt)
     try:
-        _spawn_ready(services, lg, make, count)
+        _spawn_ready(services, lg, make, count, target)
     except BaseException:
         end()
         raise
@@ -241,19 +240,20 @@ def _start_services(
 
 
 def _spawn_ready(
-    services: Services, lg: Logger, make: ServiceMaker, count: int
+    services: Services, lg: Logger, make: ServiceMaker, count: int, target: Target
 ) -> list[ServiceTask]:
-    """Spawn *count* services into *services*; their tasks, once each is ready."""
+    """Spawn *count* services on *target*; their tasks, once each is ready."""
     check_count(count)
-    tasks = [services.spawn(make(lg, f"idle-{i}")) for i in range(count)]
+    idle = (make(lg, f"idle-{i}") for i in range(count))
+    tasks = [services.spawn(service, target=target) for service in idle]
     for task in tasks:
         task.wait_ready(DUE)
     return tasks
 
 
-def _manager(rt: Runtime, config: Config) -> tuple[End, Services]:
+def _manager(rt: Runtime) -> tuple[End, Services]:
     """Start a Services on *rt*; returns what stops it, and the Services."""
-    services = Services.start(rt, config)
+    services = Services.start(rt)
 
     def end() -> None:
         if not services.cancel().join(DUE):

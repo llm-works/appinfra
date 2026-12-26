@@ -130,6 +130,21 @@ order, wherever each runs. Press it again while they stop, and what still runs i
 python ctrl_c.py
 ```
 
+## `app_services.py`
+
+An App whose builder declares its runtime and two services: the App starts them before its tool
+runs, and stops them in reverse dependency order once the tool returns or on a Ctrl-C. A second
+Ctrl-C kills what still runs.
+
+| Flag | What it sets |
+|------|--------------|
+| `--seconds S` | the tool returns after `S` seconds, in place of running until Ctrl-C |
+| `-l debug` | the services' work too |
+
+```bash
+python app_services.py
+```
+
 ## `service_jobs.py`
 
 A service that runs many tasks and handles those that go wrong. A `Services` restarts a service

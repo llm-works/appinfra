@@ -11,6 +11,8 @@ to allow proper cleanup before shutdown.
 
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 
@@ -35,6 +37,9 @@ class ShutdownManager:
     def __init__(self) -> None:
         """Initialize shutdown manager."""
         self._shutting_down = False
+        self._repeating = False
+        self._stopping = False
+        self._due_at_end = False  # a signal to raise once repeating() ends
         self._signal_return_code: int = 130  # Default to SIGINT
         self._original_handlers: dict[signal.Signals, Any] = {}
 
@@ -67,17 +72,42 @@ class ShutdownManager:
 
         This allows tool code to unwind properly (finally blocks, __aexit__, etc.)
         before App.main() catches the exception and calls lifecycle.shutdown().
+        A second signal is ignored, but in repeating() it raises too and cuts
+        that short. A first one after stop_begins() is raised as repeating() ends.
 
         Args:
             signum: Signal number (SIGINT=2, SIGTERM=15)
             frame: Current stack frame (unused)
         """
         if self._shutting_down:
+            if self._repeating:
+                raise KeyboardInterrupt()
             return  # Ignore duplicate signals
 
         self._shutting_down = True
         self._signal_return_code = 130 if signum == signal.SIGINT else 143
+        if self._stopping:
+            self._due_at_end = True  # the stop it asks for already runs
+            return
         raise KeyboardInterrupt()
+
+    @contextmanager
+    def repeating(self) -> Iterator[None]:
+        """Raise KeyboardInterrupt for each signal in the block, not the first
+        alone: a second one kills what a runtime still runs. A first one after
+        stop_begins() is raised at the block's end."""
+        self._repeating = True
+        try:
+            yield
+        finally:
+            self._repeating = self._stopping = False
+        if self._due_at_end:
+            raise KeyboardInterrupt()
+
+    def stop_begins(self) -> None:
+        """Tell that what repeating()'s block runs is stopping: a first signal
+        from here on does not cut that short, and is raised at the block's end."""
+        self._stopping = True
 
     def is_shutting_down(self) -> bool:
         """Check if shutdown is in progress."""

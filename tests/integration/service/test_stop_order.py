@@ -29,7 +29,7 @@ from appinfra.runtime import (
     TimeoutPolicy,
     this_task,
 )
-from appinfra.service import Config, RestartPolicy, Services, ServiceTask
+from appinfra.service import RestartPolicy, Services, ServiceTask
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE, Tier
 
@@ -93,14 +93,19 @@ def rt() -> Iterator[Runtime]:
 
 
 def tiers(
-    lg: Logger, services: Services, steps: Chan[str], held: Promise[None]
+    lg: Logger,
+    services: Services,
+    steps: Chan[str],
+    held: Promise[None],
+    target: Target = Target.LOCAL,
 ) -> dict[str, ServiceTask]:
-    """web -> api -> db, all ready, six steps reported; web runs on after its
-    stop until *held* is settled."""
+    """web -> api -> db on *target*, all ready, six steps reported; web runs on
+    after its stop until *held* is settled."""
+    web = Held(lg, "web", steps, ("api",), held)
     tasks = {
-        "web": services.spawn(Held(lg, "web", steps, ("api",), held)),
-        "api": services.spawn(Held(lg, "api", steps, ("db",))),
-        "db": services.spawn(Held(lg, "db", steps)),
+        "web": services.spawn(web, target=target),
+        "api": services.spawn(Held(lg, "api", steps, ("db",)), target=target),
+        "db": services.spawn(Held(lg, "db", steps), target=target),
     }
     tasks["web"].wait_ready(DUE)
     return tasks
@@ -124,8 +129,8 @@ def test_one_is_stopped_once_those_depending_on_it_have_ended(
 ) -> None:
     """Whatever stops the services, the runtime with its workers too."""
     held: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=target))
-    tasks = tiers(rt.lg, services, steps, held)
+    services = Services.start(rt)
+    tasks = tiers(rt.lg, services, steps, held, target)
     take(steps, 6)
     stop(rt, services)
     assert take(steps, 1) == ["web stopped"]
@@ -140,7 +145,7 @@ def test_one_waits_for_all_that_depend_on_it_and_holds_no_other(
 ) -> None:
     """Two on db, one of which hangs on; one that nothing depends on."""
     held: Promise[None] = Promise()
-    lg, services = rt.lg, Services.start(rt, Config(target=Target.LOCAL))
+    lg, services = rt.lg, Services.start(rt)
     services.spawn(Held(lg, "alone", steps)).wait_ready(DUE)
     db = services.spawn(Held(lg, "db", steps))
     services.spawn(Held(lg, "slow", steps, ("db",), held)).wait_ready(DUE)
@@ -164,8 +169,8 @@ def test_one_that_hangs_is_killed_and_takes_no_other_with_it(
     """Its time is that of its place, and a worker lost with it costs those in
     others nothing: each still ends of itself."""
     never: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=target))
-    tasks = tiers(rt.lg, services, steps, never)
+    services = Services.start(rt)
+    tasks = tiers(rt.lg, services, steps, never, target)
     take(steps, 6)
     rt.cancel(AtOnce(DUE))
     seen: list[str] = []
@@ -182,7 +187,7 @@ def test_a_further_cancel_goes_down_the_same_order(
 ) -> None:
     """With less time, it reaches the one told already, then each in its turn."""
     never: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     tasks = tiers(rt.lg, services, steps, never)
     take(steps, 6)
     services.cancel(DUE)
@@ -199,7 +204,7 @@ def test_one_removed_during_the_stop_ends_at_once(
 ) -> None:
     """Its removal is a cancel of its own, which waits for none depending on it."""
     held: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     tasks = tiers(rt.lg, services, steps, held)
     take(steps, 6)
     services.cancel(DUE)
@@ -256,9 +261,9 @@ def test_one_serves_those_depending_on_it_until_they_have_finalized(
 ) -> None:
     """With tasks it spawns in a scope of its own after the cancel, too."""
     asked: Chan[ChanReply[str]] = Chan(None)
-    services = Services.start(rt, Config(target=target))
-    web = services.spawn(Asks(rt.lg, steps, asked))
-    services.spawn(Answers(rt.lg, steps, asked))
+    services = Services.start(rt)
+    web = services.spawn(Asks(rt.lg, steps, asked), target=target)
+    services.spawn(Answers(rt.lg, steps, asked), target=target)
     web.wait_ready(DUE)
     take(steps, 3)
     rt.cancel(DUE)
@@ -286,9 +291,9 @@ def test_a_task_a_service_spawned_beside_it_is_told_at_once(
 ) -> None:
     """It has no place in the order, whatever its service waits for."""
     held: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=target))
-    web = services.spawn(Held(rt.lg, "web", steps, ("db",), held))
-    services.spawn(Helped(rt.lg, "db", steps))
+    services = Services.start(rt)
+    web = services.spawn(Held(rt.lg, "web", steps, ("db",), held), target=target)
+    services.spawn(Helped(rt.lg, "db", steps), target=target)
     web.wait_ready(DUE)
     take(steps, 4)
     rt.cancel(DUE)
@@ -316,9 +321,9 @@ def test_one_waiting_on_a_task_beside_it_fails_ahead_of_its_turn(
 ) -> None:
     """With that task's stop as its error, which the log tells."""
     held: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=target))
-    web = services.spawn(Held(rt.lg, "web", steps, ("db",), held))
-    db = services.spawn(Waits(rt.lg, "db", steps))
+    services = Services.start(rt)
+    web = services.spawn(Held(rt.lg, "web", steps, ("db",), held), target=target)
+    db = services.spawn(Waits(rt.lg, "db", steps), target=target)
     web.wait_ready(DUE)
     take(steps, 4)
     services.cancel(DUE)
@@ -332,7 +337,7 @@ def test_one_waiting_on_a_task_beside_it_fails_ahead_of_its_turn(
 
 def test_none_starts_once_the_stop_has_come(rt: Runtime, steps: Chan[str]) -> None:
     """web waits for an api that waits for a db never ready: each just ends."""
-    lg, services = rt.lg, Services.start(rt, Config(target=Target.LOCAL))
+    lg, services = rt.lg, Services.start(rt)
     waiting = [
         services.spawn(Held(lg, "web", steps, ("api",))),
         services.spawn(Held(lg, "api", steps, ("db",))),
@@ -363,7 +368,7 @@ def test_one_that_fails_before_its_turn_is_not_restarted(
 ) -> None:
     held: Promise[None] = Promise()
     failing: Promise[None] = Promise()
-    services = Services.start(rt, Config(target=Target.LOCAL))
+    services = Services.start(rt)
     web = services.spawn(Held(rt.lg, "web", steps, ("db",), held))
     policy = RestartPolicy(delay=0.0)
     db = services.spawn(Fails(rt.lg, steps, failing), restart=policy)
@@ -388,9 +393,9 @@ def in_a_child(
 ) -> None:
     """A process task's call: a Services of its own, until its end. *up* once
     its services are ready, or failed with what kept them from it."""
-    services = Services.start(this_task(), Config(target=target))
+    services = Services.start(this_task())
     try:
-        tiers(lg, services, steps, held)
+        tiers(lg, services, steps, held, target)
     except Exception as e:
         up.fail(e)
         raise

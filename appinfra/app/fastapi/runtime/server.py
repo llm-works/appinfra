@@ -26,7 +26,6 @@ from ....runtime import (
     this_task,
 )
 from ....runtime.core.task import _current_stop
-from ....service import Config as ServicesConfig
 from ....service import NotReadyError, RestartPolicy, Services, ServiceTask
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
@@ -320,7 +319,7 @@ class Server:
         """Start the first run on *rt*, return once it serves, follow the runs."""
         assert self._inbox is not None  # in subprocess mode
         name, timeout = self.subprocess_name, self._config.start_timeout
-        services = Services.start(rt, ServicesConfig())
+        services = Services.start(rt)
         self._starts += 1
         # Set before stop() reads it, read after it is set: a stop() from
         # another thread during the start is seen on one side or both

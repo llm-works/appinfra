@@ -9,8 +9,8 @@ from __future__ import annotations
 import threading
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime, Scope, Target, Task, this_task
-from appinfra.service import Config, Service, Services
+from appinfra.runtime import Runtime, Scope, Task, this_task
+from appinfra.service import Service, Services
 from tests.helpers.lg import quiet_lg
 from tests.helpers.service import DUE
 
@@ -40,7 +40,7 @@ def _until_stopped() -> None:
 def test_a_service_and_the_tasks_in_its_scope_are_in_the_tree() -> None:
     lg, held, running = quiet_lg(), list[Task](), threading.Event()
     with Runtime(lg) as rt:
-        services = Services.start(rt, Config(target=Target.LOCAL))
+        services = Services.start(rt)
         service = services.spawn(_Owning(lg, held, running))
         assert running.wait(DUE)
         with rt._lock:  # Private

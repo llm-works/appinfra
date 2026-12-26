@@ -153,3 +153,64 @@ def test_a_second_ctrl_c_kills_a_service_deaf_to_its_stop() -> None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
         program.end()
+
+
+@pytest.mark.parametrize(
+    ("stop", "code"), [(interrupt, 130), (terminate, 143)], ids=["ctrl-c", "sigterm"]
+)
+def test_a_signal_stops_the_services_an_app_declares(
+    tmp_path: Path, stop: Callable[[Program], None], code: int
+) -> None:
+    """In dependency order, on the runtime of AppBuilder.runtime(), having
+    told that a second one kills; the shutdown hooks run after."""
+    program = Program("tests.e2e.service.declared", str(tmp_path))
+    try:
+        program.wait_for(lambda line: line == "up")
+        stop(program)
+        program.wait_for(lambda line: "interrupt again to kill" in line)
+        program.wait_for(lambda line: line == "hook")
+        assert program.exit_code() == code
+    finally:
+        program.end()
+    marked = {path.name: path.read_text() for path in tmp_path.iterdir()}
+    assert marked == dict.fromkeys(SERVICES, "in order")
+
+
+def test_a_first_signal_after_the_tool_returned_kills_no_service(
+    tmp_path: Path,
+) -> None:
+    """The services are stopping already: they finish in order, and the exit
+    code is the signal's."""
+    program = Program("tests.e2e.service.declared", str(tmp_path), "returns")
+    try:
+        program.wait_for(lambda line: line == "hook")
+        assert program.exit_code() == 143
+    finally:
+        program.end()
+    marked = {path.name: path.read_text() for path in tmp_path.iterdir()}
+    assert marked == dict.fromkeys(SERVICES, "in order")
+
+
+@pytest.mark.parametrize(
+    ("stop", "code"), [(interrupt, 130), (terminate, 143)], ids=["ctrl-c", "sigterm"]
+)
+def test_a_second_signal_kills_a_declared_service_deaf_to_its_stop(
+    tmp_path: Path, stop: Callable[[Program], None], code: int
+) -> None:
+    """With no code for it in the program; the shutdown hooks still run."""
+    program = Program("tests.e2e.service.declared", str(tmp_path), "deaf")
+    pid = 0
+    try:
+        pid = int(program.wait_for(lambda line: line.startswith("pid ")).split()[1])
+        program.wait_for(lambda line: line == "up")
+        stop(program)
+        program.wait_for(lambda line: line == "told")
+        stop(program)
+        program.wait_for(lambda line: line == "hook")
+        assert program.exit_code() == code
+        assert gone(pid)
+    finally:
+        if pid:  # a group of its own: the program's end does not reach it
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        program.end()

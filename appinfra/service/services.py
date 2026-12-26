@@ -34,7 +34,6 @@ from ..runtime import (
 )
 from .base import Service
 from .book import Book
-from .config import Config
 from .errors import NotReadyError
 from .manager import manage
 from .messages import Current, Forget, Launch, Message, Readiness, Remove, Spawned
@@ -51,8 +50,8 @@ class Services(Task):
     scope of its own: cancel(), or a stop of the runtime, stops each once the
     services depending on it have ended.
 
-    Example (*rt* built with ``spawner=``, for the default SCHED target):
-        services = Services.start(rt, Config())
+    Example:
+        services = Services.start(rt)
         services.spawn(Api(lg)).wait_ready(10.0)
         services.cancel().join()
     """
@@ -62,14 +61,12 @@ class Services(Task):
     _ends: Chan[TaskDone]
     _services: Scope[ServiceTask]  # made by the manager as it runs
     _on: Spawner  # what spawns the services: start()'s
-    _target: Target
     _thread: list[int]  # the manager's, once it runs: its restarts' factories'
 
     @classmethod
     def start(
         cls,
         spawner: Spawner,
-        config: Config,
         *,
         scope: Scope[Any] | None = None,
     ) -> Services:
@@ -111,8 +108,7 @@ class Services(Task):
         if services is None:
             raise RuntimeError("the Services ended before it started")
         manager._inbox, manager._ends, manager._thread = inbox, ends, thread
-        manager._services, manager._target = services, config.target
-        manager._on = spawner
+        manager._services, manager._on = services, spawner
         return manager
 
     def spawn(
@@ -124,14 +120,15 @@ class Services(Task):
     ) -> ServiceTask:
         """Spawn a service's first run, returned before it is ready. *service*
         is the service, or a factory called again for each restart; *target*
-        and *restart* default to its attributes, then Config.target.
+        and *restart* default to its attributes, *target* then to the
+        runtime's default_target.
 
         Raises:
             RuntimeError: Once the Services has stopped; or if the spawner
                 given to start() refuses the task, as a stopped Scheduler
                 does, or one of another runtime than the Services' scope.
         """
-        launch = _launch_of(service, target, restart, self._target)
+        launch = _launch_of(service, target, restart)
         try:
             chans = (self._inbox, self._ends)
             task, msg = _launch(self._on, self._services, *chans, launch)
@@ -261,7 +258,6 @@ def _launch_of(
     service: Service | Callable[[], Service],
     target: Target | None,
     restart: RestartPolicy | None,
-    default_target: Target,
 ) -> Launch:
     """The Launch of *service*, a service or its factory, as spawn() gives it."""
     if isinstance(service, Service):
@@ -273,12 +269,10 @@ def _launch_of(
     policy = _or(restart, first.restart_policy)
     if not isinstance(policy, RestartPolicy | None):
         raise TypeError(f"restart must be a RestartPolicy, not {policy!r}")
-    # The class's default over the Config's: the narrower says it
-    placed = _or(target, _or(first.default_target, default_target))
-    return Launch(first, placed, policy, make)
+    return Launch(first, _or(target, first.default_target), policy, make)
 
 
-def _or(value: T | None, fallback: T) -> T:
+def _or(value: T | None, fallback: T | None) -> T | None:
     """*value*, or *fallback* if it is None."""
     return fallback if value is None else value
 
