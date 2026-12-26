@@ -104,6 +104,12 @@ class Pool(Gated):
         """The pool's gate: *task* runs now if a slot is free, else once one
         is. Not *placed* by _admit(), it comes from a gate in front, and ends
         with PoolFullError if no place is left."""
+        if task._t.stop.is_set():
+            # Never launched, so it takes no slot: a pool in front may have
+            # passed on the one it had there, to a task that needs this one
+            self._placed.discard(task.id)
+            go()
+            return
         entry, dropped = (task, go), None
         with self._lock:
             if not placed:

@@ -1598,8 +1598,8 @@ def versions_of(names: list[str]) -> list[str]:
   the error, as a `Pool`'s does
 - a `limit` puts a pool of the group's own in front of the spawner. If that is a `Pool` with a
   `capacity`, a task that finds it full ends with `PoolFullError`, and so fails the group. None does
-  with a `limit` no higher than that pool's `limit` and `capacity` together, and nothing else
-  spawned through that pool
+  with a `limit` no higher than that pool's `limit` and `capacity` together, nothing else spawned
+  through that pool, and no task [cancelled or killed](#pool)
 
 A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
 is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
@@ -1952,7 +1952,9 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - a task that comes to a full pool from a gate in front, an `After` or another `Pool`, ends with
   `PoolFullError` instead, also one that gate let through at once: only the pool that is spawned
   through raises. A pool in front of one with a `capacity` has none refused if its `limit` is no
-  higher than that one's `limit` and `capacity` together, and nothing else spawns through that one
+  higher than that one's `limit` and `capacity` together, and nothing else spawns through that one.
+  As tasks are cancelled or killed, another may still be refused, rarely: one that comes while a
+  stopped task is on its way through that pool
 - for a caller that is to wait rather than be refused, wait for each task's slot before spawning
   the next, `task.wait_accepted()`, or `await task.accepted` in a coroutine: the caller then runs at
   most one task ahead of the limit. Not in a task of the same pool, which holds a slot meanwhile:

@@ -500,12 +500,21 @@ class HoldsLaunch(Gated):
         go()
 
 
-def with_slots_not_launched(pool: Pool, limit: int, behind: HoldsLaunch) -> list[Task]:
-    """Tasks spawned through *pool* that have all but one of the *limit* slots
-    in front of *behind*: launched after the one in the last slot, held."""
+async def athis_task_waits() -> None:
+    await this_task().stop.stopped()
+
+
+def with_slots_not_launched(
+    pool: Pool,
+    limit: int,
+    behind: HoldsLaunch,
+    fn: Callable[[], Any] = this_task_waits,
+) -> list[Task]:
+    """Tasks of *fn* spawned through *pool* that have all but one of the *limit*
+    slots in front of *behind*: launched after the one in the last slot, held."""
     running = [hold(pool) for _ in range(limit)]
     pool.spawn(this_task_waits, name="held")
-    tasks = [pool.spawn(this_task_waits) for _ in range(limit - 1)]
+    tasks = [pool.spawn(fn) for _ in range(limit - 1)]
     running[0].cancel()
     assert behind.entered.wait(DUE)
     assert all(task.cancel().join(DUE) for task in running[1:])
@@ -767,6 +776,31 @@ class TestRoomBehindAGate:
         assert all(task.cancel().join(DUE) for task in tasks)
         behind.leave.set()
         assert [task.wait(DUE) for task in others] == [n * 2 for n in range(6)]
+
+    @pytest.mark.parametrize("ending", [Task.cancel, Task.kill])
+    def test_of_a_full_pool_with_tasks_stopped(
+        self, rt: Runtime, ending: Callable[[Task], Task]
+    ) -> None:
+        """Coroutines, which come to the pool behind before the loop ends them."""
+        behind = HoldsLaunch(Pool(rt, 3, capacity=0))
+        front = Pool(behind, 3, capacity=3)
+        tasks = with_slots_not_launched(front, 3, behind, athis_task_waits)
+        entered, leave = threading.Event(), threading.Event()
+
+        async def holds_the_loop() -> None:
+            entered.set()
+            leave.wait(DUE)
+
+        rt.spawn(holds_the_loop)
+        assert entered.wait(DUE)
+        for task in tasks:
+            ending(task)
+        others = [front.spawn(double, n) for n in range(4)]  # the last finds it full
+        behind.leave.set()
+        try:
+            assert [task.wait(DUE) for task in others] == [0, 2, 4, 6]
+        finally:
+            leave.set()
 
     def test_of_a_group(self, rt: Runtime) -> None:
         g, go = Group(Pool(rt, 2, capacity=0), limit=2), threading.Event()
