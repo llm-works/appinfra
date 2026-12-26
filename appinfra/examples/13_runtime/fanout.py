@@ -19,9 +19,10 @@ at once while the spawner waits. Watch htop while it runs.
     python fanout.py -n 24 -s 10   # 24 cores, for longer
     python fanout.py -l trace      # every decision, on runtime/sched
 
-The scheduler is given a worker per task here, so that none waits for one. A
-function spawned in a worker is defined at module level, as its worker finds
-it in this module by name.
+The scheduler is given a worker for each task spawned here, so that no two of
+them share one; the spawner, which only waits, shares one of theirs. A function
+spawned in a worker is defined at module level, as its worker finds it in this
+module by name.
 """
 
 import os

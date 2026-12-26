@@ -66,12 +66,12 @@ python processes.py
 
 CPU-bound tasks in worker processes, one core each: the runtime from `Factory(lg).runtime()`
 starts with a `Scheduler` of its own, which takes every task spawned with no target and starts a
-worker per task waiting, up to every core but one, and the process running the script only
-coordinates. Watch `htop` while it runs.
+worker per task, up to every core but one, and the process running the script only coordinates. A
+`Pool` in front makes the tasks past one per worker wait. Watch `htop` while it runs.
 
 | Flag | What it sets |
 |------|--------------|
-| `-n`, `--tasks` | tasks to run; those past the scheduler's slots wait their turn |
+| `-n`, `--tasks` | tasks to run; those past one per worker wait their turn |
 | `-s`, `--seconds` | CPU seconds each task burns |
 | `-l trace` | every scheduling decision, logged on `runtime/sched` |
 

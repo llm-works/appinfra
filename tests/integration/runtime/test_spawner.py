@@ -51,7 +51,7 @@ DUE = 30.0
 ROUTED = Config(default_target=Target.SCHED)
 
 # One shared worker, so that its pid is known once a task has run on it
-ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=2)
+ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1)
 
 # What a task of a chain says, with its id; and the targets of those below it
 Said = tuple[str, int]
@@ -200,11 +200,6 @@ def fans_out_in_a_process(depth: int) -> list[str | None]:
     """fans_out(), by a process task *depth* process tasks down."""
     call = (fans_out, 1) if depth == 1 else (fans_out_in_a_process, depth - 1)
     return this_task().spawn(*call, target=Target.ISOLATED).wait(DUE)
-
-
-def waits_for_a_process(gate: Chan[None]) -> None:
-    """Wait for a task in a process of its own: it takes no slot."""
-    this_task().spawn(held, gate, target=Target.ISOLATED).wait(DUE)
 
 
 async def ticks() -> AsyncIterator[int]:
@@ -391,50 +386,24 @@ class TestPlacement:
             on.spawn(ticks)
 
 
-class TestSlots:
-    @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS])
-    def test_a_task_that_waits_for_those_it_spawns_gives_its_slot_to_them(
-        self, kind: TaskKind
-    ) -> None:
-        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
+class TestOneWorker:
+    """A task that waits for those it spawns, with one worker for them all."""
 
+    @pytest.mark.parametrize("kind", [TaskKind.LOOP, TaskKind.THREAD, TaskKind.PROCESS])
+    def test_those_it_spawns_run_beside_it(self, kind: TaskKind) -> None:
         def make(rt: Runtime) -> Scheduler:
-            return _Spawner(rt, policy, kind=kind)
+            return _Spawner(rt, SchedulerPolicy(max_workers=1), kind=kind)
 
         with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             assert rt.spawn(fans_out, 3).wait(DUE) == ["spawner"] * 3
 
     @pytest.mark.parametrize("depth", [1, 2])
-    def test_one_given_back_is_for_what_its_tasks_process_spawns(
-        self, depth: int
-    ) -> None:
-        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
-
+    def test_what_its_process_spawns_runs_beside_it(self, depth: int) -> None:
         def make(rt: Runtime) -> Scheduler:
-            return _Spawner(rt, policy)
+            return _Spawner(rt, SchedulerPolicy(max_workers=1))
 
         with Runtime(quiet_lg(), ROUTED, spawner=make) as rt:
             assert rt.spawn(fans_out_in_a_process, depth).wait(DUE) == ["spawner"]
-
-    def test_one_given_back_is_not_for_what_another_process_spawns(self) -> None:
-        """Only for what the spawner's own jobs do, which one may wait for."""
-        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
-        sync = SchedulerLane.SYNC
-        with Runtime(
-            quiet_lg(), ROUTED, spawner=lambda rt: Scheduler(rt, policy)
-        ) as rt:
-            assert rt.spawner is not None
-            load = rt.spawner.load
-            by = caller(rt.spawn, Target.ISOLATED)
-            gate: Chan[None] = Chan(None)
-            job = rt.spawn(waits_for_a_process, gate)
-            assert wait_until(lambda: any(w.waiting[sync] for w in load().workers), DUE)
-            by.asks.send(None)
-            assert wait_until(lambda: load().queued[sync] == 1, DUE)
-            gate.send(None)
-            job.wait(DUE)
-            assert by.answers.recv(timeout=DUE)[0] == "ran"
-            by.asks.close()
 
 
 # -- made at start(), and ended ------------------------------------------------
@@ -656,7 +625,7 @@ CHAINS = [
 def on(request: pytest.FixtureRequest) -> Iterator[Spawner]:
     """What a Scope's tasks are spawned on: a runtime with a spawner, or a
     Scheduler of one without."""
-    policy = SchedulerPolicy(max_workers=1, sync_slots=4)
+    policy = SchedulerPolicy(max_workers=1)
     kind = TaskKind.PROCESS if "process" in request.param else TaskKind.LOOP
 
     def make(rt: Runtime) -> Scheduler:

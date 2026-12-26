@@ -137,7 +137,7 @@ _NOTES = [
     ("stop, each", "cancel() of each, then wait()"),
     ("stop, all", "one stop() of the runtime; for services, of the Services"),
     ("request/reply", "round trips over Chans between two of them"),
-    ("SCHED service", "async, on warm Scheduler workers; one per async slot at most"),
+    ("SCHED service", "async, on warm Scheduler workers"),
     ("—", "not measured: a process's parts, sync/SCHED memory, sync trips"),
 ]
 # The same for the link's rows
@@ -162,12 +162,7 @@ _TABLES = [
 # The item counts the command line sets: flag, name, default and help
 _COUNTS = [
     ("-n", "--count", 20_000, "loop tasks to run, and round trips for every column"),
-    (
-        "-s",
-        "--services",
-        5_000,
-        "async services to run; on Scheduler workers, at most one per async slot",
-    ),
+    ("-s", "--services", 5_000, "async services to run"),
     ("-t", "--threads", 1_000, "thread tasks, and sync services, to run"),
     ("-p", "--processes", 20, "process tasks to run"),
 ]
@@ -212,7 +207,7 @@ class Bench(App):
         sizes |= {"loop": (a.count, a.count), "async": (a.services, a.count)}
         sizes |= {
             "sync": (a.threads, a.count),
-            "sched": (_sched_size(a.services), a.count),
+            "sched": (a.services, a.count),
             "link": (a.count, a.count),
         }
         jobs = [(name, *sizes[name.split()[0]]) for name in _JOBS]
@@ -272,7 +267,7 @@ def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-# The Scheduler workers' policy, and what caps the SCHED column's count
+# The Scheduler workers' policy
 _SCHED_POLICY = SchedulerPolicy()
 
 
@@ -284,12 +279,6 @@ def _on_sched(lg: Logger, measure: Callable[[Runtime, int], Any], n: int) -> Any
         # A worker of its own for each while fewer than max_workers run
         service_rates(rt, lg, _SCHED_POLICY.max_workers, Idle, target=Target.SCHED)
         return measure(rt, n)
-
-
-def _sched_size(services: int) -> int:
-    """Services on Scheduler workers: *services*, at most one per async slot,
-    which an idle one holds for good."""
-    return min(services, _SCHED_POLICY.max_workers * _SCHED_POLICY.async_slots)
 
 
 # Runs a measurement on a runtime of its own: _on_runtime or _on_sched

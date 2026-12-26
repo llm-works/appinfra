@@ -19,18 +19,14 @@ def worker(
     *,
     sync: int = 0,
     aio: int = 0,
-    waiting: int = 0,
     ready: bool = True,
     idle_since: float | None = None,
-    slots: tuple[int, int] = (1, 100),
     dedicated: bool = False,
 ) -> WorkerLoad:
     return WorkerLoad(
         id=wid,
         ready=ready,
-        slots={Lane.SYNC: slots[0], Lane.ASYNC: slots[1]},
         running={Lane.SYNC: sync, Lane.ASYNC: aio},
-        waiting={Lane.SYNC: waiting, Lane.ASYNC: 0},
         idle_since=idle_since,
         dedicated=dedicated,
     )
@@ -38,18 +34,11 @@ def worker(
 
 def own(wid: int, **kwargs: object) -> WorkerLoad:
     """A dedicated worker: started for one target=Target.ISOLATED job, idle here."""
-    return worker(wid, slots=(1, 0), dedicated=True, **kwargs)  # type: ignore[arg-type]
+    return worker(wid, dedicated=True, **kwargs)  # type: ignore[arg-type]
 
 
-def load(
-    *workers: WorkerLoad,
-    sync: int = 0,
-    aio: int = 0,
-    now: float = 100.0,
-    late: int = 0,
-) -> Load:
-    queued = {Lane.SYNC: sync, Lane.ASYNC: aio}
-    return Load(now=now, queued=queued, workers=workers, late=late)
+def load(*workers: WorkerLoad, now: float = 100.0) -> Load:
+    return Load(now=now, workers=workers)
 
 
 def plain(n: int) -> int:
@@ -98,93 +87,60 @@ class TestLane:
 
 
 class TestPlace:
-    def test_the_least_busy_ready_worker_with_a_free_slot(self) -> None:
-        busy = worker(1, aio=5)
-        idle = worker(2)
-        assert Policy().place(Lane.SYNC, load(busy, idle)) == 2
+    @pytest.mark.parametrize("lane", list(Lane))
+    def test_a_new_worker_while_the_others_are_busy(self, lane: Lane) -> None:
+        """An async job too: a coroutine that computes holds its worker's loop."""
+        policy = Policy(max_workers=3)
+        assert policy.place(lane, load()) is None
+        assert policy.place(lane, load(worker(1, aio=1), worker(2, sync=1))) is None
 
-    def test_ties_go_to_the_oldest_worker(self) -> None:
-        assert Policy().place(Lane.SYNC, load(worker(3), worker(2))) == 2
+    def test_an_idle_worker_before_a_new_one(self) -> None:
+        jobs = load(worker(1, aio=5), worker(2))
+        assert Policy(max_workers=8).place(Lane.SYNC, jobs) == 2
 
-    def test_of_workers_as_busy_the_one_with_fewer_jobs_that_wait(self) -> None:
-        assert Policy().place(Lane.SYNC, load(worker(1, waiting=3), worker(2))) == 2
+    def test_at_max_workers_the_least_busy_one(self) -> None:
+        jobs = load(worker(1, aio=5), worker(2, sync=2))
+        assert Policy(max_workers=2).place(Lane.SYNC, jobs) == 2
 
-    def test_none_while_no_ready_worker_has_a_free_slot(self) -> None:
-        full = worker(1, sync=1)
-        starting = worker(2, ready=False)
-        assert Policy().place(Lane.SYNC, load(full, starting)) is None
+    def test_of_workers_as_busy_a_ready_one_then_the_oldest(self) -> None:
+        policy = Policy(max_workers=3)
+        workers = worker(1, ready=False), worker(3), worker(2)
+        assert policy.place(Lane.SYNC, load(*workers)) == 2
+
+    def test_one_starting_with_no_job_yet(self) -> None:
+        jobs = load(worker(1, aio=1), worker(2, ready=False))
+        assert Policy(max_workers=8).place(Lane.ASYNC, jobs) == 2
+
+    def test_at_max_workers_the_least_busy_one_with_room(self) -> None:
+        policy = Policy(max_workers=2, max_threads=2)
+        workers = load(worker(1, sync=2), worker(2, sync=1, aio=9))
+        assert policy.place(Lane.SYNC, workers) == 2
 
     def test_a_worker_full_in_one_lane_takes_the_other(self) -> None:
-        assert Policy().place(Lane.ASYNC, load(worker(1, sync=1))) == 1
+        policy = Policy(max_workers=1, max_threads=1, max_coroutines=1)
+        assert policy.place(Lane.ASYNC, load(worker(1, sync=1))) == 1
+        assert policy.place(Lane.SYNC, load(worker(1, sync=1))) is None
 
-    def test_not_beside_a_running_one_while_a_worker_starts_for_it(self) -> None:
-        starting = worker(2, ready=False)
-        assert (
-            Policy().place(Lane.ASYNC, load(worker(1, aio=1), starting, aio=1)) is None
-        )
 
-    def test_beside_a_running_one_while_starts_hang(self) -> None:
-        """A worker was killed as late: the one starting now may hang too, and
-        no job waits for it."""
-        starting = worker(2, ready=False)
-        jobs = load(worker(1, aio=1), starting, aio=1, late=1)
-        assert Policy().place(Lane.ASYNC, jobs) == 1
+class TestHasRoom:
+    def test_below_its_lanes_limit(self) -> None:
+        policy = Policy(max_threads=2, max_coroutines=3)
+        w = worker(1, sync=2, aio=2)
+        assert [policy.has_room(w, lane) for lane in Lane] == [False, True]
 
-    def test_an_idle_worker_while_another_starts(self) -> None:
-        starting = worker(2, ready=False)
-        assert Policy().place(Lane.ASYNC, load(worker(1), starting, aio=1)) == 1
-
-    def test_beside_a_running_one_once_none_starts(self) -> None:
-        assert Policy().place(Lane.ASYNC, load(worker(1, aio=1), aio=1)) == 1
-
-    def test_not_held_for_a_worker_a_sync_job_takes_first(self) -> None:
-        """The sync lane is placed first: the worker starting is for the sync
-        job queued, so an async job gains nothing by waiting for it."""
-        starting = worker(2, ready=False)
-        jobs = load(worker(1, sync=1), starting, sync=1, aio=1)
-        assert Policy().place(Lane.ASYNC, jobs) == 1
-
-    def test_held_for_a_worker_left_once_the_sync_jobs_have_theirs(self) -> None:
-        starting = (worker(2, ready=False), worker(3, ready=False))
-        jobs = load(worker(1, sync=1), *starting, sync=1, aio=1)
-        assert Policy().place(Lane.ASYNC, jobs) is None
+    def test_always_without_a_limit(self) -> None:
+        w = worker(1, sync=10_000, aio=10_000)
+        assert all(Policy().has_room(w, lane) for lane in Lane)
 
 
 class TestStart:
-    def test_up_to_min_workers_first(self) -> None:
+    def test_up_to_min_workers(self) -> None:
         assert Policy(min_workers=2).start(load()) == 2
+        assert Policy(min_workers=2).start(load(worker(1, ready=False))) == 1
 
-    def test_by_default_none_before_a_job_comes(self) -> None:
+    def test_none_beyond_min_workers(self) -> None:
         assert Policy().start(load()) == 0
-
-    def test_nothing_while_no_job_waits(self) -> None:
-        assert Policy(max_workers=8).start(load(worker(1))) == 0
-
-    def test_one_per_sync_job_waiting(self) -> None:
-        full = worker(1, sync=1)
-        assert Policy(max_workers=8).start(load(full, sync=3)) == 3
-
-    def test_workers_starting_count_toward_the_waiting(self) -> None:
-        full = worker(1, sync=1)
-        starting = worker(2, ready=False)
-        assert Policy(max_workers=8).start(load(full, starting, sync=3)) == 2
-
-    def test_one_per_async_job_waiting(self) -> None:
-        """Not packed into a worker's async slots: a coroutine that computes
-        holds its worker's loop."""
-        running = worker(1, aio=1)
-        assert Policy(max_workers=8).start(load(running, aio=3)) == 3
-
-    def test_idle_workers_take_the_jobs_waiting_first(self) -> None:
-        assert Policy(max_workers=8).start(load(worker(1), worker(2), aio=3)) == 1
-
-    def test_a_worker_whose_job_waits_is_not_idle(self) -> None:
-        """The slot its job gave back is for what that job waits for."""
-        assert Policy(max_workers=8).start(load(worker(1, waiting=1), sync=1)) == 1
-
-    def test_never_past_max_workers(self) -> None:
-        full = worker(1, sync=1)
-        assert Policy(max_workers=4).start(load(full, sync=10)) == 3
+        assert Policy(max_workers=8).start(load(worker(1, sync=3))) == 0
 
 
 class TestRetire:
@@ -217,22 +173,16 @@ class TestDedicatedWorkers:
     """A target=Target.ISOLATED job's worker is the scheduler's to start and retire:
     the default decisions leave it out of every count."""
 
-    def test_no_free_slot_for_any_other_job(self) -> None:
-        assert [own(1).free(lane) for lane in Lane] == [0, 0]
-        assert Policy().place(Lane.SYNC, load(own(1))) is None
+    def test_given_no_other_job(self) -> None:
+        policy = Policy(max_workers=1)
+        assert policy.place(Lane.SYNC, load(worker(1, sync=1), own(2))) == 1
 
     def test_not_counted_toward_min_workers(self) -> None:
         assert Policy(min_workers=1).start(load(own(1), own(2))) == 1
 
     def test_not_counted_toward_max_workers(self) -> None:
-        full = worker(1, sync=1)
-        policy = Policy(max_workers=2)
-        assert policy.start(load(full, own(2), own(3), sync=5)) == 1
-
-    def test_one_starting_takes_no_job_waiting(self) -> None:
-        full = worker(1, sync=1)
-        starting = own(2, ready=False)
-        assert Policy(max_workers=8).start(load(full, starting, sync=1)) == 1
+        jobs = load(worker(1, sync=1), own(2), own(3))
+        assert Policy(max_workers=2).place(Lane.SYNC, jobs) is None
 
     def test_never_retired_by_the_policy(self) -> None:
         idle = own(2, idle_since=0.0)
@@ -248,8 +198,8 @@ class TestRefused:
             {"max_workers": 0},
             {"min_workers": -1},
             {"min_workers": 3, "max_workers": 2},
-            {"sync_slots": 0},
-            {"async_slots": 0},
+            {"max_threads": 0},
+            {"max_coroutines": 0},
             {"idle_timeout": -1.0},
             {"ready_timeout": 0.0},
             {"idle_timeout": float("nan")},
@@ -270,8 +220,8 @@ class TestRefused:
         [
             {"max_workers": 2.0},  # as YAML gives "2.0"
             {"min_workers": "1"},
-            {"sync_slots": True},
-            {"async_slots": 1.5},
+            {"max_threads": True},
+            {"max_coroutines": 1.5},
             {"idle_timeout": "30"},
             {"idle_timeout": True},
             {"ready_timeout": "60"},

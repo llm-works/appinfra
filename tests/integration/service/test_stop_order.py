@@ -69,7 +69,7 @@ class AtOnce(TimeoutPolicy):
 
 def workers(rt: Runtime) -> Scheduler:
     """The runtime's spawner: a worker for each of the services."""
-    policy = SchedulerPolicy(min_workers=3, max_workers=3, sync_slots=1)
+    policy = SchedulerPolicy(min_workers=3, max_workers=3)
     return Scheduler(rt, policy, kind=TaskKind.PROCESS)
 
 

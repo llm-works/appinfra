@@ -104,10 +104,7 @@ def sweep(lg: Logger, scheduler: str, every: bool) -> Iterator[Any]:
     """Run the cases chosen for *scheduler*: None for each that went right,
     what went wrong for each other."""
     workers, kind = SCHEDULERS[scheduler]
-    # Slots for every job of the cases that run at once
-    policy = SchedulerPolicy(
-        min_workers=workers, max_workers=workers, sync_slots=64, async_slots=64
-    )
+    policy = SchedulerPolicy(min_workers=workers, max_workers=workers)
     # In this program's process group: killed with it, even when stuck
     process = ProcessConfig(own_process_group=False)
     config = Config(default_target=Target.LOCAL, process=process)

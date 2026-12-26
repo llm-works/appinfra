@@ -10,11 +10,11 @@
 
 Every task burns CPU in pure Python, which a thread could not spread past one
 core: each worker process has a GIL of its own. The scheduler starts a worker
-per task waiting, up to every core but one, and the process running this
-script only coordinates. Watch htop while it runs: every core but one is busy.
+per task, up to every core but one, and the process running this script only
+coordinates. Watch htop while it runs: every core but one is busy.
 
     python scheduler.py               # a task per core but one, 3 s each
-    python scheduler.py -n 64 -s 1    # more tasks than slots: the rest wait
+    python scheduler.py -n 64 -s 1    # more tasks than workers: the rest wait
     python scheduler.py -l trace      # every decision, on runtime/sched
 
 A function spawned on a scheduler is defined at module level, as a worker
@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from appinfra.app import App, AppBuilder
 from appinfra.log import Logger
-from appinfra.runtime import Factory, SchedulerPolicy
+from appinfra.runtime import Factory, Pool, SchedulerPolicy
 
 
 def burn(seconds: float) -> tuple[int, int]:
@@ -50,11 +50,12 @@ def burn(seconds: float) -> tuple[int, int]:
 def run(lg: Logger, count: int, seconds: float) -> list[tuple[int, int]]:
     """The whole stack: a runtime from the factory, which logs as runtime and
     starts with a scheduler of its own, logging as runtime/sched, its workers
-    as runtime/worker-<id>; every task spawned at once, with no target, so on
-    that scheduler, then each waited for. A worker starts per task waiting, up
-    to every core but one."""
+    as runtime/worker-<id>; every task spawned with no target, so on that
+    scheduler, then each waited for. The scheduler would run them all at once,
+    several on a core: the pool makes those past one per worker wait."""
     with Factory(lg).runtime() as rt:
-        tasks = [rt.spawn(burn, seconds) for _ in range(count)]
+        pool = Pool(rt, limit=SchedulerPolicy().max_workers)
+        tasks = [pool.spawn(burn, seconds) for _ in range(count)]
         return [t.wait() for t in tasks]
 
 
@@ -63,7 +64,7 @@ class SchedulerApp(App):
 
     def add_args(self) -> None:
         super().add_args()
-        # One task per worker the default policy runs at once
+        # One task per worker the default policy starts at most
         self.parser.add_argument(
             "-n",
             "--tasks",

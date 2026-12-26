@@ -58,9 +58,16 @@ class TestFromConfig:
         assert policy.idle_timeout == 90.0
 
     def test_a_policy_of_the_apps_own_class_keeps_it(self) -> None:
-        section = {"burst": 3, "grace": "500ms", "sync_slots": 2}
+        section = {"burst": 3, "grace": "500ms", "max_threads": 2}
         policy = SchedulerConfig.from_config(section, OwnPolicy()).policy
-        assert policy == OwnPolicy(burst=3, grace=0.5, sync_slots=2)
+        assert policy == OwnPolicy(burst=3, grace=0.5, max_threads=2)
+
+    def test_a_limit_may_be_none(self) -> None:
+        """As YAML gives ``null``: no limit, over the given policy's."""
+        section = {"max_threads": None}
+        given = SchedulerPolicy(max_threads=2, max_coroutines=3)
+        policy = SchedulerConfig.from_config(section, given).policy
+        assert (policy.max_threads, policy.max_coroutines) == (None, 3)
 
     def test_a_policy_with_a_field_of_a_local_type_is_read(self) -> None:
         """Its annotations, strings that name a class only the function has,
@@ -156,9 +163,9 @@ class TestFromConfig:
             SchedulerConfig.from_config({}, KindPolicy())
 
     def test_the_policy_given_keeps_what_the_section_leaves_out(self) -> None:
-        given = SchedulerPolicy(max_workers=6, async_slots=10)
+        given = SchedulerPolicy(max_workers=6, max_coroutines=10)
         policy = SchedulerConfig.from_config({"max_workers": 2}, given).policy
-        assert policy == SchedulerPolicy(max_workers=2, async_slots=10)
+        assert policy == SchedulerPolicy(max_workers=2, max_coroutines=10)
 
     @pytest.mark.parametrize(
         ("section", "match"),

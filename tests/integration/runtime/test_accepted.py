@@ -23,7 +23,6 @@ from appinfra.runtime import (
     ChanClosedError,
     Runtime,
     Scheduler,
-    SchedulerLane,
     SchedulerPolicy,
     StoppedError,
     StopSignal,
@@ -34,6 +33,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.scheduler.stub import ACCEPTED, Stub
 from tests.helpers.runtime import local_config
+from tests.helpers.scheduler import HeldWorkers
 
 # Seconds a wait may take at most: the failure path
 DUE = 30.0
@@ -50,11 +50,6 @@ def rt() -> Iterator[Runtime]:
     runtime.start()
     yield runtime
     runtime.cancel(DUE).join()
-
-
-def one_at_a_time(rt: Runtime, kind: TaskKind) -> Scheduler:
-    """One worker that runs one sync job; a second one waits in the queue."""
-    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
 
 
 # -- what the tasks call: module level, so a child imports them ----------------
@@ -118,10 +113,6 @@ def raises(error: BaseException | None) -> None:
     raise ValueError("an acceptance callback's own")
 
 
-def queued(sched: Scheduler) -> bool:
-    return sched.load().queued[SchedulerLane.SYNC] == 1
-
-
 def until(predicate: Callable[[], bool]) -> None:
     """Poll *predicate* until true: the deadline is the failure path. For a
     state change in the scheduler, which signals nothing outside it."""
@@ -136,20 +127,24 @@ def until(predicate: Callable[[], bool]) -> None:
 
 
 class Pending:
-    """A scheduler whose one worker is held by a first job, and a second job
-    no worker has yet."""
+    """A scheduler with a job its first worker runs, and a second job, whose
+    worker is still starting."""
 
     def __init__(self, rt: Runtime, kind: TaskKind) -> None:
-        self.sched = one_at_a_time(rt, kind)
+        self.starts: Chan[None] = Chan(None)
+        policy = SchedulerPolicy(max_workers=2)
+        self.sched = HeldWorkers(rt, policy, self.starts, kind)
         self.gate: Chan[None] = Chan(0)
         report: Chan[int] = Chan(None)
         self.first = self.sched.spawn(held, report, self.gate)
+        self.starts.send(None)
         report.recv(timeout=DUE)
         self.second = self.sched.spawn(pid)
-        until(lambda: queued(self.sched))
+        until(lambda: len(self.sched.load().workers) == 2)
 
     def release(self) -> None:
-        """Let the first job end: the worker takes the second."""
+        """Let the second job's worker get ready, and the first job end."""
+        self.starts.send(None)
         self.gate.close()
 
 
@@ -189,7 +184,7 @@ class TestSchedulerJob:
             pending.second.wait_accepted(0)
         pending.release()
         pending.second.wait_accepted(DUE)
-        assert pending.second.wait(DUE) == pending.first.wait(DUE)
+        assert pending.second.wait(DUE) != pending.first.wait(DUE)
 
     @pytest.mark.parametrize("kind", KINDS)
     def test_a_job_cancelled_before_it_is_placed_is_not_accepted(

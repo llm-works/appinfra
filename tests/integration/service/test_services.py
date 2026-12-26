@@ -21,6 +21,7 @@ from appinfra.runtime import (
     Promise,
     Runtime,
     Scheduler,
+    SchedulerFullError,
     SchedulerPolicy,
     Scope,
     Spawner,
@@ -48,8 +49,9 @@ def workers(rt: Runtime) -> Scheduler:
 
 
 def one_worker(rt: Runtime) -> Scheduler:
-    """The runtime's spawner: one process worker, so a second service queues."""
-    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+    """The runtime's spawner: room for one sync service."""
+    policy = SchedulerPolicy(max_workers=1, max_threads=1)
+    return Scheduler(rt, policy, kind=TaskKind.PROCESS)
 
 
 def recv_all(steps: Chan[str], count: int) -> list[str]:
@@ -153,32 +155,44 @@ def test_a_stop_does_not_cut_a_local_async_finalize_short(
     assert services.cancel().join(DUE)
 
 
-def test_a_wait_on_a_service_queued_at_the_stop_ends(lg: Logger) -> None:
+def test_a_wait_on_a_service_pending_at_the_stop_ends(lg: Logger) -> None:
     with Runtime(lg, spawner=one_worker) as rt:
-        services = Services.start(rt, Config())
+        services = Services.start(Pool(rt, 1), Config(), scope=Scope(rt))
         steps: Chan[str] = Chan(None)
         services.spawn(Probe(lg, "first", steps, park=True)).wait_ready(DUE)
-        queued = services.spawn(Probe(lg, "queued", steps, park=True))
-        waiting = rt.spawn(queued.wait_ready, DUE, target=Target.LOCAL)
+        pending = services.spawn(Probe(lg, "pending", steps, park=True))
+        waiting = rt.spawn(pending.wait_ready, DUE, target=Target.LOCAL)
         assert services.cancel().join(DUE)
         with pytest.raises(NotReadyError):
             waiting.wait(DUE)
 
 
-def test_a_sync_service_past_the_workers_slots_starts_as_one_frees(
-    lg: Logger,
-) -> None:
-    # One worker, one sync slot: the second waits for it, not refused
+def test_a_service_past_the_schedulers_limit_fails(lg: Logger) -> None:
+    """With the scheduler's error, its spawn() having returned."""
     with Runtime(lg, spawner=one_worker) as rt:
         services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
+        services.spawn(Tier(lg, "first", steps)).wait_ready(DUE)
+        refused = services.spawn(Tier(lg, "second", steps))
+        with pytest.raises(NotReadyError):
+            refused.wait_ready(DUE)
+        with pytest.raises(SchedulerFullError, match="max_threads=1"):
+            refused.wait(DUE)
+        assert recv_all(steps, 2) == ["first setup", "first run"]
+        assert services.cancel().join(DUE)
+
+
+def test_behind_a_pool_it_starts_as_one_ends_instead(lg: Logger) -> None:
+    with Runtime(lg, spawner=one_worker) as rt:
+        services = Services.start(Pool(rt, 1), Config(), scope=Scope(rt))
+        steps: Chan[str] = Chan(None)
         first = services.spawn(Tier(lg, "first", steps))
         first.wait_ready(DUE)
-        queued = services.spawn(Tier(lg, "queued", steps))
+        second = services.spawn(Tier(lg, "second", steps))
         assert recv_all(steps, 2) == ["first setup", "first run"]
         first.cancel()
-        queued.wait_ready(DUE)
-        assert recv_all(steps, 3) == ["first finalize", "queued setup", "queued run"]
+        second.wait_ready(DUE)
+        assert recv_all(steps, 3) == ["first finalize", "second setup", "second run"]
         assert services.cancel().join(DUE)
 
 

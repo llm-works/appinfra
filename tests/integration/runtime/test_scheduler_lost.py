@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """A Scheduler job lost in its worker: its Task ends with a TaskLostError,
-and its worker, which keeps the job's slot, takes no more jobs and is killed
-once its other jobs have ended."""
+and its worker, where it still counts, takes no more jobs and is killed once
+its other jobs have ended."""
 
 from __future__ import annotations
 

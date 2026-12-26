@@ -45,7 +45,6 @@ from .core.task import (
     _Task,
 )
 from .errors import StoppedError
-from .waits import TaskWatcher, _current_watcher
 
 T = TypeVar("T", bound=Task, default=Task)
 
@@ -101,8 +100,6 @@ class Scope(Branch[T], Generic[T]):
         self._view: InScope | None = None
         self._name = name
         self._name_there = self._name_in_main()
-        # What watches the task making it, which may wait for its tasks
-        self._watcher = _current_watcher()
         # Held across a spawn, and taken as a cancel begins: no spawn straddles
         # it, so the cancel sees every task. In a child, that spawn waits for
         # rt-io: never taken there
@@ -316,16 +313,6 @@ class Scope(Branch[T], Generic[T]):
         """Branch._made_by()."""
         own = owner is self._nearest_owned()._owner_task()
         return self if own else MadeElsewhere(self, owner)
-
-    def _watchers(self) -> list[TaskWatcher]:
-        """Branch._watchers()."""
-        found: list[TaskWatcher] = []
-        scope: Scope[Any] | None = self
-        while scope is not None:
-            if scope._watcher is not None:
-                found.append(scope._watcher)
-            scope = scope._outer_scope
-        return found
 
     def _check_open(self) -> None:
         """Refuse a spawn once a cancel has reached the scope, or its owner

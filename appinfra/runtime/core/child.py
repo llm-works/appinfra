@@ -20,7 +20,6 @@ from ..chan.stop import StopSignal
 from ..chan.waiter import on_io
 from ..config import Config
 from ..errors import NotRunningError
-from ..waits import TaskWatcher, _current_watcher
 from .args import _lg_suffix, _task_name, _task_target
 from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
@@ -85,17 +84,6 @@ def _view_of(binding: Binding) -> InScope | None:
     None for any other. TypeError for a task_type that does not pickle."""
     in_scope = getattr(binding, "_in_scope", None)  # a Scope's
     return None if in_scope is None else in_scope()
-
-
-def _tell_watchers(task: Task, binding: Binding, spawner: TaskWatcher | None) -> None:
-    """Tell *spawner*, and what watches the makers of the Scope *binding* is
-    and those around it, that *task* was spawned, and as it ends."""
-    watchers = dict.fromkeys([] if spawner is None else [spawner])
-    if isinstance(binding, Branch):
-        watchers.update(dict.fromkeys(binding._watchers()))
-    for watcher in watchers:
-        watcher.task_spawned()
-        task._when_ended(watcher.task_ended)
 
 
 _Done = Chan[TaskDone] | None
@@ -172,9 +160,7 @@ class _InChildRuntime(_Runtime):
         def admit() -> Task:
             task_type = added.task_type.get()
             spawn = functools.partial(self._admit, make, added.key, None, scope)
-            task = _spawned_as(task_type, spawn)
-            _tell_watchers(task, scope, None)
-            return task
+            return _spawned_as(task_type, spawn)
 
         try:
             scope._hold_spawned(admit)
@@ -290,7 +276,6 @@ class _InChildRuntime(_Runtime):
         except BaseException:
             call.unsent()
             raise
-        _tell_watchers(task, binding, _current_watcher())
         # What the caller does next, on any link, comes after the main
         # runtime holds the task: its asker may end there at once
         assert isinstance(task._t, RemoteTask)  # made by _task_for()

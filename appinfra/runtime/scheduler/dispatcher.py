@@ -27,8 +27,8 @@ from ..errors import StoppedError, TaskLostError
 from .board import Board
 from .fleet import Fleet, _RuntimeClosingError, _WorkersNeverReadyError
 from .job import STOP, STOPPED, STOPS, SUBMIT, _Job
-from .policy import Lane, Load, Policy
-from .worker import DONE, LOST, READY, WAITS
+from .policy import Load, Policy
+from .worker import DONE, LOST, READY
 
 # Seconds the serving loop waits at least for its policy's next check: a wait
 # of 0 would not await, and a policy answering 0 again and again would hold
@@ -83,7 +83,7 @@ class Dispatcher:
     ) -> None:
         """Serve *events* on *rt* per *policy*. Each worker process runs
         *worker*, and what a job there spawns goes to *spawner*. On its task,
-        *on_load* gets each load whose waiting tasks or workers changed, and
+        *on_load* gets each load whose workers changed, and
         *on_down* is called once it shuts down, before it fails a job for
         that; neither may block or raise."""
         self._lg = lg
@@ -108,7 +108,7 @@ class Dispatcher:
         self._gone_run = False  # _gone() has ended the jobs left
         # What it failed with, not a stop: run() raises it once drained
         self._failure: BaseException | None = None
-        self._snapshot = Load(Fleet.now(), dict.fromkeys(Lane, 0), (), 0)
+        self._snapshot = Load(Fleet.now(), ())
         self._on_load = on_load
         self._on_down = on_down
 
@@ -120,7 +120,7 @@ class Dispatcher:
     def _publish(self, load: Load) -> None:
         """Make *load* the snapshot, telling on_load if it changed."""
         seen, self._snapshot = self._snapshot, load
-        if (load.queued, load.workers) != (seen.queued, seen.workers):
+        if load.workers != seen.workers:
             self._on_load(load)
 
     @property
@@ -137,7 +137,7 @@ class Dispatcher:
         stop = self._stop = this_task().stop
         try:
             with self._failing():
-                self._dispatch()
+                self._start_workers()
                 while not self.down:
                     wait = self._next_wait()  # a policy's error is a failure
                     try:
@@ -158,7 +158,7 @@ class Dispatcher:
         stop = self._stop = this_task().stop
         try:
             with self._failing():
-                self._dispatch()
+                self._start_workers()
                 while not self.down:
                     wait = self._next_wait()
                     try:
@@ -373,8 +373,6 @@ class Dispatcher:
             self._job_done(jid, result, error)
         elif event[0] == LOST:
             self._board.lost(event[1])
-        elif event[0] == WAITS:
-            self._board.waits(event[1], event[2])
         elif event[0] == SUBMIT:
             self._submit(event[1])
         elif event[0] == STOP:
@@ -382,27 +380,25 @@ class Dispatcher:
         elif event[0] == _KILL_WORKERS:
             self._fleet.kill_all()
         if not self.down:
-            self._dispatch()
+            self._start_workers()
 
     def _submit(self, job: _Job) -> None:
         """Hand *job* to the board, unless shut down or stopped: it ends then."""
         if self.down or self._stop.is_set():
-            # What the others no worker had ended with: a failure's error too
+            # What the others not sent ended with: a failure's error too
             error = self._down_error or StoppedError(STOPPED)
             self._board.finish(job, None, error)
             return
         self._board.submit(job)
 
-    def _dispatch(self) -> None:
-        """Start workers, then place the waiting jobs the policy finds one for."""
-        # Workers first: place() then sees the ones coming up for the waiting
+    def _start_workers(self) -> None:
+        """Start the workers the policy wants up, whatever tasks come."""
         for _ in range(self._policy.start(self._board.load())):
             self._fleet.start()
-        self._board.place()
         self._publish(self._board.load())
 
     def _worker_ready(self, wid: int) -> None:
-        """Mark worker *wid* ready; a dedicated one gets its job, or is closed."""
+        """Mark worker *wid* ready, and send it the jobs it was given."""
         w = self._fleet.ready(wid)
         if w is not None:
             self._board.worker_ready(w)
@@ -436,12 +432,12 @@ class Dispatcher:
 
     def _shut_down(self, error: BaseException) -> None:
         """Once: tell every worker to stop, and kill those still starting; fail
-        with *error* jobs no worker has."""
+        with *error* the jobs these were given."""
         if self.down:
             return
         self._down_error = error
         self._on_down()
-        self._board.fail_unplaced(error)
+        self._board.fail_unsent(error)
         self._fleet.kill_unready()
         for w in self._fleet.workers.values():
             w.task.cancel(math.inf)  # a worker drains its jobs: no deadline

@@ -128,14 +128,11 @@ class Adds:
 
     thread: tuple[str, ...] = ()
     coroutine: tuple[str, ...] = ()
-    # The coroutines it ends: those of an idle runner's wait for a job
-    ends: tuple[str, ...] = ()
-    tasks: int = 1
+    tasks: int = 2
 
     def times(self, units: int) -> dict[str, Any]:
         """What *units* add, as _added() gives it."""
         coroutines = Counter(self.coroutine)
-        coroutines.subtract(self.ends)
         return {
             "threads": {name: n * units for name, n in Counter(self.thread).items()},
             "coroutines": {name: n * units for name, n in coroutines.items()},
@@ -144,28 +141,24 @@ class Adds:
 
 
 # A worker's own coroutines for each job: one that runs it, and its wait for
-# the job's task to end. A runner, which waits for a job before, or a follower
-# of a job on the sync lane makes them
+# the job's task to end. A runner, or a follower of a job on the sync lane, is
+# the task that makes them
 RUN = ("_run_job", "_outcome_of", "Ending.await_", "Ending._until_ended", "_until")
+IN_RUNNER = ("_Runners._run", *RUN)
 FOLLOWED = ("_SyncJobs._follow", *RUN)
-RUNNER_WAIT = ("_ChanProxy.arecv", "Endpoint.acall", "apark")
 
-# Counted in the worker they run in: besides RUN or FOLLOWED, what the same
-# units of KINDS run on the runtime's own loop, and the same threads
+# Counted in the worker they run in: besides IN_RUNNER or FOLLOWED, what the
+# same units of KINDS run on the runtime's own loop, and the same threads
 WORKER_KINDS = {
-    "worker-async-task": Adds(
-        coroutine=("parked_async", "Event.wait", *RUN), ends=RUNNER_WAIT
-    ),
+    "worker-async-task": Adds(coroutine=("parked_async", "Event.wait", *IN_RUNNER)),
     "worker-held-call": Adds(
-        thread=(CALL,), coroutine=("in_held_call", "_to_end", *FOLLOWED), tasks=2
+        thread=(CALL,), coroutine=("in_held_call", "_to_end", *FOLLOWED)
     ),
     "worker-async-service": Adds(
-        coroutine=("run", "Logging.run", "Event.wait", *RUN), ends=RUNNER_WAIT
+        coroutine=("run", "Logging.run", "Event.wait", *IN_RUNNER)
     ),
     "worker-sync-service": Adds(
-        thread=(CALL,),
-        coroutine=("run_on_sync_lane", "run", "_to_end", *FOLLOWED),
-        tasks=2,
+        thread=(CALL,), coroutine=("run_on_sync_lane", "run", "_to_end", *FOLLOWED)
     ),
 }
 

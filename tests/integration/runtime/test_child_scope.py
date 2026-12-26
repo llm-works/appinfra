@@ -34,7 +34,7 @@ DUE = 30.0
 LOCAL, SCHED, ISOLATED = Target.LOCAL, Target.SCHED, Target.ISOLATED
 
 # One worker with room for all: a job's sub-jobs run in the process it is in
-ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1)
 
 # Where a member of the scope runs, and what it spawns
 PAIRS = [
@@ -137,8 +137,7 @@ def passes_on(said: Chan[str]) -> None:
 
 
 def joins(said: Chan[str]) -> tuple[bool, int]:
-    """Join a scope whose member spawned a job that has no slot yet; what was
-    said by then."""
+    """Join a scope whose member spawned a job; what was said by then."""
     scope = Scope(this_task())
     scope.spawn(passes_on, said, target=SCHED)
     return scope.join(DUE), len(said)
@@ -355,11 +354,10 @@ def test_what_a_member_spawned_stops_as_the_scopes_process_ends(
     assert said.recv(timeout=DUE) == "sibling stopped"
 
 
-def test_a_job_joining_its_scope_leaves_its_slot_to_what_a_member_spawned() -> None:
-    """The one slot there is: the join() would wait for good otherwise."""
-    one_slot = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=1)
+def test_a_job_joining_its_scope_waits_for_what_a_member_spawned() -> None:
+    """Which runs beside it, on the one worker there is."""
     said: Chan[str] = Chan(None)
     with Runtime(
-        quiet_lg(), local_config(), spawner=lambda rt: Scheduler(rt, one_slot)
+        quiet_lg(), local_config(), spawner=lambda rt: Scheduler(rt, ONE_WORKER)
     ) as rt:
         assert rt.spawn(joins, said, target=SCHED).wait(DUE) == (True, 1)

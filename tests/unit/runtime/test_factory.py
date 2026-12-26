@@ -97,7 +97,7 @@ class TestSchedulerConfig:
         assert Factory(MagicMock()).scheduler_config() == SchedulerConfig()
 
     def test_the_section_is_set_on_the_policy_given(self) -> None:
-        given = SchedulerPolicy(max_workers=5, sync_slots=2)
+        given = SchedulerPolicy(max_workers=5, max_threads=2)
         config = Factory(MagicMock(), RUNTIMES).scheduler_config("compute", given)
         assert config.policy == dataclasses.replace(given, max_workers=3)
 
