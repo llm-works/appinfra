@@ -275,11 +275,19 @@ class TestSubprocessConfigurer:
         assert apart.default_target is Target.ISOLATED
         assert apart.inbox.client().config == InboxConfig()
 
-    def test_a_service_that_cannot_serve_is_refused(self, mock_lg):
+    @pytest.mark.parametrize(
+        ("configure", "why"),
+        [
+            (lambda b: b.with_port(-1), "Invalid port"),
+            (lambda b: b.with_max_restarts(-1), "invalid restart policy"),
+            (lambda b: b.subprocess.with_runtime(MagicMock()).done(), "with_runtime"),
+        ],
+    )
+    def test_a_service_that_cannot_be_is_refused(self, mock_lg, configure, why):
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
-        with pytest.raises(ConfigError, match="Invalid port"):
-            ServerBuilder(mock_lg, "api").with_port(-1).build_service()
+        with pytest.raises(ConfigError, match=why):
+            configure(ServerBuilder(mock_lg, "api")).build_service()
 
     def test_with_runtime_reaches_the_server(self, mock_lg):
         """The runtime given is the one the built server spawns into."""

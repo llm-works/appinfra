@@ -92,7 +92,7 @@ class Uvicorn(Service):
             raise RuntimeError(
                 f"{self._name}: uvicorn exited with status {e.code}"
             ) from None
-        if not server.started:
+        if not server.started and not self.stopping.is_set():
             raise RuntimeError(f"{self._name}: uvicorn did not start")
 
     def _uvicorn_config(self) -> Any:
@@ -102,15 +102,15 @@ class Uvicorn(Service):
         from .server import _build_uvicorn_log_config
 
         config = self._config
-        child, log_config = None, None
+        ipc, log_config = None, None
         if self._client is None:  # this process: its logging is the program's
             add_uvicorn_handlers()
         else:
             setup_subprocess_logging(config.log_file, config.uvicorn.log_level)
-            child = Child(IPCChannel(self._client), self._lg)
+            ipc = IPCChannel(self._client)
             log_config = _build_uvicorn_log_config(config)
         return uvicorn.Config(
-            build_app(config, self._steps, child),
+            build_app(config, self._steps, Child(ipc, self._lg)),
             host=config.host,
             port=config.port,
             log_config=log_config,
@@ -154,7 +154,12 @@ def _restart_policy(config: ApiConfig) -> RestartPolicy | None:
     if not config.auto_restart:
         return None
     delay, limit = config.restart_delay, config.max_restarts or None
-    return RestartPolicy(max_restarts=limit, delay=delay, backoff=1.0, max_delay=delay)
+    try:
+        return RestartPolicy(
+            max_restarts=limit, delay=delay, backoff=1.0, max_delay=delay
+        )
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
 
 
 def check_config(config: ApiConfig) -> None:

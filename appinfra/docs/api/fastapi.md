@@ -309,8 +309,9 @@ services.wait_ready("api", timeout=30.0)
 - It runs on a thread of the program, so its routes share the program's objects. uvicorn's own log
   lines, such as each request's, go to the console, not to the program's log handlers.
 - With `.subprocess.with_ipc()` it runs in a process of its own. The routes' requests come to
-  `api.inbox`, which outlives a restart. Pass the service itself to `with_service()` then: a
-  function would make a new inbox for each restart.
+  `api.inbox`, which outlives a restart. In an app, build it in the tool's `run()` then, and spawn
+  it on `self.app.services`: a function given to `with_service()` is called again for each restart,
+  and would make a new inbox.
 - A configuration it cannot serve by raises `ConfigError` in `build_service()`.
 - It does not report its port, so it needs a fixed one: nothing tells which one port 0 became.
 

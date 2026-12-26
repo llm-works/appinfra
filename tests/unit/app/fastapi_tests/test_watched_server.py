@@ -19,7 +19,7 @@ from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.errors import StartTimeoutError
 from appinfra.app.fastapi.runtime.child import ServerRun
 from appinfra.app.fastapi.runtime.watched_server import WatchedServer
-from appinfra.runtime import ChanClosedError, StoppedError
+from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
 
 
 def _socket(*name: Any) -> MagicMock:
@@ -55,7 +55,7 @@ async def test_a_startup_not_done_within_the_start_timeout_fails() -> None:
     """The run fails, a failure its restart policy counts."""
     serving = AsyncMock()
     server = WatchedServer(
-        uvicorn.Config(app=MagicMock()), MagicMock(), serving, time.monotonic()
+        uvicorn.Config(app=MagicMock()), StopSignal(), serving, time.monotonic()
     )
 
     with (

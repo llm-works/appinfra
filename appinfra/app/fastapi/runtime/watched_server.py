@@ -45,14 +45,27 @@ class WatchedServer(uvicorn.Server):
         # Before the main loop: a stop's tick cannot end a startup stuck here
         left = max(0.0, self._deadline - time.monotonic())
         try:
-            await asyncio.wait_for(super().startup(sockets=sockets), left)
+            async with asyncio.timeout(left) as limit:
+                watch = asyncio.create_task(self._end_at_stop(limit))
+                try:
+                    await super().startup(sockets=sockets)
+                finally:
+                    watch.cancel()
         except TimeoutError:
+            if self._stopping.is_set():
+                self.should_exit = True
+                return
             raise StartTimeoutError(
                 "uvicorn not serving by its start deadline"
             ) from None
         if self.started:
             names = (s.getsockname() for srv in self.servers for s in srv.sockets)
             await self._serving(tuple((ip_of(n), int(n[1])) for n in names))
+
+    async def _end_at_stop(self, limit: asyncio.Timeout) -> None:
+        """Have *limit*, the startup's, expire once the task is stopping."""
+        await self._stopping.stopped()
+        limit.reschedule(0)
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""

@@ -702,7 +702,9 @@ def _configure_as_a_service(config: ApiConfig) -> None:
     """Configure uvicorn as a service on a thread of this process does."""
     from appinfra.app.fastapi.runtime.child import Uvicorn
 
-    Uvicorn("test", [], config, None, ())._uvicorn_config()
+    service = Uvicorn("test", [], config, None, ())
+    service._lg = MagicMock()
+    service._uvicorn_config()
 
 
 def _configure_in_start(config: ApiConfig) -> None:
@@ -723,7 +725,7 @@ class TestInProcessLogging:
         loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
         before = [(lg.handlers, lg.propagate) for lg in loggers]
         for lg in loggers:
-            lg.handlers = []
+            lg.handlers, lg.propagate = [], True
         yield
         for lg, (handlers, propagate) in zip(loggers, before, strict=True):
             lg.handlers, lg.propagate = handlers, propagate

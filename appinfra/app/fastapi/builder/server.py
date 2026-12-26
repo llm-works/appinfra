@@ -287,8 +287,11 @@ class ServerBuilder:
         services its routes need.
 
         Raises:
-            ConfigError: As build() does, or for a config it cannot serve by.
+            ConfigError: As build() does, for a config it cannot serve by, or
+                after subprocess.with_runtime().
         """
+        if self._runtime is not None:
+            raise ConfigError("with_runtime() is for build(): spawn a service instead")
         config = self._build_config()
         check_config(config)
         inbox = self._build_inbox(config)

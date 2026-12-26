@@ -6,6 +6,7 @@ ServerBuilder.build_service() makes, in this process and in a subprocess."""
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 from collections.abc import Iterator
@@ -15,7 +16,7 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime, Target
+from appinfra.runtime import Runtime, Target, TaskState
 from appinfra.service import Service, Services
 from tests.helpers.crash import crash
 from tests.helpers.runtime import local_config
@@ -31,8 +32,9 @@ NAME = "test-service"
 DUE = 30.0
 
 
-def _ping() -> str:
-    """A route answered where the server runs."""
+def _ping(request: Request) -> str:
+    """A route answered where the server runs, with the logger it has there."""
+    request.app.state.lg.debug("pinged")
     return "pong"
 
 
@@ -108,6 +110,21 @@ def test_it_starts_and_stops_in_its_place_among_them(
     assert seen == ["client: pong", "store: refused"]
 
 
+def test_a_stop_ends_one_still_starting(services: Services, builder: Any) -> None:
+    """Its startup callback cancelled: a thread cannot be killed."""
+    starting = threading.Event()
+
+    async def never_done(app: Any) -> None:
+        starting.set()
+        await asyncio.Event().wait()
+
+    run = services.spawn(builder.with_on_startup(never_done).build_service())
+    assert starting.wait(DUE)
+
+    assert run.cancel(DUE).join(DUE)
+    assert run.state is TaskState.STOPPED
+
+
 def test_a_crashed_subprocess_is_restarted_and_asks_the_same_inbox(
     services: Services, builder: Any
 ) -> None:
@@ -118,7 +135,7 @@ def test_a_crashed_subprocess_is_restarted_and_asks_the_same_inbox(
         for key, request in inbox:
             inbox.reply(key, f"{request} answered")
 
-    answering = threading.Thread(target=answer)
+    answering = threading.Thread(target=answer, daemon=True)
     answering.start()
     try:
         services.spawn(service)
@@ -134,6 +151,7 @@ def test_a_crashed_subprocess_is_restarted_and_asks_the_same_inbox(
     finally:
         inbox.close()
         answering.join(DUE)
+    assert not answering.is_alive()
 
 
 def test_one_that_cannot_serve_leaves_the_others_running(
