@@ -10,6 +10,24 @@ import time
 import pytest
 
 from appinfra.app.core.shutdown import ShutdownManager
+from appinfra.time import Ticker
+from tests.helpers.lg import quiet_lg
+
+
+def test_a_signal_that_ends_a_ticker_ends_a_sleep_too():
+    """The tool goes on after the loop, and the next signal is a first one."""
+    manager = ShutdownManager()
+    manager.register_signal_handlers()
+    try:
+        with Ticker(quiet_lg(), secs=5.0) as ticker:
+            for _ in ticker:
+                signal.raise_signal(signal.SIGTERM)
+        assert manager.sleep(5.0)  # at once
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+        assert manager.get_signal_return_code() == 130
+    finally:
+        manager.restore_signal_handlers()
 
 
 class TestSleep:

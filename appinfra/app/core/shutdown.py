@@ -15,6 +15,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from ... import interrupt
+
 
 class ShutdownManager:
     """
@@ -37,6 +39,7 @@ class ShutdownManager:
     def __init__(self) -> None:
         """Initialize shutdown manager."""
         self._shutting_down = False
+        self._noted_before = interrupt.noted()  # those a Ticker noted by then
         self._repeating = False
         self._stopping = False
         self._due_at_end = False  # a signal to raise once repeating() ends
@@ -45,12 +48,7 @@ class ShutdownManager:
 
     def register_signal_handlers(self) -> None:
         """Register signal handlers for SIGTERM and SIGINT."""
-        self._original_handlers[signal.SIGTERM] = signal.signal(
-            signal.SIGTERM, self._handle_signal
-        )
-        self._original_handlers[signal.SIGINT] = signal.signal(
-            signal.SIGINT, self._handle_signal
-        )
+        self._original_handlers = interrupt.install(self._handle_signal)
 
     def restore_signal_handlers(self) -> None:
         """
@@ -60,10 +58,7 @@ class ShutdownManager:
         those signals into KeyboardInterrupt: a forked multiprocessing worker then
         unwinds Python code on the SIGTERM that should end it.
         """
-        for signum, handler in self._original_handlers.items():
-            # None: a handler not installed from Python, which cannot be put back
-            if handler is not None:
-                signal.signal(signum, handler)
+        interrupt.restore(self._original_handlers)
         self._original_handlers.clear()
 
     def _handle_signal(self, signum: int, frame: Any) -> None:
@@ -110,8 +105,8 @@ class ShutdownManager:
         self._stopping = True
 
     def is_shutting_down(self) -> bool:
-        """Check if shutdown is in progress."""
-        return self._shutting_down
+        """Check if shutdown is in progress, or asked for by a signal a Ticker noted."""
+        return self._shutting_down or interrupt.noted() > self._noted_before
 
     def get_signal_return_code(self) -> int:
         """
@@ -147,7 +142,7 @@ class ShutdownManager:
         if seconds < 0:
             raise ValueError("sleep length must be non-negative")
         deadline = time.monotonic() + seconds
-        while not self._shutting_down:
+        while not self.is_shutting_down():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False

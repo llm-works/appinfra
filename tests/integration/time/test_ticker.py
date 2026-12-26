@@ -9,6 +9,7 @@ a spawned process.
 import functools
 import logging
 import multiprocessing
+import signal
 import threading
 from collections.abc import Callable
 from unittest.mock import Mock
@@ -130,19 +131,27 @@ class TestTickerContextManager:
         # Signal handlers should be restored
         assert sig.getsignal(sig.SIGTERM) == original_sigterm
 
-    def test_signal_handler_sets_stop_event(self, mock_logger):
-        """Verify signal handler sets stop event when called."""
-        ticker = Ticker(mock_logger, secs=1.0)
+    def test_a_signal_ends_the_loop_once_the_tick_is_done(self, mock_logger):
+        """The loop sets the stop event and logs, not the handler: it takes no lock."""
+        ticks = []
+        with Ticker(mock_logger, secs=_TIMEOUT) as ticker:
+            for tick in ticker:
+                signal.raise_signal(signal.SIGTERM)
+                assert not ticker._stop_event.is_set()
+                mock_logger.debug.assert_not_called()
+                ticks.append(tick)
+        assert ticks == [0]
+        assert ticker._stop_event.is_set()
+        mock_logger.debug.assert_called_once()
 
-        with ticker:
-            # Manually invoke the signal handler (simulating signal delivery)
-            ticker._handle_iter_signal(15, None)  # 15 = SIGTERM
-
-            # Stop event should be set
-            assert ticker._stop_event.is_set()
-
-        # Logger should have logged the signal
-        mock_logger.debug.assert_called()
+    @pytest.mark.parametrize("secs", [_TIMEOUT, None], ids=["interval", "continuous"])
+    def test_a_signal_ends_run(self, mock_logger, secs):
+        """In either mode, and for the rest of the block."""
+        tick = Mock(side_effect=lambda: signal.raise_signal(signal.SIGINT))
+        with Ticker(mock_logger, tick, secs=secs) as ticker:
+            ticker.run()
+            ticker.run()
+        tick.assert_called_once()
 
     def test_nested_context_managers(self, mock_logger):
         """Test nested ticker context managers restore handlers correctly."""

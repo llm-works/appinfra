@@ -871,6 +871,9 @@ def _interrupt(signum: int, frame: object) -> None:
 signal.signal(signal.SIGTERM, _interrupt)
 ```
 
+A signal at an unlucky moment can skip the stop or hang the program, two within milliseconds above
+all: [Ctrl-C and SIGTERM](interrupt.md) lists these cases, and how to stay clear of them.
+
 A SIGTERM must reach the main process alone, as `kill <pid>` and a container's stop send it.
 A child that gets it ends at once, without `finalize()`. Under systemd, whose default
 `KillMode=control-group` signals every process of the unit, a service unit sets

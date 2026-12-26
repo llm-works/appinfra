@@ -304,6 +304,9 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- A signal during a `with Ticker(...)` block could hang the program: its handler set a
+  `threading.Event`. It now only notes the signal, and the loop ends once the tick is done.
+  `App.sleep()` returns early after it too. See `docs/api/interrupt.md`.
 - An in-process FastAPI server no longer closes the program's log handlers as it starts: a log
   file opened with mode `w` got no more lines.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
