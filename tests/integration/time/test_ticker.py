@@ -166,6 +166,28 @@ class TestTickerContextManager:
         assert tick.call_count == 2
         mock_logger.debug.assert_called_once()
 
+    @pytest.mark.parametrize("loops", [False, True], ids=["run", "for"])
+    def test_a_signal_ends_a_ticker_on_another_thread(self, mock_logger, loops):
+        """Also if the block ends before the tick in which the signal came."""
+        ticking, release = threading.Event(), threading.Event()
+
+        def tick() -> None:
+            ticking.set()
+            release.wait(_TIMEOUT)
+
+        ticker = Ticker(mock_logger, None if loops else tick, secs=0.01)
+        target = (lambda: [tick() for _ in ticker]) if loops else ticker.run
+        thread = threading.Thread(target=target, daemon=True)
+        with ticker:
+            thread.start()
+            assert ticking.wait(_TIMEOUT)
+            signal.raise_signal(signal.SIGTERM)
+        release.set()
+        thread.join(_TIMEOUT)
+        ended = not thread.is_alive()
+        ticker.stop()  # or a ticker that failed to end ticks through the later tests
+        assert ended
+
     def test_its_waits_are_on_the_fake_clock(self, mock_logger, fake_clock):
         """Each takes the interval in virtual time, not in real time."""
         start, at = fake_clock.monotonic(), []

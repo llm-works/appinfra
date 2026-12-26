@@ -969,14 +969,19 @@ class Ticker:
 
     def __exit__(self, *args: object) -> None:
         """Restore previous signal handlers."""
-        noted, self._noted = self._noted, None
+        noted = self._noted
         if noted is None:
             return
         noted.end()
         if noted.came is not None:
+            # For a loop on another thread, still in the tick the signal came in
+            with self._lifecycle:
+                if self._running or self._api_mode == "iterator":
+                    self._stop_event.set()
             self._lg.debug(
                 "a signal stopped the ticker", extra={"signal": noted.came.name}
             )
+        self._noted = None  # last: until then the loop sees the signal here
 
     def __iter__(self) -> Iterator[int]:
         """
