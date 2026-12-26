@@ -10,7 +10,6 @@ in the test's own code, or in a stand-in for a wait.
 import signal
 import threading
 from collections.abc import Iterator
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -58,33 +57,12 @@ def test_a_handler_not_set_from_python_is_left_alone(before: Mock) -> None:
 def test_a_signal_is_noted(
     noted: interrupt.Noted, before: Mock, signum: signal.Signals
 ) -> None:
-    """It raises nothing, and a second one right after it is dropped."""
-    count = interrupt.noted()
+    """It raises nothing, and further ones are dropped."""
     signal.raise_signal(signum)
-    signal.raise_signal(signum)
+    for further in interrupt.SIGNALS:
+        signal.raise_signal(further)
     assert noted.came is signum
-    assert interrupt.noted() == count + 1
     before.assert_not_called()
-
-
-@pytest.mark.parametrize("python_function", [True, False])
-def test_a_later_one_goes_to_the_handler_before(
-    before: Mock, monkeypatch: pytest.MonkeyPatch, python_function: bool
-) -> None:
-    """The loop may be stuck: KeyboardInterrupt, if there is no such handler."""
-    now = 0.0
-    clock = SimpleNamespace(monotonic=lambda: now)
-    monkeypatch.setattr(interrupt, "time", clock)
-    noted = interrupt.Noted()
-    noted._before = {signal.SIGINT: before if python_function else signal.SIG_DFL}
-    noted._note(signal.SIGINT, None)
-    now = interrupt.PATIENCE
-    if python_function:
-        noted._note(signal.SIGINT, None)
-        before.assert_called_once_with(signal.SIGINT, None)
-    else:
-        with pytest.raises(KeyboardInterrupt):
-            noted._note(signal.SIGINT, None)
 
 
 class TestWait:

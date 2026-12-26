@@ -416,7 +416,8 @@ class Ticker:
             raise TickerStateError(f"Ticker execution failed: {e}") from e
         finally:
             # A stop() requested during this run is spent with it; one that
-            # comes later is pending for the next run()
+            # comes later is pending for the next run(). A signal lasts until
+            # its ``with`` block ends.
             with self._lifecycle:
                 self._running = False
                 self._stop_event.clear()
@@ -956,8 +957,7 @@ class Ticker:
         """
         Have SIGTERM and SIGINT stop the ticker, once the tick under way has ended.
 
-        A further one a second or more later cuts that tick short. Only on the main
-        thread; see docs/api/interrupt.md.
+        Only on the main thread; see docs/api/interrupt.md.
 
         Returns:
             Self for use in with statement.
@@ -970,8 +970,13 @@ class Ticker:
     def __exit__(self, *args: object) -> None:
         """Restore previous signal handlers."""
         noted, self._noted = self._noted, None
-        if noted is not None:
-            noted.end()
+        if noted is None:
+            return
+        noted.end()
+        if noted.came is not None:
+            self._lg.debug(
+                "a signal stopped the ticker", extra={"signal": noted.came.name}
+            )
 
     def __iter__(self) -> Iterator[int]:
         """
@@ -1022,20 +1027,17 @@ class Ticker:
 
     def _stopped(self) -> bool:
         """Whether stop() was called or, in a ``with`` block, a signal has come."""
-        if self._noted is None:
-            return self._stop_event.is_set()
-        return self._waited(0)
+        noted = self._noted  # once: the block may end on another thread
+        signalled = noted is not None and noted.came is not None
+        return signalled or self._stop_event.is_set()
 
     def _waited(self, secs: float) -> bool:
         """Wait *secs* at most for stop() or, in a ``with`` block, a signal; True
         if one has come."""
-        noted = self._noted  # once: the block may end on another thread
+        noted = self._noted
         if noted is None:
             return self._stop_event.wait(secs)
         if not noted.wait(self._stop_event, secs):
             return False
-        if noted.came is not None and not self._stop_event.is_set():
-            extra = {"signal": noted.came.name}
-            self._lg.debug("received signal, stopping ticker", extra=extra)
-            self._stop_event.set()
+        self._stop_event.set()  # for a signal, as stop() does
         return True

@@ -84,9 +84,9 @@ for tick in ticker:
         ticker.stop()
 ```
 
-A signal ends the loop alone, and the program goes on after the `with` block. A further one a second
-or more later goes to the handler from before the block, and so cuts a tick that is stuck short. The
-block is for the main thread. See [Ctrl-C and SIGTERM](interrupt.md).
+A signal ends the loop alone, and the program goes on after the `with` block. Further ones are
+dropped until the block ends. The block is for the main thread. See
+[Ctrl-C and SIGTERM](interrupt.md).
 
 **Callback Pattern (Simple Callable):**
 

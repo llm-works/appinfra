@@ -39,7 +39,6 @@ class ShutdownManager:
     def __init__(self) -> None:
         """Initialize shutdown manager."""
         self._shutting_down = False
-        self._noted_before = interrupt.noted()  # those a Ticker noted by then
         self._repeating = False
         self._stopping = False
         self._due_at_end = False  # a signal to raise once repeating() ends
@@ -105,8 +104,8 @@ class ShutdownManager:
         self._stopping = True
 
     def is_shutting_down(self) -> bool:
-        """Check if shutdown is in progress, or asked for by a signal a Ticker noted."""
-        return self._shutting_down or interrupt.noted() > self._noted_before
+        """Check if shutdown is in progress."""
+        return self._shutting_down
 
     def get_signal_return_code(self) -> int:
         """
@@ -142,7 +141,7 @@ class ShutdownManager:
         if seconds < 0:
             raise ValueError("sleep length must be non-negative")
         deadline = time.monotonic() + seconds
-        while not self.is_shutting_down():
+        while not self._shutting_down:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False

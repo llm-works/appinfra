@@ -153,6 +153,29 @@ class TestTickerContextManager:
             ticker.run()
         tick.assert_called_once()
 
+    def test_a_signal_is_over_with_the_block(self, mock_logger):
+        """Another run() or get_status() in it leaves no stop pending after it."""
+        ends = [lambda: signal.raise_signal(signal.SIGINT), lambda: ticker.stop()]
+        tick = Mock(side_effect=lambda: ends.pop(0)())
+        with Ticker(mock_logger, tick, secs=_TIMEOUT) as ticker:
+            ticker.run()
+            ticker.run()
+            assert ticker.get_status()["stop_requested"]
+        assert not ticker.get_status()["stop_requested"]
+        ticker.run()
+        assert tick.call_count == 2
+        mock_logger.debug.assert_called_once()
+
+    def test_its_waits_are_on_the_fake_clock(self, mock_logger, fake_clock):
+        """Each takes the interval in virtual time, not in real time."""
+        start, at = fake_clock.monotonic(), []
+        with Ticker(mock_logger, secs=0.5) as ticker:
+            for tick in ticker:
+                at.append(fake_clock.monotonic() - start)
+                if tick == 2:
+                    ticker.stop()
+        assert at == pytest.approx([0.0, 0.5, 1.0])
+
     def test_nested_context_managers(self, mock_logger):
         """Test nested ticker context managers restore handlers correctly."""
         import signal as sig

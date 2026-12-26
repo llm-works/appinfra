@@ -1,7 +1,8 @@
 # Ctrl-C and SIGTERM
 
 What appinfra does with SIGINT (Ctrl-C) and SIGTERM, what a program can rely on, and the cases in
-which Python itself makes a signal unsafe. The handlers are in `appinfra.interrupt`.
+which Python itself makes a signal unsafe. The handlers are in `appinfra.interrupt`, a module
+internal to appinfra.
 
 ## What a signal does in Python
 
@@ -23,25 +24,10 @@ A handler of appinfra does one of two things. It never takes a lock, logs, or se
 | Who | On a signal | A second one |
 |-----|-------------|--------------|
 | `App` | raises `KeyboardInterrupt`; exit code 130 for SIGINT, 143 for SIGTERM | ignored, but under [`AppBuilder.runtime()`](app-builder.md#runtime-block) it kills what still runs |
-| `with Ticker(...)` | notes it; the loop ends once the tick is done, and the program goes on | dropped for a second, then passed to the handler from before the block |
+| `with Ticker(...)` | notes it; the loop ends once the tick is done, and the program goes on | dropped; a tick that is stuck needs a SIGKILL |
 | `Runtime`, `Services` | no handler of their own; they stop in order as a `KeyboardInterrupt` leaves their block | kills what still runs; see [Runtime](runtime.md#ctrl-c-and-sigterm) |
 
-`App.sleep()` returns `True` after either kind of signal, one noted by a `Ticker` included.
-
-`interrupt.Noted` is what a `Ticker` uses, for a loop that must not be cut short:
-
-```python
-from appinfra import interrupt
-
-noted = interrupt.Noted()
-noted.begin()  # on the main thread
-try:
-    # Until the event is set or a signal has come; 5 s between the calls
-    while not noted.wait(stop_event, 5.0):
-        do_work()
-finally:
-    noted.end()  # the handlers from before are back
-```
+For a loop that a signal must not cut short, use [`with Ticker(...)`](time.md).
 
 ## Supported
 
