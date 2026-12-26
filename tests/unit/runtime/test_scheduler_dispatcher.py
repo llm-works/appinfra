@@ -10,13 +10,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import StoppedError
+from appinfra.runtime import SchedulerFullError, StoppedError
 from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.scheduler.board import _LOGGED_IDS, _first_task_ids
 from appinfra.runtime.scheduler.dispatcher import Dispatcher
 from appinfra.runtime.scheduler.fleet import _Worker
 from appinfra.runtime.scheduler.job import SUBMIT, TOLD_CANCEL, TOLD_KILL, _Job
-from appinfra.runtime.scheduler.policy import Lane, Load, Policy
+from appinfra.runtime.scheduler.policy import Lane, Load, Policy, WorkerLoad
 from appinfra.runtime.scheduler.worker import CANCEL, DONE, FORGET, JOB, LOST, READY
 
 
@@ -144,11 +144,24 @@ class TestAJobGivenToAWorker:
         dispatcher._fleet.retire(dispatcher._board.load())
         assert worker.retiring
 
-    @pytest.mark.parametrize("wid", [None, 1, 9])
-    def test_a_policy_that_names_no_worker_with_room_raises(
-        self, wid: int | None
-    ) -> None:
-        """None past max_workers, a full worker, and one there is not."""
+    def test_one_the_policy_finds_no_room_for_ends_alone(self) -> None:
+        """As with a has_room() of its own, stricter than the limits spawn()
+        counts: the scheduler and the jobs it has go on."""
+
+        class TwoInAll(Policy):
+            def has_room(self, w: WorkerLoad, lane: Lane) -> bool:
+                return w.busy < 2
+
+        dispatcher, worker = placed(7, 8, policy=TwoInAll(max_workers=1))
+        refused = job(9)
+        dispatcher._on((SUBMIT, refused))
+        (settled,) = refused.handle.settle.call_args_list
+        assert isinstance(settled.args[1], SchedulerFullError)
+        assert set(dispatcher._board.jobs) == worker.jobs == {7, 8}
+
+    @pytest.mark.parametrize("wid", [1, 9])
+    def test_a_policy_that_names_a_worker_without_room_raises(self, wid: int) -> None:
+        """A full worker, and one there is not."""
 
         class Places(Policy):
             def place(self, lane: Lane, load: Load) -> int | None:

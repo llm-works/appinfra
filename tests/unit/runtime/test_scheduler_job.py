@@ -182,6 +182,23 @@ class TestStop:
             (STOP, 7, TOLD_KILL, None),
         ]
 
+    def test_a_kill_during_anothers_returns_with_a_stop_sent(self) -> None:
+        """It gives the job's place back next: what is spawned there must come
+        after the stop."""
+        task, events, _, _ = handle()
+        queued: list[Any] = []
+        seen_by_second: list[Any] = []
+
+        def send(event: Any, timeout: float | None) -> None:
+            if events.send.call_count == 1:  # the first is about to queue its own
+                task.hard_stop()
+                seen_by_second.extend(queued)
+            queued.append(event)
+
+        events.send.side_effect = send
+        task.hard_stop()
+        assert seen_by_second == [(STOP, 7, TOLD_KILL, None)]
+
     def test_a_stop_for_a_scheduler_that_is_gone_is_dropped(self) -> None:
         task, events, _, _ = handle()
         events.send.side_effect = ChanClosedError()

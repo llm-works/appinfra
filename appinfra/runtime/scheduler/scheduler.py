@@ -62,7 +62,8 @@ class Scheduler(Task):
 
     Example:
         sched = Scheduler(rt, Policy(max_workers=8))
-        tasks = [sched.spawn(render, path) for path in paths]
+        pool = Pool(sched, limit=8)
+        tasks = [pool.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
     """
 
@@ -286,7 +287,7 @@ def _packed(fn: Callable[..., Any], args: tuple[Any, ...]) -> Pickled:
     pickle, or exceed a frame."""
     try:
         call = pickled((fn, args))
-    except Exception as e:  # A TimeoutError too: not a full lane
+    except Exception as e:
         raise _not_pickled(fn, e) from e
     if len(call.data) > MAX_CALL:
         raise _not_pickled(fn, ValueError(f"{len(call.data)} bytes exceed a frame"))

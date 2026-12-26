@@ -267,7 +267,7 @@ def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-# The Scheduler workers' policy, and what caps the SCHED column's count
+# The Scheduler workers' policy
 _SCHED_POLICY = SchedulerPolicy()
 
 

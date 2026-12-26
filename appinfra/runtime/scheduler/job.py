@@ -250,10 +250,13 @@ class _JobTask(_Task):
         """Send the stop *level*, once, a cancel with the cancel that reached
         the handle; dropped once the scheduler is gone."""
         if self._sent < level:
-            self._sent = level
             ctx = self.cancel_to_send() if level == TOLD_CANCEL else None
             with contextlib.suppress(ClosedError):
                 self._events.send((STOP, self._job.id, level, ctx), timeout=0)
+            # Only now: a kill that skips the send gives the job's place back
+            # next, and a SUBMIT for that must come after the STOP. Two at once
+            # may each send one: the scheduler ignores the second
+            self._sent = level
 
     def join(self, timeout: float | None = None) -> bool:
         """Wait up to *timeout* seconds for the handle to end; False if it has not."""

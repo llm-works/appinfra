@@ -12,7 +12,7 @@ from typing import Any
 
 from ...log import Logger
 from ..core.cancel.timeout import TimeoutContext
-from ..errors import StoppedError
+from ..errors import SchedulerFullError, StoppedError
 from .fleet import Fleet, _Worker
 from .job import TOLD_KILL, _Job
 from .policy import Lane, Load, Policy
@@ -59,6 +59,10 @@ class Board:
             },
         )
         w = self._fleet.start(job) if job.isolated else self._placed(job.lane)
+        if w is None:
+            full = "the scheduler is full: its policy found no worker with room"
+            self.finish(job, None, SchedulerFullError(full))
+            return
         job.worker = w.id
         w.take(job)
         if w.ready:
@@ -75,13 +79,15 @@ class Board:
             return
         self._tell(job, level, ctx)
 
-    def _placed(self, lane: Lane) -> _Worker:
+    def _placed(self, lane: Lane) -> _Worker | None:
         """The worker the policy gives a *lane* job, started now if a new one;
-        ValueError for one with no room, or one more than max_workers."""
+        None if it finds none with max_workers up. ValueError for one it names
+        that has no room."""
         load = self.load()
         wid = self._policy.place(lane, load)
-        if wid is None and len(load.shared) < self._policy.max_workers:
-            return self._fleet.start()
+        if wid is None:
+            full = len(load.shared) >= self._policy.max_workers
+            return None if full else self._fleet.start()
         for w in load.shared:
             if w.id == wid and self._policy.has_room(w, lane):
                 return self._fleet.workers[w.id]

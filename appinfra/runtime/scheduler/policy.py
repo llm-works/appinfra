@@ -177,8 +177,8 @@ class Policy:
 
     def place(self, lane: Lane, load: Load) -> int | None:
         """The id of the worker a new *lane* task goes to, one of *load.shared*
-        with room for it, ready or starting; None starts a new one for it,
-        while fewer than *max_workers* run."""
+        with room for it, ready or starting; None starts a new one for it, or
+        with *max_workers* running, ends it with SchedulerFullError."""
         room = [w for w in load.shared if self.has_room(w, lane)]
         best = min(room, key=lambda w: (w.busy, not w.ready, w.id), default=None)
         if best is None or best.busy and len(load.shared) < self.max_workers:
@@ -190,7 +190,8 @@ class Policy:
         return max(0, self.min_workers - len(load.shared))
 
     def retire(self, load: Load) -> list[int]:
-        """The ids of the workers to retire now; dedicated ones are ignored."""
+        """The ids of the workers to retire now; ignored for a dedicated one,
+        and for one still starting that has tasks."""
         shared = load.shared
         extra = len(shared) - self.min_workers
         idle = [w for w in shared if self._expired(w, load.now)]

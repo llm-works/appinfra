@@ -750,9 +750,9 @@ def a_clock(monkeypatch: pytest.MonkeyPatch, now: float = 100.0) -> list[float]:
 
 
 class TestReadyDeadline:
-    """A worker not ready within the policy's ready_timeout is killed: counted
-    as one that ended before it was ready while no shared worker is ready,
-    else replaced."""
+    """A worker not ready within the policy's ready_timeout is killed, and the
+    tasks it was given fail: counted as one that ended before it was ready
+    while no shared worker is ready."""
 
     def test_three_late_in_a_row_stop_the_scheduler(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -1999,7 +1999,7 @@ class TestRefused:
         assert sched.spawn(identity, 1).wait(DUE) == 1
 
     def test_a_pickle_that_times_out(self, rt: Runtime) -> None:
-        """Its TimeoutError is a call that does not pickle, not a full lane."""
+        """Its TimeoutError is a call that does not pickle, as any other error is."""
         sched = scheduler(rt, max_workers=1)
         with pytest.raises(TypeError, match="pickled"):
             sched.spawn(identity, _TimesOut(False))

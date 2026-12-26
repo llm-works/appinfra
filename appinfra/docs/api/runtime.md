@@ -2129,7 +2129,9 @@ Two limits hold in each worker, whatever `place()` answers:
 
 Either is `None` unless set: no limit. With `max_threads=100`, one worker takes 100 sync tasks and
 16 workers take 1,600; `spawn()` of the next raises `SchedulerFullError`.
-`has_room(worker, lane)` tells whether a worker is below its limit.
+`has_room(worker, lane)` tells whether a worker is below its limit. `spawn()` counts these two
+limits alone: past a stricter `has_room()` of a policy's own it raises nothing, and the task ends
+with the error.
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
 is the scheduler's to start and retire, and the default answers leave it out. In a worker's load,
@@ -2171,10 +2173,11 @@ policy in the scheduler's process. `lane()` runs as the task is spawned, in the 
 the spawning thread, or on the I/O thread for a task a worker or a process task's child asks for.
 With `kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy
 does not update. The scheduler asks `place()` once for each task, as that comes, and `start()` as
-its load changes. A worker a policy retires gets no more tasks, drains what it has, and exits. A
-`place()` that names a worker without room, or answers `None` with `max_workers` running, is a
-policy's error: the scheduler fails with it, as with any error its policy raises, and so do its
-tasks.
+its load changes. A worker a policy retires gets no more tasks, drains what it has, and exits. One
+still starting that has tasks is left up: the policy is asked again as the load changes. A
+`place()` that answers `None` with `max_workers` running ends that task with `SchedulerFullError`.
+One that names a worker without room is a policy's error: the scheduler fails with it, as with any
+error its policy raises, and so do its tasks.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.

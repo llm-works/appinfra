@@ -1306,8 +1306,7 @@ def ghost(monkeypatch: pytest.MonkeyPatch) -> type[Task]:
 
 
 async def waits_for(go: Chan[bool]) -> int:
-    """Wait until told to go, then return 42: on the worker's async lane, so
-    its sync slot stays free."""
+    """Wait until told to go, then return 42, on the worker's loop."""
     await go.arecv(DUE)
     return 42
 

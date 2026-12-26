@@ -351,7 +351,10 @@ On `Scheduler` workers each service gets a worker of its own while fewer than on
 run; past that, services share workers. By default a worker runs any number of them. With the
 runtime's [policy](runtime.md#policy) set to limit that, a `Service` counts toward `max_threads`
 and an `AsyncService` toward `max_coroutines`, from its launch until it has ended, idle or not. A
-service launched past the limit, a restart included, ends with `SchedulerFullError`.
+service launched past the limit, a restart included, ends with `SchedulerFullError`. A restart
+refused so counts as a failed run, toward `max_restarts`: a service whose place stays taken is
+given up on. With all that runs there spawned through one [`Pool`](runtime.md#pool), its limit no
+higher than the scheduler's, a restart waits for room instead.
 
 ## Restarts
 
