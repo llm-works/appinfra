@@ -60,7 +60,6 @@ from .waiter import (
     Waiter,
     apark,
     check_off_io,
-    is_brief,
     on_io,
     park,
 )
@@ -233,9 +232,9 @@ class Endpoint:
         waiter = ThreadWaiter()
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        park(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
+        park(waiter, leave, None, stop)
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
-            park(waiter, leave, None, None, answered=True)
+            park(waiter, leave, None, None)
         return self._kept(pending)
 
     async def acall(
@@ -250,10 +249,10 @@ class Endpoint:
         waiter = LoopWaiter(asyncio.get_running_loop())
         pending = self._start(object_id, op, args, timeout, waiter)
         leave = functools.partial(self._leave, pending)
-        await apark(waiter, leave, None, stop, answered=_answered_soon(op, timeout))
+        await apark(waiter, leave, None, stop)
         if waiter.outcome is Outcome.PENDING:  # stopped: its Cancel is answered
             waiter.rearm()
-            await apark(waiter, leave, None, None, answered=True)
+            await apark(waiter, leave, None, None)
         return self._kept(pending)  # no await before: no cancel between
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
@@ -617,11 +616,6 @@ class Endpoint:
 def _carried(frame: Frame, handing: Handing) -> Frame | _Carrying:
     """*frame* for the outbox: with *handing*, if it hands Chans of other links on."""
     return _Carrying(frame, handing) if handing.hands else frame
-
-
-def _answered_soon(op: str, timeout: float | None) -> bool:
-    """Whether a home answers such a call soon, ready or not: it times it."""
-    return op == "len" or is_brief(timeout)
 
 
 def _outcome(answer: Decoded) -> Any:

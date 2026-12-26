@@ -18,7 +18,6 @@ from collections.abc import Callable, Iterator
 from typing import Any, Protocol, TypeVar, cast
 
 from .deadline import deadline_in, time_left, unbounded
-from .waits import Watcher, current_watcher, wait_of
 
 # Seconds the main thread blocks at a time: the longest a signal that arrives
 # just before it blocks goes unhandled
@@ -98,26 +97,6 @@ class Nudge(Waiter):
         """Wake the target's waiting side, unless the nudge was taken back."""
         if self.outcome is not Outcome.GONE:
             self._target.wake()
-
-
-class Posted(Waiter):
-    """A waiter that has another thread call a function once it is woken:
-    rt-io, given its IO.call_soon. What reacts to a wake runs there, not on
-    the thread that wakes."""
-
-    __slots__ = ("_post", "_react")
-
-    def __init__(
-        self, post: Callable[[Callable[[], None]], None], react: Callable[[], None]
-    ) -> None:
-        """*react* is called through *post* each time the waiter is woken."""
-        super().__init__()
-        self._post = post
-        self._react = react
-
-    def wake(self) -> None:
-        """Post the call; dropped once the thread posted to has ended."""
-        self._post(self._react)
 
 
 class ThreadWaiter(Waiter):
@@ -291,41 +270,20 @@ def on_io(fn: _F) -> _F:
     return cast(_F, checked)
 
 
-# Seconds a wait lasts before the caller's watcher is told of it. A call on a
-# Chan homed in another process waits for the answer even where the Chan need
-# not: that ends sooner, unless the home's process is busy
-_BRIEF = 0.01
-
-
-def is_brief(timeout: float | None) -> bool:
-    """Whether a wait with *timeout* ends too soon for a watcher to be told."""
-    return timeout is not None and timeout <= _BRIEF
-
-
 def park(
     waiter: ThreadWaiter,
     leave: Leave,
     timeout: float | None,
     stop: StopLike | None,
-    *,
-    answered: bool = False,
 ) -> None:
     """Block until *waiter* is woken: by its source, or by *stop*. *leave* is
     called with TIMEOUT after *timeout*, STOPPED once *stop* is set, and GONE
-    on an interrupt, or for RuntimeError on a runtime's I/O thread.
-
-    The caller's watcher is told of a wait that lasts, unless it is *answered*:
-    for what is on its way, whatever other tasks do."""
+    on an interrupt, or for RuntimeError on a runtime's I/O thread."""
     try:
         check_off_io("a wait")
         remove = _nothing if stop is None else stop._wakes(waiter)
         try:
-            watcher = None if answered else current_watcher()
-            if watcher is None:
-                woken = waiter.wait(timeout)
-            else:
-                woken = _wait_watched(waiter, timeout, watcher)
-            if not woken:
+            if not waiter.wait(timeout):
                 leave(Outcome.TIMEOUT)
             elif stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)
@@ -336,25 +294,11 @@ def park(
         raise
 
 
-def _wait_watched(
-    waiter: ThreadWaiter, timeout: float | None, watcher: Watcher
-) -> bool:
-    """waiter.wait(), *watcher* told of it once it has lasted."""
-    if is_brief(timeout):
-        return waiter.wait(timeout)
-    if waiter.wait(_BRIEF):
-        return True
-    with wait_of(watcher):
-        return waiter.wait(None if timeout is None else timeout - _BRIEF)
-
-
 async def apark(
     waiter: LoopWaiter,
     leave: Leave,
     timeout: float | None,
     stop: StopLike | None,
-    *,
-    answered: bool = False,
 ) -> None:
     """park(), awaiting; GONE on a cancel."""
     try:
@@ -365,11 +309,7 @@ async def apark(
         try:
             if stop is not None and stop.is_set():
                 await asyncio.sleep(0)  # a cancel sent with the stop lands here
-            watcher = None if answered else current_watcher()
-            if watcher is None:
-                await waiter.future
-            else:
-                await _await_watched(waiter, watcher)
+            await waiter.future
             if stop is not None and stop.is_set():
                 leave(Outcome.STOPPED)
         finally:
@@ -379,26 +319,6 @@ async def apark(
     except BaseException:
         leave(Outcome.GONE)
         raise
-
-
-async def _await_watched(waiter: LoopWaiter, watcher: Watcher) -> None:
-    """Await *waiter*'s future, *watcher* told of it once it has lasted."""
-    told = False
-
-    def tell() -> None:
-        nonlocal told
-        if waiter.future.done():  # already: the loop was busy
-            return
-        told = True
-        watcher.wait_began()
-
-    timer = waiter.loop.call_later(_BRIEF, tell)
-    try:
-        await waiter.future
-    finally:
-        timer.cancel()
-        if told:
-            watcher.wait_ended()
 
 
 def _nothing() -> None:

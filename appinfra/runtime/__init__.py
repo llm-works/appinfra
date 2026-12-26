@@ -14,9 +14,8 @@ spawn(), Chan and Scope."""
 # _once()'s; core/cross/frames.py's Receivers._lock, also taken under the
 # runtime's lock, and core/cross/runner.py's Runner._lock, nothing called
 # while either is held; core/task.py's _ACCEPTING, which rt-io takes as a
-# task is accepted, nothing called while it is held; and Slot._lock, of
-# scheduler/slot.py, which rt-io takes as a task ends: a frame is posted under
-# it. It is reentrant, as a garbage collection may take it where it is held.
+# task is accepted, nothing called while it is held; and scheduler/job.py's
+# _SETTLING and Room._lock, nothing called while either is held.
 
 # Faults and shutdown, for runtime/.
 #

@@ -10,8 +10,6 @@ import asyncio
 import contextlib
 from collections.abc import Callable
 
-from .chan.waits import waiting
-
 
 async def _until(
     register: Callable[[Callable[[], None]], Callable[[], None]],
@@ -39,8 +37,7 @@ async def _until(
     try:
         # As things stand: what happens as the time runs out has its wake
         # still queued behind the timer
-        with waiting():
-            return await future or happened()
+        return await future or happened()
     finally:
         forget()
         if timer is not None:

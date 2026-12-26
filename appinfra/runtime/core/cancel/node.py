@@ -136,11 +136,6 @@ class Branch(Generic[H]):
         late, but cancelled. Never waits."""
         raise NotImplementedError
 
-    def _watchers(self) -> Iterable[Any]:
-        """What watches the tasks that made the scope and those around it,
-        which may wait for its tasks: a TaskWatcher each."""
-        raise NotImplementedError
-
     def _owner_task(self) -> Member | None:
         """The task that owns the scope, if one does and it is still there."""
         raise NotImplementedError
