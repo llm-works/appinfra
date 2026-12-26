@@ -22,6 +22,7 @@ The Infra framework is organized into several major modules, each providing spec
 | [Version Tracking](version.md) | Git commit tracking for installed packages |
 | [Runtime](runtime.md) | Tasks on threads, an event loop and processes; channels and select |
 | [Services](service.md) | Long-running services: dependency order, readiness, a bounded stop |
+| [Ctrl-C and SIGTERM](interrupt.md) | What a signal does, what is supported, and the risky cases |
 | [Utilities](utilities.md) | Core utilities (DotDict, rate limiting, EWMA, etc.) |
 | [Exceptions](errors.md) | Exception hierarchy for error handling |
 

@@ -74,7 +74,7 @@ with Ticker(lg, secs=5.0) as ticker:
     for tick in ticker:
         print(f"Tick {tick}")
         do_work()
-        # Stops on SIGTERM/SIGINT
+        # Stops on SIGTERM/SIGINT, once the tick is done
 
 # Without context manager (manual stop required)
 ticker = Ticker(lg, secs=5.0)
@@ -83,6 +83,10 @@ for tick in ticker:
     if done:
         ticker.stop()
 ```
+
+A signal ends the loop alone, and the program goes on after the `with` block. Further ones are
+dropped until the block ends. The block is for the main thread. See
+[Ctrl-C and SIGTERM](interrupt.md).
 
 **Callback Pattern (Simple Callable):**
 

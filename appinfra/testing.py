@@ -105,6 +105,7 @@ def pytest_runtest_makereport(
 # them on its clock
 _APPINFRA_CLOCKED_MODULES = (
     "appinfra.time.ticker",
+    "appinfra.interrupt",  # a Ticker's waits in a ``with`` block
     "appinfra.rate_limit",
     "appinfra.time.eta",
 )

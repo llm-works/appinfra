@@ -15,6 +15,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from ... import interrupt
+
 
 class ShutdownManager:
     """
@@ -45,12 +47,7 @@ class ShutdownManager:
 
     def register_signal_handlers(self) -> None:
         """Register signal handlers for SIGTERM and SIGINT."""
-        self._original_handlers[signal.SIGTERM] = signal.signal(
-            signal.SIGTERM, self._handle_signal
-        )
-        self._original_handlers[signal.SIGINT] = signal.signal(
-            signal.SIGINT, self._handle_signal
-        )
+        self._original_handlers = interrupt.install(self._handle_signal)
 
     def restore_signal_handlers(self) -> None:
         """
@@ -60,10 +57,7 @@ class ShutdownManager:
         those signals into KeyboardInterrupt: a forked multiprocessing worker then
         unwinds Python code on the SIGTERM that should end it.
         """
-        for signum, handler in self._original_handlers.items():
-            # None: a handler not installed from Python, which cannot be put back
-            if handler is not None:
-                signal.signal(signum, handler)
+        interrupt.restore(self._original_handlers)
         self._original_handlers.clear()
 
     def _handle_signal(self, signum: int, frame: Any) -> None:

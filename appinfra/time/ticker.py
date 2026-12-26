@@ -65,14 +65,13 @@ Example Usage:
 """
 
 import sched
-import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
 from enum import Enum
-from types import FrameType
 from typing import Any, Self
 
+from appinfra import interrupt
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import Logger
 
@@ -325,9 +324,7 @@ class Ticker:
         self._first = True
         self._running = False
         self._init_sync()
-        # For context manager signal handling (stores previous handlers)
-        self._prev_sigterm: Any = None
-        self._prev_sigint: Any = None
+        self._noted: interrupt.Noted | None = None  # in a ``with`` block
         self._last_tick_time: float | None = None  # try_tick/time_until_next_tick
         # API mode, "blocking" (run()) or "nonblocking" (try_tick()); no mixing
         self._api_mode: str | None = None
@@ -352,6 +349,7 @@ class Ticker:
         state = self.__dict__.copy()
         for name in ("_stop_event", "_lifecycle", "_sched"):
             del state[name]
+        state["_noted"] = None  # this process's
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -418,7 +416,8 @@ class Ticker:
             raise TickerStateError(f"Ticker execution failed: {e}") from e
         finally:
             # A stop() requested during this run is spent with it; one that
-            # comes later is pending for the next run()
+            # comes later is pending for the next run(). A signal lasts until
+            # its ``with`` block ends.
             with self._lifecycle:
                 self._running = False
                 self._stop_event.clear()
@@ -439,7 +438,7 @@ class Ticker:
             if self._running:
                 raise TickerStateError("Ticker is already running")
             self._api_mode = "blocking"
-            if self._stop_event.is_set():
+            if self._stopped():
                 self._stop_event.clear()
                 return False
             self._running = True
@@ -467,7 +466,7 @@ class Ticker:
         else:
             # Continuous execution mode
             self._handler.ticker_before_first_tick(*args, **kwargs)
-            while not self._stop_event.is_set():
+            while not self._stopped():
                 try:
                     self._handler.ticker_tick()
                 except Exception as e:
@@ -488,7 +487,7 @@ class Ticker:
         assert self._handler is not None
         assert self._sched is not None
 
-        if not self._stop_event.is_set():
+        if not self._stopped():
             tick_start_time = time.monotonic()
 
             # Handle first tick initialization
@@ -519,7 +518,7 @@ class Ticker:
         that tick's deadline.
         """
         assert self._sched is not None
-        if self._stop_event.wait(secs):
+        if self._waited(secs):
             for event in self._sched.queue:
                 self._sched.cancel(event)
 
@@ -703,7 +702,7 @@ class Ticker:
             "mode": "scheduled" if self._sched is not None else "continuous",
             "interval": self._secs,
             "first_tick": self._first,
-            "stop_requested": self._stop_event.is_set(),
+            "stop_requested": self._stopped(),
         }
 
     # Non-blocking API for manual control
@@ -956,25 +955,33 @@ class Ticker:
 
     def __enter__(self) -> Self:
         """
-        Install signal handlers for graceful shutdown.
+        Have SIGTERM and SIGINT stop the ticker, once the tick under way has ended.
 
-        When used as a context manager, SIGTERM and SIGINT will stop the ticker.
+        Only on the main thread; see docs/api/interrupt.md.
 
         Returns:
             Self for use in with statement.
         """
-        self._prev_sigterm = signal.signal(signal.SIGTERM, self._handle_iter_signal)
-        self._prev_sigint = signal.signal(signal.SIGINT, self._handle_iter_signal)
+        noted = interrupt.Noted()
+        noted.begin()
+        self._noted = noted
         return self
 
     def __exit__(self, *args: object) -> None:
         """Restore previous signal handlers."""
-        if self._prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, self._prev_sigterm)
-            self._prev_sigterm = None
-        if self._prev_sigint is not None:
-            signal.signal(signal.SIGINT, self._prev_sigint)
-            self._prev_sigint = None
+        noted = self._noted
+        if noted is None:
+            return
+        noted.end()
+        if noted.came is not None:
+            # For a loop on another thread, still in the tick the signal came in
+            with self._lifecycle:
+                if self._running or self._api_mode == "iterator":
+                    self._stop_event.set()
+            self._lg.debug(
+                "a signal stopped the ticker", extra={"signal": noted.came.name}
+            )
+        self._noted = None  # last: until then the loop sees the signal here
 
     def __iter__(self) -> Iterator[int]:
         """
@@ -1012,19 +1019,30 @@ class Ticker:
         tick = 0
 
         # Check stop before initial tick
-        if self._stop_event.is_set():
+        if self._stopped():
             return
 
         if self._initial:
             yield tick
             tick += 1
 
-        while not self._stop_event.wait(timeout=self._secs):
+        while not self._waited(self._secs):
             yield tick
             tick += 1
 
-    def _handle_iter_signal(self, signum: int, frame: FrameType | None) -> None:
-        """Handle signal by stopping iteration."""
-        sig_name = signal.Signals(signum).name
-        self._lg.debug("received signal, stopping ticker", extra={"signal": sig_name})
-        self._stop_event.set()
+    def _stopped(self) -> bool:
+        """Whether stop() was called or, in a ``with`` block, a signal has come."""
+        noted = self._noted  # once: the block may end on another thread
+        signalled = noted is not None and noted.came is not None
+        return signalled or self._stop_event.is_set()
+
+    def _waited(self, secs: float) -> bool:
+        """Wait *secs* at most for stop() or, in a ``with`` block, a signal; True
+        if one has come."""
+        noted = self._noted
+        if noted is None:
+            return self._stop_event.wait(secs)
+        if not noted.wait(self._stop_event, secs):
+            return False
+        self._stop_event.set()  # for a signal, as stop() does
+        return True
