@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .chan import Chan
-from .core.gate import gated_spawn
+from .core.gate import Admit, gated_spawn
 from .core.task import H, Spawner, Target, Task, TaskDone, _checked_spawner
 from .scope import Scope
 
@@ -30,6 +30,10 @@ class Gated(ABC):
         """Let *task* run: call *go* at once or later, from any thread; never
         wait, never raise."""
 
+    def _admission(self) -> Admit | None:
+        """What may refuse a spawn through this one; None if nothing does."""
+        return None
+
     def spawn(
         self,
         fn: Callable[..., Any],
@@ -46,6 +50,7 @@ class Gated(ABC):
         Raises:
             RuntimeError: As the spawner's spawn(); and for a spawner that
                 spawned the task on another thread, which no gate holds.
+            PoolFullError: From a Pool that is full; a RuntimeError.
         """
         return gated_spawn(
             self._gate,
@@ -58,4 +63,5 @@ class Gated(ABC):
                 derive_lg=derive_lg,
                 scope=scope,
             ),
+            admit=self._admission(),
         )

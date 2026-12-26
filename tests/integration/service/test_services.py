@@ -17,6 +17,7 @@ from appinfra.runtime import (
     After,
     Chan,
     Pool,
+    PoolFullError,
     ProcessExitError,
     Promise,
     Runtime,
@@ -35,6 +36,7 @@ from appinfra.runtime.core.thread import _ThreadTask
 from appinfra.service import (
     DuplicateServiceError,
     NotReadyError,
+    RestartPolicy,
     Services,
 )
 from appinfra.service.messages import READY
@@ -303,6 +305,41 @@ def test_a_pool_of_n_runs_n_services(lg: Logger, limit: int) -> None:
         assert tasks[limit].state is TaskState.PENDING
         tasks[0].cancel()
         tasks[limit].wait_ready(DUE)
+        assert services.cancel().join(DUE)
+
+
+def test_a_service_past_a_pools_capacity_fails(lg: Logger) -> None:
+    """With the pool's error, its spawn() having returned; a restart as well,
+    which counts as a failed run."""
+    with Runtime(lg) as rt:
+        pool, free = Pool(rt, 1, capacity=0), Promise[None]()
+        services = Services.start(pool, scope=Scope(rt))
+        steps: Chan[str] = Chan(None)
+        over: Promise[None] = Promise()
+        made: list[Tier] = []
+
+        class Ends(Tier):
+            def run(self) -> None:
+                over.wait(DUE)
+
+        def makes() -> Tier:
+            if made:  # the restart's: the slot its last run left is taken
+                pool.spawn(free.wait, DUE)
+            made.append(Ends(lg, "svc", steps))
+            return made[-1]
+
+        once = RestartPolicy(on="always", delay=0.0, max_restarts=1)
+        first = services.spawn(makes, restart=once)
+        first.wait_ready(DUE)
+        with pytest.raises(PoolFullError):
+            services.spawn(Tier(lg, "other", steps)).wait(DUE)
+        over.settle(None)
+        second = services.current("svc", after=first, timeout=DUE)
+        assert second is not None
+        with pytest.raises(PoolFullError):
+            second.wait(DUE)
+        assert services.current("svc", after=second, timeout=DUE) is None
+        free.settle(None)
         assert services.cancel().join(DUE)
 
 

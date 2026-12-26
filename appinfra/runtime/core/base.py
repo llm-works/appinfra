@@ -36,7 +36,7 @@ from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
 from .delivery import Delivery
 from .ending import Ending
-from .gate import run_gates, take_gates
+from .gate import take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import KILL_SHARE, STAGE_TIMEOUT, _joined, _left
@@ -251,24 +251,35 @@ class _Runtime:
             task_id = self._ids.take() if task_id is None else task_id
             t = make(self._end_hook, task_id, stop)
             t.bind(binding, self._io.call_soon)
-            # Under the lock: once the runtime's stop is set, what cancels its
-            # tasks finds this one, or it starts stopped
-            if late := not last and self._is_late(held_by):
-                stop.set()
+            if gates is not None:
+                # Last of what may refuse the task: a slot taken for it here is
+                # never handed back unused, which would launch another task,
+                # and that takes this lock
+                gates.admit(task_id)
             t.done_chan, t.held_by = done, held_by
-            self._tree.add(t, held_by, last=last)
-            # Under the lock, so the runtime's cancel() never finds a task here neither
-            # launched nor pending
-            if gates:
-                self._keep_pending(t)
-            else:
-                self._launch(t)
+            late = self._add(t, last=last, pending=gates is not None)
         if late:
             self._cancel_late(t)
         task = Task._of(self, t)
-        if gates:
-            run_gates(gates, task, functools.partial(self._launch_pending, t))
+        if gates is not None:
+            gates.run(task, functools.partial(self._launch_pending, t))
         return task
+
+    def _add(self, t: _Task, *, last: bool, pending: bool) -> bool:
+        """Under the lock: enter *t* among the tasks, launched, or kept for its
+        gates if *pending*. True if it comes after a cancel, its stop set."""
+        # Under the lock: once the runtime's stop is set, what cancels its
+        # tasks finds this one, or it starts stopped
+        if late := not last and self._is_late(t.held_by):
+            t.stop.set()
+        self._tree.add(t, t.held_by, last=last)
+        # Under the lock, so the runtime's cancel() never finds a task here neither
+        # launched nor pending
+        if pending:
+            self._keep_pending(t)
+        else:
+            self._launch(t)
+        return late
 
     def _is_late(self, scope: Branch[Any] | None) -> bool:
         """Whether a task of *scope* comes after the cancel that would reach
@@ -347,31 +358,41 @@ class _Runtime:
         if t.accepted_at_spawn:
             t.acceptance = None
 
-    def _launch_pending(self, t: _Task) -> bool:
+    def _launch_pending(self, t: _Task, refused: Exception | None = None) -> bool:
         """Launch *t* if it is pending, or discard it if stopped or cancelled;
-        False if it is not pending. One that fails to launch ends with its
-        error. Never raises: a gate calls it."""
+        False if it is not pending. One that fails to launch, or that a gate
+        *refused*, ends with that error. Never raises: a gate calls it."""
         with self._lock:
             if self._pending.pop(t.id, None) is not t:
                 return False
             error: Exception | None = None
             # Cancelled: reached by a cancel whose steps are still under way
             if not t.stop.is_set() and not was_reached(t):
-                if t.accepted_at_spawn:  # placed now
-                    t.accept()
-                try:
-                    self._launch(t)
+                error = self._launched(t) if refused is None else refused
+                if error is None:
                     return True
-                except Exception as e:
-                    error = e
         # Not under the lock: the end is reported here
         if error is None:
             t.stop.set()  # a cancel's own may be still to come
             self._discard(t)
         elif t._never_called():  # else a kill ended it meanwhile
-            t._raised(error)
-            t._end()
+            t.end_unlaunched(error)
         return True
+
+    def _launched(self, t: _Task) -> Exception | None:
+        """Launch *t*, no longer pending, under the lock; the error its launch
+        failed with, if it did."""
+        if t.accepted_at_spawn:  # placed now
+            t.accept()
+        try:
+            self._launch(t)
+        except Exception as e:
+            return e
+        return None
+
+    def _refuse(self, t: _Task, error: Exception) -> None:
+        """Task._refuse()."""
+        self._launch_pending(t, error)
 
     def _discard(self, t: _Task) -> None:
         """End *t*, never launched, its stop set, without its call."""

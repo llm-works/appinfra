@@ -23,10 +23,13 @@ from unittest.mock import patch
 import pytest
 
 from appinfra.runtime import (
+    After,
     Chan,
     ChanClosedError,
     Group,
     Pool,
+    PoolFullError,
+    Promise,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -454,6 +457,28 @@ def holds_after_a_pooled_request_past_a_frame() -> tuple[str, int]:
         except ValueError as e:
             raised = type(e).__name__
     return raised, held_here() - before
+
+
+def holds_after_a_full_pool(gated: bool) -> tuple[str, int, bool]:
+    """A spawn, with a Chan in its arguments, through a Pool that is full, or
+    that was once its task came to it: the error, what the link holds more
+    after it, and whether the task, if there is one, has ended for join()."""
+    pool, go = Pool(this_task(), 1, capacity=0), Promise[None]()
+    release: Chan[None] = Chan(None)
+    first = pool.spawn(release.recv, target=Target.LOCAL)
+    before, task = held_here(), None
+    try:
+        on = After(pool, go) if gated else pool
+        task = on.spawn(sends, Chan(None), "x", target=Target.SCHED)
+        go.settle(None)
+        task.wait(DUE)
+        raised = "nothing"
+    except PoolFullError as e:
+        raised = type(e).__name__
+    release.send(None)
+    first.wait(DUE)
+    ended = task is None or task._t.join(DUE)  # Private
+    return raised, held_here() - before, ended
 
 
 def holds_after_a_spawn_once_stopped(up: Chan[None]) -> int:
@@ -1050,6 +1075,16 @@ class TestWhatDoesNotCross:
         """Its task ends with the error, its call released all the same."""
         fn = holds_after_a_pooled_request_past_a_frame
         assert rt.spawn(fn, target=Target.ISOLATED).wait(DUE) == ("ValueError", 0)
+
+    @pytest.mark.parametrize("gated", [False, True], ids=["spawn", "gate"])
+    def test_one_a_full_pool_refuses_keeps_no_chan(
+        self, rt: Runtime, gated: bool
+    ) -> None:
+        with Scope(rt) as scope:  # which is told of no task refused
+            fn = holds_after_a_full_pool
+            t = rt.spawn(fn, gated, target=Target.ISOLATED, scope=scope)
+            assert t.wait(DUE) == ("PoolFullError", 0, True)
+            assert scope.join(DUE)
 
     def test_a_join_past_a_frame_keeps_no_receiver(self, rt: Runtime) -> None:
         with Scope(rt) as scope:

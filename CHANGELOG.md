@@ -117,7 +117,8 @@ For API stability guarantees and deprecation policy, see
   and a `select()` case as `ChanRecv(promise)`),
   `Pool` (a gate in
   front of anything that spawns, at most so many of its tasks at once, the rest pending:
-  `spawn()` never waits; one may bound the tasks of several `Scope`s), `Scheduler` (tasks in
+  `spawn()` never waits, and past an optional `capacity`, the most that may be pending, raises
+  `PoolFullError`; one may bound the tasks of several `Scope`s), `Scheduler` (tasks in
   worker processes, one core each, placed and scaled by a `SchedulerPolicy`, open to
   subclassing; no worker starts before a task comes, unless `min_workers` is set;
   `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside `max_workers`; a

@@ -92,6 +92,7 @@ from .core.task import (
 from .core.uninterrupted import uninterrupted
 from .errors import (
     NotRunningError,
+    PoolFullError,
     ProcessExitError,
     RuntimeFailedError,
     SchedulerFullError,
@@ -145,6 +146,7 @@ __all__ = [
     "StopSignal",
     "WorkerLoad",
     "NotRunningError",
+    "PoolFullError",
     "ProcessExitError",
     "RuntimeFailedError",
     "SchedulerFullError",

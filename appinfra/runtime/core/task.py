@@ -384,6 +384,8 @@ class _TaskOps(Protocol):
 
     def _when_returned(self, t: _Task, fn: Callable[[], None]) -> None: ...
 
+    def _refuse(self, t: _Task, error: Exception) -> None: ...
+
     def _wake_when_ended(
         self, t: _Task, wake: Callable[[], None]
     ) -> Callable[[], None]: ...
@@ -671,6 +673,10 @@ class Task:
         ended: as it ends, before its waits see the end, but for a lost task
         only when its function returns after all. At once if it has."""
         self._rt._when_returned(self._t, fn)
+
+    def _refuse(self, error: Exception) -> None:
+        """For a gate: end the task with *error*, without its call; never raises."""
+        self._rt._refuse(self._t, error)
 
     def _once_ended(self, fn: Callable[[], None]) -> Callable[[], None]:
         """Call *fn*, which must not block or raise, once the task is marked
@@ -1000,6 +1006,12 @@ class _Task(Member, ABC):
         Here, launch(), which must end a task whose stop is set that way; a
         kind whose launch starts a thread overrides it."""
         self.launch()
+
+    def end_unlaunched(self, error: Exception) -> None:
+        """End the task, its call claimed by _never_called(), with *error*."""
+        # A kind whose join() waits for more than this overrides it
+        self._raised(error)
+        self._end()
 
     @abstractmethod
     def cancel(self) -> None:

@@ -257,6 +257,11 @@ class _LoopTask(_Task):
         else:
             self._raised(error)
 
+    def end_unlaunched(self, error: Exception) -> None:
+        """_Task.end_unlaunched(): on any thread, as no asyncio task was made."""
+        self._finished = True  # first: a join() from here on finds it so
+        super().end_unlaunched(error)
+
     def _ended_on_loop(self) -> None:
         """On the loop: end the task and wake the join() calls waiting for it."""
         self._end()

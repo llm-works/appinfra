@@ -260,6 +260,21 @@ class RemoteTask(ChildHandle):
         self._hand_done(request.done is not None)
         self._ask(data, call, handed)
 
+    def end_unlaunched(self, error: Exception) -> None:
+        """_Task.end_unlaunched(): on rt-io, as every end of the handle; a call
+        launch() did not take lets go of its Chans."""
+        call, self._call = self._call, None
+        if call is not None:
+            call.unsent()
+        self._shared.io.call_soon(functools.partial(self._failed, error))
+
+    @on_io
+    def _failed(self, error: Exception) -> None:
+        """rt-io: end the handle with *error*, unless it has ended."""
+        if not self._done.is_set():
+            self.exception = error
+            self._complete()
+
     def _ask(self, data: bytes, call: Packed, handed: Handing) -> None:
         """Ask the main runtime to spawn the task of *data*: the Chans *call*
         and the request hand over go with it, or are released."""
@@ -309,8 +324,7 @@ class RemoteTask(ChildHandle):
                 self._let_go()
             elif answer.error is not None and not self._done.is_set():
                 self._hand_done(False)  # not served there: no end is sent there
-                self.exception = RuntimeError(answer.error)
-                self._complete()
+                self._failed(RuntimeError(answer.error))
         finally:
             self._answer.set()
 
