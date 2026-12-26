@@ -61,8 +61,9 @@ class TaskLostError(Exception):
 
 class SchedulerFullError(RuntimeError):
     """spawn() on a Scheduler with no room left for the task: every worker
-    runs as many as its policy allows. A task launched only after its spawn()
-    returned, as one held in a Pool, ends with it."""
+    runs as many as its policy allows. A task ends with it if launched only
+    after its spawn() returned, as one held in a Pool, or if the policy's
+    place() finds no worker for it."""
 
 
 class WorkerNotReadyError(Exception):

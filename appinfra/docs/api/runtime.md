@@ -2282,7 +2282,7 @@ turns on the scheduler's decisions alone.
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
-| `SchedulerFullError` | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later |
+| `SchedulerFullError` | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later or one the policy's `place()` finds no worker for |
 | `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
