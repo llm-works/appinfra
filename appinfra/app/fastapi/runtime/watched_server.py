@@ -21,7 +21,8 @@ from .child import Bound
 
 # For the lifespan of a stopped startup: its errors, but not that it was cancelled
 _stopped_log = logging.getLogger("uvicorn.error.stopped")
-_stopped_log.addFilter(lambda r: not r.getMessage().endswith("CancelledError\n"))
+_CANCELLED = "\nasyncio.exceptions.CancelledError\n"  # a traceback's last line
+_stopped_log.addFilter(lambda r: not r.getMessage().endswith(_CANCELLED))
 
 
 class WatchedServer(uvicorn.Server):

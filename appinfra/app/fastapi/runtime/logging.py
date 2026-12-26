@@ -10,12 +10,14 @@ from typing import TextIO
 
 
 def add_uvicorn_handlers() -> None:
-    """Give uvicorn's loggers its default console handlers, unless they have
-    some; for a uvicorn.Config with log_config=None."""
+    """Turn uvicorn's loggers on and give them its default console handlers,
+    unless they have some; for a uvicorn.Config with log_config=None."""
     # Not by its default log_config: dictConfig() closes the program's handlers
     from uvicorn.config import LOGGING_CONFIG
     from uvicorn.logging import AccessFormatter, DefaultFormatter
 
+    for name in LOGGING_CONFIG["loggers"]:
+        logging.getLogger(name).disabled = False  # as its log_config does
     formats = LOGGING_CONFIG["formatters"]
     for name, formatter, stream in (
         ("uvicorn", DefaultFormatter(formats["default"]["fmt"]), sys.stderr),

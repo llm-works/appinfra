@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import pickle
 import time
@@ -18,7 +19,7 @@ import uvicorn
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.errors import StartTimeoutError
 from appinfra.app.fastapi.runtime.child import ServerRun
-from appinfra.app.fastapi.runtime.watched_server import WatchedServer
+from appinfra.app.fastapi.runtime.watched_server import WatchedServer, _stopped_log
 from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
 
 
@@ -48,6 +49,21 @@ DUE = math.inf  # a start deadline these tests never reach
 async def _never_started(server: WatchedServer, sockets: Any = None) -> None:
     """uvicorn's startup stuck: an app's lifespan startup that never returns."""
     await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    ("last", "logged"),
+    [
+        ("asyncio.exceptions.CancelledError", False),
+        ("RuntimeError: cleanup failed after CancelledError", True),
+    ],
+)
+def test_a_stopped_startup_logs_errors_not_its_cancellation(
+    last: str, logged: bool
+) -> None:
+    report = f"Traceback (most recent call last):\n  ...\n{last}\n"
+
+    assert bool(_stopped_log.filter(logging.makeLogRecord({"msg": report}))) is logged
 
 
 @pytest.mark.asyncio

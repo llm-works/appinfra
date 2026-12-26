@@ -738,6 +738,15 @@ class TestInProcessLogging:
 
         close.assert_not_called()
 
+    def test_uvicorns_loggers_are_turned_on(self, configure, monkeypatch):
+        """The program's own dictConfig() turns off the loggers it finds."""
+        logger = logging.getLogger("uvicorn.error")
+        monkeypatch.setattr(logger, "disabled", True)
+
+        configure(ApiConfig())
+
+        assert not logger.disabled
+
     def test_uvicorns_lines_are_printed_once_after_a_restart(self, configure, capsys):
         config = ApiConfig(uvicorn=UvicornConfig(access_log=True, log_level="info"))
         for _ in range(2):

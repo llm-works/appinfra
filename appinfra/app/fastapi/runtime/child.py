@@ -70,6 +70,8 @@ class Uvicorn(Service):
 
     def setup(self) -> None:
         """Take the logger of the run's task: a logger is not sent across."""
+        if self._inbox is not None:  # a subprocess's copy has none
+            raise ConfigError("a server with IPC runs in a process of its own")
         self._lg = this_task().lg
 
     def run(self) -> None:
