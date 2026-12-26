@@ -27,14 +27,16 @@ A handler of appinfra does one of two things. It never takes a lock, logs, or se
 | `with Ticker(...)` | notes it; the loop ends once the tick is done, and the program goes on | dropped; a tick that is stuck needs a SIGKILL |
 | `Runtime`, `Services` | no handler of their own; they stop in order as a `KeyboardInterrupt` leaves their block | kills what still runs; see [Runtime](runtime.md#ctrl-c-and-sigterm) |
 
-For a loop that a signal must not cut short, use [`with Ticker(...)`](time.md).
+For work that a signal must not cut short, make it a tick of a [`with Ticker(...)`](time.md) loop:
+the loop ends only once the tick is done.
 
 ## Supported
 
 - One SIGINT or SIGTERM to a program whose main thread waits: in `rt.join()`, `services.join()`,
-  `task.wait()`, `App.sleep()` or a `Ticker`'s loop. The program stops in order.
+  `task.wait()` or `App.sleep()`. The program stops in order.
 - A second one while that stop waits for its tasks, as from a person who presses Ctrl-C again.
-- Signals during a tick of a `with Ticker(...)` loop, any number of them.
+- Any number of signals in a `with Ticker(...)` block. The loop ends once the tick is done, and the
+  program goes on after the block.
 
 ## Not supported
 
