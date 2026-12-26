@@ -455,6 +455,32 @@ async def adouble(n: int) -> int:
     return n * 2
 
 
+class HoldsLaunch(Gated):
+    """A gate behind a pool: holds the thread that launches the task "held"."""
+
+    def __init__(self, spawner: Spawner) -> None:
+        super().__init__(spawner)
+        self.entered, self.leave = threading.Event(), threading.Event()
+
+    def _gate(self, task: Task, go: Callable[[], None]) -> None:
+        if task.name == "held":
+            self.entered.set()
+            self.leave.wait(DUE)
+        go()
+
+
+def with_slots_not_launched(pool: Pool, limit: int, behind: HoldsLaunch) -> list[Task]:
+    """Tasks spawned through *pool* that have all but one of the *limit* slots
+    in front of *behind*: launched after the one in the last slot, held."""
+    running = [hold(pool) for _ in range(limit)]
+    pool.spawn(this_task_waits, name="held")
+    tasks = [pool.spawn(this_task_waits) for _ in range(limit - 1)]
+    running[0].cancel()
+    assert behind.entered.wait(DUE)
+    assert all(task.cancel().join(DUE) for task in running[1:])
+    return tasks
+
+
 class TestCapacity:
     """At most so many wait: past them spawn() raises, and never blocks."""
 
@@ -528,27 +554,36 @@ class TestCapacity:
 
     def test_a_slot_back_as_another_is_passed_on_counts(self, rt: Runtime) -> None:
         """The thread that passes slots on is held as it launches a task."""
-        entered, leave = threading.Event(), threading.Event()
-
-        class Holds(Gated):
-            def _gate(self, task: Task, go: Callable[[], None]) -> None:
-                if task.name == "held":
-                    entered.set()
-                    leave.wait(DUE)
-                go()
-
-        pool = Pool(Holds(rt), 2, capacity=1)
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=1)
         first, second = hold(pool), hold(pool)
         held = pool.spawn(double, 1, name="held")
         first.cancel()
-        assert entered.wait(DUE)
+        assert behind.entered.wait(DUE)
         assert second.cancel().join(DUE)
         pool.spawn(this_task_waits)  # the slot of the second
         waiting = pool.spawn(double, 21)
         with pytest.raises(PoolFullError):
             pool.spawn(double, 1)
-        leave.set()
+        behind.leave.set()
         assert held.wait(DUE) == 2 and waiting.wait(DUE) == 42
+
+    @pytest.mark.parametrize("ending", [Task.cancel, Task.kill])
+    def test_one_stopped_with_a_slot_and_not_launched_yet_leaves_it(
+        self, rt: Runtime, ending: Callable[[Task], Task]
+    ) -> None:
+        behind = HoldsLaunch(rt)
+        pool = Pool(behind, 2, capacity=2)
+        (task,) = with_slots_not_launched(pool, 2, behind)
+        waiting = [pool.spawn(double, n) for n in range(2)]
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        assert ending(task).join(DUE)
+        waiting.append(pool.spawn(double, 2))  # the first of them has the slot
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        behind.leave.set()
+        assert [task.wait(DUE) for task in waiting] == [0, 2, 4]
 
     def test_a_group_goes_on_without_one_refused(self, rt: Runtime) -> None:
         pool = Pool(rt, 1, capacity=1)
@@ -688,6 +723,16 @@ class TestRoomBehindAGate:
         go.set()
         assert all(task.wait(DUE) for task in first)
         assert [task.wait(DUE) for task in pending] == [n * 2 for n in range(6)]
+
+    def test_of_a_pool_with_tasks_cancelled(self, rt: Runtime) -> None:
+        """Those that have a slot behind, and are not launched yet."""
+        behind = HoldsLaunch(rt)
+        front = Pool(Pool(behind, 3, capacity=3), 6)
+        tasks = with_slots_not_launched(front, 3, behind)
+        others = [front.spawn(double, n) for n in range(6)]
+        assert all(task.cancel().join(DUE) for task in tasks)
+        behind.leave.set()
+        assert [task.wait(DUE) for task in others] == [n * 2 for n in range(6)]
 
     def test_of_a_group(self, rt: Runtime) -> None:
         g, go = Group(Pool(rt, 2, capacity=0), limit=2), threading.Event()

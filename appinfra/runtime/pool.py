@@ -143,34 +143,45 @@ class Pool(Gated):
         with self._lock:
             # At once, also if another thread launches it: a pool in front
             # passes its own slot on next, and counts on this one
-            ended = self._pass_on()
-            if self._launching:
-                return
-            self._launching = True
+            entry, ended = self._pass_on()
         del ended
+        if entry is None:
+            return
+        # Not at its launch, which may wait for others: a task cancelled before it
+        # gives the slot back at once. Nor once it is in _starting: launched from
+        # there, it could end, and a pool in front pass its slot on, before this
+        entry[0]._when_returned(self._give_back)
+        with self._lock:
+            self._starting.append(entry)
+            launches, self._launching = not self._launching, True
+        del entry  # before the lock is taken again
+        if launches:
+            self._launch()
+
+    def _launch(self) -> None:
+        """Launch the tasks of _starting in turn, until none is left."""
         while True:
             with self._lock:
                 if not self._starting:
                     self._launching = False
                     return
                 task, go = self._starting.popleft()
-            self._run(task, go)
+            go()
             del task, go  # before the lock is taken again
 
-    def _pass_on(self) -> list[_Entry]:
-        """Under the lock: give a slot that came back to the next pending
-        task, or free it. Returns the ended ones it dropped, to be let go of
-        once the lock is released."""
+    def _pass_on(self) -> tuple[_Entry | None, list[_Entry]]:
+        """Under the lock: the next pending task, for a slot that came back, or
+        None, the slot then free; and the ended ones it dropped, to be let go
+        of once the lock is released."""
         ended: list[_Entry] = []
         while self._pending:
             entry = self._pending.popleft()
             if entry[0].alive():
                 self._placed.discard(entry[0].id)
-                self._starting.append(entry)
-                return ended
+                return entry, ended
             ended.append(entry)
         self._free += 1
-        return ended
+        return None, ended
 
 
 def _check_int(name: str, value: object, least: int) -> None:
