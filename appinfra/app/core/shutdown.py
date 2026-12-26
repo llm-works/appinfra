@@ -38,6 +38,8 @@ class ShutdownManager:
         """Initialize shutdown manager."""
         self._shutting_down = False
         self._repeating = False
+        self._stopping = False
+        self._due_at_end = False  # a signal to raise once repeating() ends
         self._signal_return_code: int = 130  # Default to SIGINT
         self._original_handlers: dict[signal.Signals, Any] = {}
 
@@ -70,6 +72,8 @@ class ShutdownManager:
 
         This allows tool code to unwind properly (finally blocks, __aexit__, etc.)
         before App.main() catches the exception and calls lifecycle.shutdown().
+        A second signal is ignored, but in repeating() it raises too and cuts
+        that short.
 
         Args:
             signum: Signal number (SIGINT=2, SIGTERM=15)
@@ -82,6 +86,9 @@ class ShutdownManager:
 
         self._shutting_down = True
         self._signal_return_code = 130 if signum == signal.SIGINT else 143
+        if self._stopping:
+            self._due_at_end = True  # the stop it asks for already runs
+            return
         raise KeyboardInterrupt()
 
     @contextmanager
@@ -92,7 +99,14 @@ class ShutdownManager:
         try:
             yield
         finally:
-            self._repeating = False
+            self._repeating = self._stopping = False
+        if self._due_at_end:
+            raise KeyboardInterrupt()
+
+    def stop_begins(self) -> None:
+        """Tell that what repeating()'s block runs is stopping: a first signal
+        from here on does not cut that short, and is raised at the block's end."""
+        self._stopping = True
 
     def is_shutting_down(self) -> bool:
         """Check if shutdown is in progress."""

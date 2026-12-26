@@ -330,7 +330,8 @@ that for jobs that fail, run out of time and are lost.
 `services.spawn(service, target=...)` places a service. Without it, the service class's
 `default_target` attribute does, if set. A service that names none runs where any task of the
 runtime does, by the runtime's `default_target` (see its
-[Configuration](runtime.md#configuration)):
+[Configuration](runtime.md#configuration)). If the `Services` was started on a `Scheduler` itself,
+in place of the runtime, it runs in that scheduler's workers:
 
 ```python
 services.spawn(Indexer(lg), target=Target.ISOLATED)

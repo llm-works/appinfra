@@ -120,6 +120,41 @@ def test_the_runtime_is_the_configs_entry(builder: AppBuilder) -> None:
     assert seen == [7.0]
 
 
+def with_section(builder: AppBuilder, section: Any, seen: list[Target]) -> App:
+    """An App with *section* as its config's runtime section; its tool notes
+    the runtime's default_target in *seen*."""
+    return (
+        builder.config.with_value("runtime", section)
+        .done()
+        .runtime()
+        .done()
+        .tools.with_tool(
+            Calls(lambda app: seen.append(app.runtime.config.default_target))
+        )
+        .with_main("calls")
+        .done()
+        .build()
+    )
+
+
+def test_an_empty_runtime_section_is_the_defaults(builder: AppBuilder) -> None:
+    """``runtime:`` with nothing below it."""
+    seen: list[Target] = []
+    assert with_section(builder, None, seen).main() == 0
+    assert seen == [Target.SCHED]
+
+
+@pytest.mark.parametrize("section", [False, []], ids=["false", "list"])
+def test_a_runtime_section_that_is_no_mapping_is_refused(
+    builder: AppBuilder, section: Any
+) -> None:
+    """Not taken for an empty one."""
+    seen: list[Target] = []
+    with pytest.raises(ValueError, match="runtime section must be a mapping"):
+        with_section(builder, section, seen).main()
+    assert seen == []
+
+
 class Here(Service):
     """Says which process it runs in; names no target of its own."""
 

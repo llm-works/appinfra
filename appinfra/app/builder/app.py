@@ -5,7 +5,8 @@
 Main AppBuilder class for constructing CLI applications.
 
 The builder is faceted: one block per axis, each closed with ``done()``,
-or called with keywords, which returns the AppBuilder directly::
+or called with keywords, which returns the AppBuilder directly (not
+``.runtime()``: its call opens the block)::
 
     AppBuilder("myapp")
         .config.with_spec("myorg", "myapp").done()

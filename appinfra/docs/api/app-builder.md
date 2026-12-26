@@ -47,7 +47,8 @@ AppBuilder("myapp").cli(etc_dir=True, log=True)
 
 The keyword form takes scalar fields by keyword and homogeneous items by position, as in
 `.tools(A(), B())`. Anything structured, such as argparse arguments, handlers, routes, or hooks
-from a `HookBuilder`, is chained only.
+from a `HookBuilder`, is chained only. `.runtime()` has no keyword form: calling it opens the block,
+which `done()` closes.
 
 ## Complete Example
 
@@ -362,12 +363,14 @@ app = (
   [`runtime:` section](runtime.md#configuration); without one it runs on the defaults.
 - `with_service(service)` takes a service, or a function that makes one from the app's config. A
   service whose class names no target runs by the entry's `default_target`, by default in a worker.
+  Its `restart_policy` says whether it is restarted; by default it is not.
 - The runtime starts before the tool runs, its services with it. The app does not wait for them:
   a tool that needs one calls `self.app.services.wait_ready("my-service")`.
 - `app.runtime` and `app.services` are the running `Runtime` and `Services`, for a tool to spawn
   more on; both raise `RuntimeError` when none runs.
 - Once the tool returns, or on a Ctrl-C or SIGTERM, the services stop in order, before the
-  shutdown hooks run. A second signal kills what still runs.
+  shutdown hooks run. A second signal kills what still runs; one that comes while the tool still
+  cleans up ends that cleanup, and the services then stop in order.
 
 `examples/13_runtime/app_services.py` is a runnable one.
 

@@ -15,6 +15,7 @@ from ...dot_dict import DotDict
 from ...log import Logger
 from ...runtime import Factory, Runtime
 from ...service import Service, Services
+from .shutdown import ShutdownManager
 
 # A service, or a function that makes one from the App's config
 ServiceSource = Service | Callable[[DotDict], Service]
@@ -31,14 +32,22 @@ class RuntimeSpec:
 
 @contextmanager
 def open_runtime(
-    lg: Logger, spec: RuntimeSpec, config: DotDict
+    lg: Logger, spec: RuntimeSpec, config: DotDict, signals: ShutdownManager
 ) -> Iterator[tuple[Runtime, Services]]:
-    """Run *spec*'s runtime for the block, its services spawned, not waited for."""
-    factory = Factory(lg, config.get("runtime") or {})
-    with factory.runtime(spec.name) as rt:
-        services = Services.start(rt)
-        for source in spec.services:
-            if not isinstance(source, Service):
-                source = functools.partial(source, config)
-            services.spawn(source)
-        yield rt, services
+    """Run *spec*'s runtime for the block, its services spawned, not waited for.
+    One signal stops them in order, a second kills."""
+    section = config.get("runtime")
+    factory = Factory(lg, {} if section is None else section)
+    with signals.repeating(), factory.runtime(spec.name) as rt:
+        try:
+            services = Services.start(rt)
+            for source in spec.services:
+                if not isinstance(source, Service):
+                    source = functools.partial(source, config)
+                services.spawn(source)
+            yield rt, services
+        except KeyboardInterrupt:
+            lg.info("interrupted: stopping in order; interrupt again to kill")
+            raise
+        finally:
+            signals.stop_begins()

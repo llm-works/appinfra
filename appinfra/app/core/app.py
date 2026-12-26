@@ -76,7 +76,8 @@ class App(Traceable):
     # The runtime to run (set by the builder's runtime block), and while it
     # runs, it and its services
     _runtime_spec: RuntimeSpec | None = None
-    _running: tuple[Runtime, Services] | None = None
+    _runtime: Runtime | None = None
+    _services: Services | None = None
 
     def __init__(self, config: Config | DotDict | None = None):
         """
@@ -117,22 +118,23 @@ class App(Traceable):
     @property
     def runtime(self) -> Runtime:
         """The App's runtime, while a tool runs; RuntimeError without one."""
-        return self._require_running()[0]
+        return self._require_running(self._runtime)
 
     @property
     def services(self) -> Services:
         """The services on the App's runtime, while a tool runs; RuntimeError
         without a runtime."""
-        return self._require_running()[1]
+        return self._require_running(self._services)
 
-    def _require_running(self) -> tuple[Runtime, Services]:
-        """The App's runtime and its services; RuntimeError if none runs."""
-        if self._running is None:
+    @staticmethod
+    def _require_running(value: _T | None) -> _T:
+        """*value*, set while the App's runtime runs; RuntimeError if none does."""
+        if value is None:
             raise RuntimeError(
                 "the App runs no runtime: AppBuilder.runtime() declares one, "
                 "which runs while the tool does"
             )
-        return self._running
+        return value
 
     @property
     def config_watcher(self) -> ConfigWatcher | None:
@@ -610,14 +612,14 @@ class App(Traceable):
             return
         from .runtime import open_runtime  # an App without one never imports it
 
-        manager = self.lifecycle._shutdown_manager
-        assert manager is not None  # made in setup()
-        opened = open_runtime(self.lg, self._runtime_spec, self.config)
+        signals = self.lifecycle._shutdown_manager
+        assert signals is not None  # made in setup()
+        opened = open_runtime(self.lg, self._runtime_spec, self.config, signals)
         try:
-            with manager.repeating(), opened as self._running:
+            with opened as (self._runtime, self._services):
                 yield
         finally:
-            self._running = None
+            self._runtime = self._services = None
 
     def _run(self) -> int:
         """Internal run method that executes the selected tool."""

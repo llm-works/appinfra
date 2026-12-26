@@ -154,6 +154,40 @@ class TestSignalHandling:
         manager._handle_signal(signal.SIGINT, None)  # ignored again
         assert manager.get_signal_return_code() == 143
 
+    def test_a_first_signal_in_the_stop_is_raised_at_its_end(self):
+        """It cuts nothing short: the stop it asks for already runs."""
+        manager = ShutdownManager()
+        stopped = False
+
+        with pytest.raises(KeyboardInterrupt), manager.repeating():
+            manager.stop_begins()
+            manager._handle_signal(signal.SIGTERM, None)
+            stopped = True
+
+        assert stopped
+        assert manager.get_signal_return_code() == 143
+
+    def test_a_second_signal_in_the_stop_raises(self):
+        """At once; the first one's code stays."""
+        manager = ShutdownManager()
+
+        with pytest.raises(KeyboardInterrupt), manager.repeating():
+            manager.stop_begins()
+            manager._handle_signal(signal.SIGTERM, None)
+            with pytest.raises(KeyboardInterrupt):
+                manager._handle_signal(signal.SIGINT, None)
+
+        assert manager.get_signal_return_code() == 143
+
+    def test_an_error_goes_before_a_signal_in_the_stop(self):
+        """What failed the block is raised, not the signal that came after."""
+        manager = ShutdownManager()
+
+        with pytest.raises(ValueError, match="the tool's"), manager.repeating():
+            manager.stop_begins()
+            manager._handle_signal(signal.SIGTERM, None)
+            raise ValueError("the tool's")
+
     def test_get_signal_return_code_default(self):
         """Test get_signal_return_code returns 130 as default."""
         manager = ShutdownManager()
