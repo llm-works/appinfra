@@ -21,7 +21,6 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import Pickled, unpickled
 from ..chan.link import describe
 from ..chan.stop import StopSignal
-from ..chan.waits import watched_by
 from ..core.cancel.timeout import TimeoutContext
 from ..core.child import Asker, _asking_as, _InChildRuntime
 from ..core.ends import _late, add_trace, log_unnoted, not_sent, trace_of
@@ -29,7 +28,6 @@ from ..core.sent import InScope
 from ..core.task import Target, Task, TaskContext, TaskDone, this_task
 from ..core.uninterrupted import uninterrupted
 from ..errors import StoppedError
-from .slot import Slot
 
 
 @dataclass(slots=True)
@@ -66,9 +64,6 @@ DONE = "done"  # (DONE, job id, result, error)
 # (LOST, job id): the job was lost, and its call runs on. Also sent in the
 # scheduling process, as the job's Task there is lost
 LOST = "lost"
-# (WAITS, job id, True): the job waits for a task it spawned, or one in a Scope
-# it made, and needs no slot meanwhile; False: it no longer does
-WAITS = "waits"
 
 # What the scheduling process sends a worker on its control Chan, each with
 # what it is about. An async job comes on the worker's lane instead, to its
@@ -136,15 +131,14 @@ class _Running:
             if job.id in self._cancelled:
                 self._cancelled.discard(job.id)
                 return None
-            with watched_by(Slot(functools.partial(self._waits, job.id))):
-                # Its this_task() names its Task: a worker-side id would name
-                # none. The runtime here holds it by an id of its own, as the
-                # Task's may be that of a handle held here: a sub-job's.
-                # In no Scope, it still asks: a worker of the runtime's spawner
-                # is stopped only once every task the main runtime holds has
-                # ended. Under any other Scheduler too: a job runs alike in all
-                asker = job.asker(in_none)
-                task = on._spawn_known(asker, *call, context_id=job.task_id)
+            # Its this_task() names its Task: a worker-side id would name
+            # none. The runtime here holds it by an id of its own, as the
+            # Task's may be that of a handle held here: a sub-job's.
+            # In no Scope, it still asks: a worker of the runtime's spawner
+            # is stopped only once every task the main runtime holds has
+            # ended. Under any other Scheduler too: a job runs alike in all
+            asker = job.asker(in_none)
+            task = on._spawn_known(asker, *call, context_id=job.task_id)
             self._tasks[job.id] = task
             return task
 
@@ -156,13 +150,6 @@ class _Running:
                 return False
             self._cancelled.discard(jid)
             return True
-
-    def _waits(self, jid: int, waits: bool) -> None:
-        """Tell the scheduler that job *jid* waits for a task it spawned, or
-        one in a Scope it made, or no longer does; from any thread, without
-        waiting."""
-        with contextlib.suppress(ClosedError):  # the scheduler has gone
-            self._events.post((WAITS, jid, waits))
 
     def follow(self, jid: int, task: Task) -> None:
         """Report how job *jid*'s *task* ended after all, should it be lost."""
@@ -176,7 +163,7 @@ class _Running:
             ending = contextlib.suppress(RuntimeError)  # the worker is
             # As a task of the worker's, not the job's: this must not wait for
             # the send
-            with watched_by(None), _asking_as(None), ending:
+            with _asking_as(None), ending:
                 self._me.spawn(*report, target=Target.LOCAL)
 
     def finish(self, jid: int) -> None:
@@ -372,13 +359,12 @@ def work(
     async_lane: Chan[Job],
     control: Chan[Control],
     events: Chan[Any],
-    async_slots: int,
 ) -> None:
     """Run a worker process: sync jobs start as *control* brings them, and
-    runners, *async_slots* at first, take the async ones from *async_lane*,
-    until it is closed with no job left, or stopped."""
+    runners take the async ones from *async_lane*, until it is closed with no
+    job left, or stopped."""
     # A runner's failure raises here with other jobs still running
-    stopped = _serve(this_task(), wid, async_lane, control, events, async_slots)
+    stopped = _serve(this_task(), wid, async_lane, control, events)
     if stopped is not None:
         raise stopped
 
@@ -389,7 +375,6 @@ def _serve(
     async_lane: Chan[Job],
     control: Chan[Control],
     events: Chan[Any],
-    async_slots: int,
 ) -> StoppedError | None:
     """Start the runners and the control thread, report ready, and wait until
     every runner and the sync jobs have ended; the worker's stop, if that
@@ -399,7 +384,7 @@ def _serve(
     ended: Chan[TaskDone] = Chan(None, process=False)
     sync = _SyncJobs(running, events, ended)
     runners = _Runners(me, async_lane, events, running, ended)
-    runners.start(async_slots)
+    runners.add()
     # Its end comes on *ended* too, even if its stop came before its call
     controller = me.spawn(
         _control, control, running, sync, done=ended, target=Target.LOCAL
@@ -442,10 +427,8 @@ def _is_stop(error: BaseException, stop: StopSignal) -> bool:
 
 
 class _Runners:
-    """A worker's async runners, on its loop: each runs the jobs it takes from
-    the lane, one at a time. One is added whenever none is left to take a job:
-    a job that waits for a task it spawned, or one in a Scope it made, has a
-    runner, and no slot."""
+    """A worker's async runners, on its loop: each takes one job from the lane,
+    adds the runner for the next, and ends once its job has."""
 
     def __init__(
         self,
@@ -462,34 +445,23 @@ class _Runners:
         self._running = running
         self._ended = ended
         self.count = 0  # runners spawned so far
-        self._idle = 0  # those that run no job; the loop's alone, once started
 
-    def start(self, count: int) -> None:
-        """Spawn *count* runners."""
-        for _ in range(count):
-            self._add()
-
-    def _add(self) -> None:
+    def add(self) -> None:
+        """Spawn a runner: the first, then on the loop alone."""
         self.count += 1
-        self._idle += 1
         self._me.spawn(self._run, done=self._ended, target=Target.LOCAL)
 
     @uninterrupted
     async def _run(self) -> None:
-        """Run each job from the lane as a task and report its outcome, until
-        the lane is closed or the worker's stop ends the wait for a job, with
-        StoppedError."""
-        stop = this_task().stop
-        while True:
-            try:
-                job = await self._lane.arecv(stop=stop)
-            except ClosedError:
-                return
-            self._idle -= 1
-            if not self._idle:
-                self._add()
-            await _run_job(job, self._events, self._running)
-            self._idle += 1
+        """Run the next job from the lane as a task and report its outcome;
+        without one once the lane is closed, or the worker's stop ends the
+        wait for it, with StoppedError."""
+        try:
+            job = await self._lane.arecv(stop=this_task().stop)
+        except ClosedError:
+            return
+        self.add()
+        await _run_job(job, self._events, self._running)
 
 
 async def _run_job(job: Job, events: Chan[Any], running: _Running) -> None:

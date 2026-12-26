@@ -59,7 +59,13 @@ class TaskLostError(Exception):
         return f"task {self.task_id} was lost: still running after its hard stop"
 
 
+class SchedulerFullError(RuntimeError):
+    """spawn() on a Scheduler with no room left for the task: every worker
+    runs as many as its policy allows. A task launched only after its spawn()
+    returned, as one held in a Pool, ends with it."""
+
+
 class WorkerNotReadyError(Exception):
     """A Scheduler worker was not ready within its policy's ready_timeout, and
-    was killed: what its dedicated task, or a scheduler that fails of it,
-    ends with."""
+    was killed: what the tasks given to it, or a scheduler that fails of it,
+    end with."""

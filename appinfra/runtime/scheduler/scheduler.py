@@ -36,8 +36,8 @@ from ..core.task import (
 from ..errors import NotRunningError
 from ..scope import Scope
 from .dispatcher import Dispatcher
-from .job import STOPPED, _Job, _JobTask
-from .policy import DEFAULT_POLICY, Load, Policy
+from .job import STOPPED, Room, _Job, _JobTask
+from .policy import DEFAULT_POLICY, Lane, Load, Policy
 from .stub import Stub
 from .worker import LOST, work
 
@@ -46,12 +46,11 @@ class Scheduler(Task):
     """Runs tasks in worker processes, placed and scaled by a Policy.
 
     spawn() returns a Task at once; the function and its arguments are pickled
-    to a worker. A task its workers have no slot for waits its turn, and any
-    number may: its wait_accepted() returns once a worker has it. In a worker,
-    a spawn() with a target other than LOCAL is this scheduler's too (on a
-    runtime with a spawner: only if it is that spawner, and not with ISOLATED),
-    and a task that waits for what it spawned so, or for what is in a Scope it
-    made, gives its slot back meanwhile.
+    to a worker. It holds no task back: with every worker at its policy's
+    limit, spawn() raises SchedulerFullError; a Pool in front makes tasks wait
+    instead. In a worker, a spawn() with a target other than LOCAL is this
+    scheduler's too (on a runtime with a spawner: only if it is that spawner,
+    and not with ISOLATED).
     A Scheduler is a Task: cancel() stops it, as its runtime's shutdown does,
     or the Scope it was given as ``scope=``, and wait() returns once every
     worker has ended, or raises what the scheduler failed with; kill() kills
@@ -104,6 +103,7 @@ class Scheduler(Task):
             _checked_scope(scope)
         self._runtime = rt
         self._policy = policy
+        self._rooms = {lane: Room(policy, lane) for lane in Lane}
         self._job_ids = itertools.count(1)
         # To its task: SUBMIT and STOP from a job's Task; READY, DONE and
         # each worker's own TaskDone from the workers. Unbounded, and must stay
@@ -173,7 +173,7 @@ class Scheduler(Task):
         """Call *fn*(*args*) as a task in a worker, and return its Task.
 
         Its cancel() stops the call and its kill() hard-stops it; it ends
-        with the call's outcome. A task lost by its kill keeps its slot, and
+        with the call's outcome. A task lost by its kill still counts, and
         its worker takes no more tasks: see Task.lost. *name*, *done* and
         *scope* are as for Runtime.spawn(). *target* is SCHED if None: the policy picks
         the worker. An ISOLATED task gets one of its own, outside
@@ -185,6 +185,7 @@ class Scheduler(Task):
                 exceed a frame; or if *fn* is an async generator function.
             ValueError: If *target* is LOCAL.
             NotRunningError: If the scheduler is stopped; a RuntimeError.
+            SchedulerFullError: If every worker is at its limit; a RuntimeError.
         """
         return _spawn_in(scope, self, (fn, args, name, done, target, derive_lg))
 
@@ -198,10 +199,8 @@ class Scheduler(Task):
         target: Target | None,
         derive_lg: str | None,
         task_id: int | None = None,
-        *,
-        nested: bool = False,
     ) -> Task:
-        """spawn(); *nested*, for one of its own jobs."""
+        """spawn(), for a task in the Scope *binding*, or if none is, in none."""
         self._check_running()
         _check_has_result(fn)
         scope = _scoped(binding)  # may refuse: before the call is packed
@@ -217,12 +216,13 @@ class Scheduler(Task):
             isolated=isolated,
             lg_suffix=suffix,
             name=_task_name(name),
-            nested=nested,
             scope=scope,
         )
         # No call of its own here: a handle, which submits the job as an event.
         # Bound to the Scope it is in, for Runtime._scope_of() to find
-        make = functools.partial(_JobTask, rt.lg, self._events, job, self._stopped)
+        room = None if isolated else self._rooms[lane]
+        shared = (rt.lg, self._events, job, room, self._stopped)
+        make = functools.partial(_JobTask, *shared)
         task = rt._admit(make, task_id, done, binding if scope is not None else rt)
         task._on_end(functools.partial(self._task_ended, task, job.id))
         return task
@@ -235,8 +235,8 @@ class Scheduler(Task):
                 self._events.send((LOST, jid), timeout=0)
 
     def load(self) -> Load:
-        """The tasks waiting and the live workers, as its task saw them last;
-        in a process of its own, empty once that process has ended."""
+        """The live workers, as its task saw them last; in a process of its
+        own, none once that process has ended."""
         return self._dispatcher.snapshot
 
     def _check_running(self) -> None:

@@ -15,11 +15,11 @@ from appinfra.runtime import (
     Chan,
     Runtime,
     Scheduler,
+    SchedulerFullError,
     SchedulerPolicy,
     StoppedError,
     Target,
     TaskKind,
-    TaskState,
 )
 from appinfra.service import (
     Config,
@@ -38,8 +38,9 @@ def workers(rt: Runtime) -> Scheduler:
 
 
 def one_worker(rt: Runtime) -> Scheduler:
-    """The runtime's spawner: one process worker, one sync slot."""
-    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
+    """The runtime's spawner: room for one sync task."""
+    policy = SchedulerPolicy(max_workers=1, max_threads=1)
+    return Scheduler(rt, policy, kind=TaskKind.PROCESS)
 
 
 def recv_all(steps: Chan[str], count: int) -> list[str]:
@@ -94,8 +95,9 @@ def test_in_other_processes_readiness_is_told_across(
     assert recv_all(steps, 2) == ["api finalize", "db finalize"]
 
 
-def test_services_waiting_on_one_worker_hold_none_of_its_slot(lg: Logger) -> None:
-    # One sync slot in all: each dependent, spawned first, would hold it
+def test_services_waiting_for_one_take_no_place(lg: Logger) -> None:
+    """Room for one in all: a dependent, spawned first, would take it. Let go
+    once that is ready, each is past the limit."""
     with Runtime(lg, spawner=one_worker) as rt:
         services = Services.start(rt, Config())
         steps: Chan[str] = Chan(None)
@@ -104,8 +106,10 @@ def test_services_waiting_on_one_worker_hold_none_of_its_slot(lg: Logger) -> Non
             for n in range(3)
         ]
         services.spawn(Tier(lg, "db", steps)).wait_ready(DUE)
+        for task in waiting:
+            with pytest.raises(SchedulerFullError):
+                task.wait(DUE)
         assert recv_all(steps, 2) == ["db setup", "db run"]
-        assert all(task.state is TaskState.PENDING for task in waiting)
         assert services.cancel().join(DUE)
 
 

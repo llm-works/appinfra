@@ -47,7 +47,7 @@ SLACK = 10.0
 # The config's kill_timeout: what a policy given none of its own has
 KILL = local_config().kill_timeout
 
-ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1)
 
 
 @pytest.fixture

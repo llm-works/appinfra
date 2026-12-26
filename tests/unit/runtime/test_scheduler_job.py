@@ -6,22 +6,31 @@ on a mocked events channel and a post that runs at once; no runtime."""
 
 from __future__ import annotations
 
+import contextlib
+import pickle
 from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
 
-from appinfra.runtime import Chan, ChanClosedError, StoppedError, StopSignal
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    SchedulerFullError,
+    StoppedError,
+    StopSignal,
+)
 from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.scheduler.job import (
     STOP,
     SUBMIT,
     TOLD_CANCEL,
     TOLD_KILL,
+    Room,
     _Job,
     _JobTask,
 )
-from appinfra.runtime.scheduler.policy import Lane
+from appinfra.runtime.scheduler.policy import Lane, Policy
 from tests.helpers.rt_io import run_as_rt_io
 
 
@@ -35,12 +44,13 @@ def job_on(arg: Any) -> _Job:
         isolated=False,
         lg_suffix=None,
         name="render",
-        nested=False,
         scope=None,
     )
 
 
-def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _Job]:
+def handle(
+    *, stop_set: bool = False, room: Room | None = None
+) -> tuple[_JobTask, MagicMock, MagicMock, _Job]:
     """A handle with the id 42 of job 7, its events and its end hook; what it
     posts runs at once, as rt-io would run it."""
     events, on_end = MagicMock(), MagicMock()
@@ -48,7 +58,7 @@ def handle(*, stop_set: bool = False) -> tuple[_JobTask, MagicMock, MagicMock, _
     stop = StopSignal()
     if stop_set:
         stop.set()
-    task = _JobTask(MagicMock(), events, job, lambda: False, on_end, 42, stop)
+    task = _JobTask(MagicMock(), events, job, room, lambda: False, on_end, 42, stop)
     task.bind(MagicMock(), run_as_rt_io)
     return task, events, on_end, job
 
@@ -81,6 +91,76 @@ class TestLaunch:
         task.launch()
         assert isinstance(task.exception, StoppedError)
         assert not task.stopped and task.join(0)
+
+
+def places(room: Room) -> int:
+    """How many are left in *room*, all of them taken."""
+    left = 0
+    with contextlib.suppress(SchedulerFullError):
+        while True:
+            room.take()
+            left += 1
+    return left
+
+
+class TestRoom:
+    def test_it_has_the_limit_in_each_of_max_workers(self) -> None:
+        policy = Policy(max_workers=3, max_threads=2, max_coroutines=5)
+        assert [places(Room(policy, lane)) for lane in Lane] == [6, 15]
+
+    def test_full_it_says_which_limit(self) -> None:
+        room = Room(Policy(max_workers=1, max_threads=1), Lane.SYNC)
+        room.take()
+        with pytest.raises(SchedulerFullError, match="max_workers=1, max_threads=1"):
+            room.take()
+
+    def test_without_a_limit_it_is_never_full(self) -> None:
+        room = Room(Policy(max_workers=1), Lane.SYNC)
+        for _ in range(1000):
+            room.take()
+
+    def test_the_error_crosses_to_another_process(self) -> None:
+        error = pickle.loads(pickle.dumps(SchedulerFullError("full")))
+        assert isinstance(error, SchedulerFullError) and str(error) == "full"
+
+
+class TestPlaceInTheRoom:
+    def room(self) -> Room:
+        return Room(Policy(max_workers=1, max_threads=1), Lane.SYNC)
+
+    def test_a_launch_takes_one_and_the_calls_end_gives_it_back(self) -> None:
+        room = self.room()
+        task, _, _, _ = handle(room=room)
+        task.launch()
+        with pytest.raises(SchedulerFullError):
+            handle(room=room)[0].launch()
+        task.settle(1, None)
+        task.settle(2, None)  # once: a later outcome is dropped
+        assert places(room) == 1
+
+    def test_it_is_free_as_the_end_is_told(self) -> None:
+        """What a Pool launches from there finds it."""
+        room = self.room()
+        task, _, on_end, _ = handle(room=room)
+        on_end.side_effect = lambda _: room.take()
+        task.launch()
+        task.settle(1, None)
+        assert on_end.called
+
+    def test_one_never_submitted_leaves_it_as_it_was(self) -> None:
+        room = self.room()
+        handle(room=room, stop_set=True)[0].launch()
+        gone, events, _, _ = handle(room=room)
+        events.send.side_effect = ChanClosedError()
+        gone.launch()
+        assert places(room) == 1
+
+    def test_a_kill_that_ended_the_task_as_it_launched_frees_it(self) -> None:
+        room = self.room()
+        task, _, _, _ = handle(room=room)
+        task.settle(None, StoppedError("the task was stopped"))
+        task.launch()
+        assert places(room) == 1
 
 
 class TestStop:
@@ -158,7 +238,7 @@ class TestSettle:
     def test_it_lets_go_of_the_jobs_call(self) -> None:
         """Its bytes, and the channels in its arguments."""
         job = job_on(Chan(None))
-        shared = MagicMock(), MagicMock(), job, lambda: False
+        shared = MagicMock(), MagicMock(), job, None, lambda: False
         task = _JobTask(*shared, MagicMock(), 42, StopSignal())
         task.settle(1, None)
         assert job.call == (b"", ()) and task.result == 1

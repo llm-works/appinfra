@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import math
 import threading
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -24,12 +25,12 @@ from ..core.ends import _noop
 from ..core.kind import TaskKind
 from ..core.sent import InScope
 from ..core.task import _Task
-from ..errors import StoppedError
-from .policy import Lane
+from ..errors import SchedulerFullError, StoppedError
+from .policy import _LIMITS, Lane, Policy
 from .worker import _NO_CALL
 
 # Events of a job's handle to the scheduler's serving task
-SUBMIT = "submit"  # (SUBMIT, job): queue it
+SUBMIT = "submit"  # (SUBMIT, job): give it to a worker
 # (STOP, job id, TOLD_CANCEL or TOLD_KILL, the cancel: _Task.cancel_to_send())
 STOP = "stop"
 
@@ -43,9 +44,39 @@ STOPS = (asyncio.CancelledError, StoppedError)
 # What a job ends with, or spawn() raises, once the scheduler has stopped
 STOPPED = "the scheduler is stopped"
 
-# Guards a handle's settle(), which the serving task and a kill may race:
-# taken for a moment, never across a call
+# Guards a handle's settle(), which the serving task and a kill may race, and
+# what it reads: taken for a moment, never across a call
 _SETTLING = threading.Lock()
+
+
+class Room:
+    """The places a Scheduler has for one lane's tasks: its policy's limit in
+    each of max_workers workers. A task holds one from its launch until its
+    call has ended, a lost one's too. From any thread."""
+
+    __slots__ = ("_lock", "_left", "_full")
+
+    def __init__(self, policy: Policy, lane: Lane) -> None:
+        limit, workers = policy._limit(lane), policy.max_workers
+        self._lock = threading.Lock()  # as _SETTLING: never across a call
+        self._left: float = math.inf if limit is None else limit * workers
+        self._full = (
+            f"the scheduler is full: max_workers={workers}, {_LIMITS[lane]}={limit}"
+        )
+
+    def take(self) -> None:
+        """Take a place; SchedulerFullError if none is left."""
+        with self._lock:
+            left = self._left
+            if left:
+                self._left = left - 1
+        if not left:
+            raise SchedulerFullError(self._full)
+
+    def give_back(self) -> None:
+        """A place taken is free again."""
+        with self._lock:
+            self._left += 1
 
 
 class Settles(Protocol):
@@ -68,7 +99,7 @@ class Settles(Protocol):
 
 
 class _Job:
-    """A job, from spawn() to its outcome: its worker once placed."""
+    """A job, from spawn() to its outcome: its worker once given to one."""
 
     __slots__ = (
         "id",
@@ -78,11 +109,11 @@ class _Job:
         "isolated",
         "lg_suffix",
         "name",
-        "nested",
         "scope",
         "task_id",
         "handle",
         "worker",
+        "sent",
         "told",
     )
 
@@ -96,7 +127,6 @@ class _Job:
         isolated: bool,
         lg_suffix: str | None,
         name: str | None,
-        nested: bool,
         scope: InScope | None,
     ) -> None:
         self.id = jid  # the scheduler's own: its Task's is task_id
@@ -106,21 +136,21 @@ class _Job:
         self.isolated = isolated  # on a worker of its own, started for it
         self.lg_suffix = lg_suffix  # spawn()'s derive_lg
         self.name = name  # spawn()'s, its call's in the worker too
-        self.nested = nested  # spawned by another job, or in a process one started
         self.scope = scope  # its Task's, if in one
         # Its Task's handle and id, set as the handle is made: what ends with
         # the job's outcome, and what the scheduler logs it by
         self.handle: Settles | None = None
         self.task_id: int | None = None
         self.worker: int | None = None
+        self.sent = False  # to that worker, once it is ready
         # What its worker was told last: nothing, TOLD_CANCEL or TOLD_KILL,
         # each sent once
         self.told = 0
 
     def handed_to(self, handle: Settles) -> _Job:
-        """A copy whose outcome goes to *handle*, not yet placed or told."""
+        """A copy whose outcome goes to *handle*: of a job no worker has yet."""
         job = copy.copy(self)
-        job.handle, job.worker, job.told = handle, None, 0
+        job.handle = handle
         return job
 
 
@@ -130,6 +160,8 @@ class _JobTask(_Task):
     __slots__ = (
         "_events",
         "_job",
+        "_room",
+        "_has_place",
         "_sched_stopped",
         "_done",
         "_sent",
@@ -151,18 +183,22 @@ class _JobTask(_Task):
         lg: Logger,
         events: Chan[Any],
         job: _Job,
+        room: Room | None,
         sched_stopped: Callable[[], bool],
         on_end: Callable[[_Task], None],
         task_id: int,
         stop: StopSignal,
     ) -> None:
         """The handle of *job*, not yet submitted on *events*; see _Task.
+        *room*: what its launch takes a place in, None for an ISOLATED one.
         *sched_stopped*: whether its scheduler was told to stop, or failed."""
         super().__init__(lg, on_end, task_id, job.name, _noop, (), stop)
         # Its function's, in its worker, on one of its own (isolated) too
         self.kind = TaskKind.LOOP if job.coroutine else TaskKind.THREAD
         self._events = events
         self._job = job
+        self._room = room
+        self._has_place = False  # in it; under _SETTLING
         self._sched_stopped = sched_stopped
         job.handle, job.task_id = self, task_id
         self._done = threading.Event()  # set once the handle has ended
@@ -170,14 +206,26 @@ class _JobTask(_Task):
         self._settled = False  # under _SETTLING: settle() has begun
 
     def launch(self) -> None:
-        """Submit the job, unless its stop is set or the scheduler gone.
-        Under the runtime's lock, or outside it as discard(): nothing here
-        ends the task."""
+        """Submit the job, unless its stop is set or the scheduler gone;
+        SchedulerFullError if there is no room for it. Under the runtime's
+        lock, or outside it as discard(): nothing here ends the task."""
         if not self.stop.is_set():
+            if self._room is not None:
+                self._take_place(self._room)
             with contextlib.suppress(ClosedError):
                 self._events.send((SUBMIT, self._job), timeout=0)
                 return
         self.post(self._never_ran)
+
+    def _take_place(self, room: Room) -> None:
+        """Take a place in *room*, for settle() to give back: at once if a
+        kill has settled the handle meanwhile."""
+        room.take()
+        with _SETTLING:
+            settled = self._settled
+            self._has_place = not settled
+        if settled:
+            room.give_back()
 
     def cancel(self) -> None:
         """Set the stop, and have the serving task stop the job."""
@@ -230,13 +278,21 @@ class _JobTask(_Task):
             if self._settled:
                 return
             self._settled = True
+            has_place = self._has_place
+        # Before the end is told: a task a Pool launches for it finds the place
+        if has_place and self._room is not None:
+            self._room.give_back()
         # Its worker ran a copy: a Task kept holds none of the job's inputs
         self._job.call = _NO_CALL
         self.result = result
         if error is not None:
             self._raised(error)
+        self._end()
+
+    def _end(self) -> None:
+        """_Task._end(): also of one that was refused a place as launched."""
         try:
-            self._end()
+            super()._end()
         finally:  # ended even if reporting the end raises
             self._done.set()
 

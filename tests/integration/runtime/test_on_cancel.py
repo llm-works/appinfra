@@ -46,6 +46,7 @@ from appinfra.runtime.core.runtime import _Mirror
 from tests.helpers.lg import quiet_lg
 from tests.helpers.reach import a_chain, seconds
 from tests.helpers.runtime import local_config
+from tests.helpers.scheduler import HeldWorkers
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 10.0
@@ -60,7 +61,7 @@ Said = Chan[str]
 
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
-    policy = SchedulerPolicy(min_workers=2, max_workers=3, sync_slots=1)
+    policy = SchedulerPolicy(min_workers=2, max_workers=3)
     config = local_config(stop_timeout=DUE, kill_timeout=KILL)
     with Runtime(
         quiet_lg(),
@@ -176,10 +177,10 @@ def test_one_held_runs_and_spawns_until_it_is_told(
 
 
 @contextlib.contextmanager
-def one_worker(slots: int) -> Iterator[Runtime]:
-    """A runtime whose jobs all run in one worker, *slots* at a time: an owner
-    is then in the process that runs what it holds."""
-    policy = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=slots)
+def one_worker() -> Iterator[Runtime]:
+    """A runtime whose jobs all run in one worker: an owner is then in the
+    process that runs what it holds."""
+    policy = SchedulerPolicy(min_workers=1, max_workers=1)
     config = local_config(stop_timeout=DUE, kill_timeout=KILL)
     jobs = functools.partial(Scheduler, policy=policy, kind=TaskKind.PROCESS)
     with Runtime(quiet_lg(), config, spawner=jobs) as runtime:
@@ -189,7 +190,7 @@ def one_worker(slots: int) -> Iterator[Runtime]:
 def test_one_held_in_its_owners_worker_runs_until_it_is_told() -> None:
     """That process has both its handle and its run, each a task there."""
     said, asks, go = Said(None), Chan[str](None), Chan[None](None)
-    with one_worker(slots=4) as rt:
+    with one_worker() as rt:
         task = rt.spawn(owns, said, asks, go, SCHED, LOCAL, target=SCHED)
         take(said, 4)
         rt.cancel(LONG)
@@ -201,12 +202,13 @@ def test_one_held_in_its_owners_worker_runs_until_it_is_told() -> None:
         assert task.wait(DUE) is True
 
 
-def holds_one_queued(said: Said, go: Chan[None]) -> bool:
-    """Hold two tasks where one can run: tell the first, at *go* the second."""
+def holds_one_starting(said: Said, go: Chan[None]) -> bool:
+    """Hold two tasks, the second's worker not ready: tell the first, at *go*
+    the second."""
     scope = Ordered(this_task())
-    first, second = (
-        scope.spawn(waits, said, name, target=SCHED) for name in ("first", "second")
-    )
+    first = scope.spawn(waits, said, "first", target=SCHED)
+    first.wait_accepted(DUE)  # its worker is the one let go
+    second = scope.spawn(waits, said, "second", target=SCHED)
     scope.order = {first: [], second: []}
     said.send("owner runs", timeout=DUE)
     cancel = scope.cancels.recv(DUE)
@@ -217,13 +219,22 @@ def holds_one_queued(said: Said, go: Chan[None]) -> bool:
 
 
 def test_one_held_still_starts_after_the_cancel() -> None:
-    """Queued as it came: held, it is a task like any other until told."""
-    said, go = Said(None), Chan[None](None)
-    with one_worker(slots=1) as rt:  # the owner gives its back as it waits
-        task = rt.spawn(holds_one_queued, said, go, target=SCHED)
+    """Its worker was not ready as that came: held, it is a task like any other
+    until told."""
+    said, go, starts = Said(None), Chan[None](None), Chan[None](None)
+    policy = SchedulerPolicy(max_workers=2)
+    jobs = functools.partial(
+        HeldWorkers, policy=policy, gate=starts, kind=TaskKind.PROCESS
+    )
+    config = local_config(stop_timeout=DUE, kill_timeout=KILL)
+    with Runtime(quiet_lg(), config, spawner=jobs) as rt:
+        starts.send(None)
+        task = rt.spawn(holds_one_starting, said, go, target=LOCAL)
         assert take(said, 2) == ["first runs", "owner runs"]
         rt.cancel(LONG)
-        assert [said.recv(DUE) for _ in range(2)] == ["first stopped", "second runs"]
+        assert said.recv(DUE) == "first stopped"
+        starts.send(None)
+        assert said.recv(DUE) == "second runs"
         go.send(None, timeout=DUE)
         assert take(said, 1) == ["second stopped"]
         assert task.wait(DUE) is True

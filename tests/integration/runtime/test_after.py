@@ -50,7 +50,7 @@ def rt() -> Iterator[Runtime]:
 
 
 def one_worker(rt: Runtime) -> Scheduler:
-    """The runtime's spawner: one process worker, one sync slot."""
+    """The runtime's spawner: one process worker."""
     return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
 
 
@@ -276,16 +276,15 @@ class TestAcrossProcesses:
         call = (gates_in_its_own_process, 5, Target.LOCAL)
         assert rt.spawn(*call, target=Target.ISOLATED).wait(DUE) == 10
 
-    def test_a_pending_sched_task_holds_no_worker(self, sched_rt: Runtime) -> None:
-        # One worker with one sync slot: a gated task holding it would keep
-        # the plain one from running
+    def test_a_pending_sched_task_holds_no_place(self, rt: Runtime) -> None:
+        # Room for one task: a gated one holding it would refuse the plain one
         go: Promise[None] = Promise()
-        after = After(sched_rt, go)
-        gated = [after.spawn(double, n, target=Target.SCHED) for n in range(3)]
-        assert sched_rt.spawn(double, 7, target=Target.SCHED).wait(DUE) == 14
-        assert all(task.state is TaskState.PENDING for task in gated)
+        sched = Scheduler(rt, SchedulerPolicy(max_workers=1, max_threads=1))
+        gated = After(sched, go).spawn(double, 3)
+        assert sched.spawn(double, 7).wait(DUE) == 14
+        assert gated.state is TaskState.PENDING
         go.settle(None)
-        assert [task.wait(DUE) for task in gated] == [0, 2, 4]
+        assert gated.wait(DUE) == 6
 
     def test_a_job_gates_a_sched_task_on_its_own_promise(
         self, sched_rt: Runtime

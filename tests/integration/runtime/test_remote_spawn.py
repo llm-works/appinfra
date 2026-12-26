@@ -52,8 +52,8 @@ from tests.helpers.runtime import local_config
 DUE = 30.0
 
 
-# One worker, so that its pid is known; slots for the tasks a test runs at once
-ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1, sync_slots=8)
+# One worker, so that its pid is known
+ONE_WORKER = SchedulerPolicy(min_workers=1, max_workers=1)
 
 
 class Kept(logging.Handler):

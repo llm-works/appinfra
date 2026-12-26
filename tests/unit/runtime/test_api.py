@@ -59,6 +59,7 @@ def test_the_runtime_exports_its_api() -> None:
         "RuntimeFailedError",
         "Scheduler",
         "SchedulerConfig",
+        "SchedulerFullError",
         "SchedulerLane",
         "SchedulerLoad",
         "SchedulerPolicy",

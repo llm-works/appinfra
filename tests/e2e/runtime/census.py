@@ -187,17 +187,10 @@ def _workers(rt: Runtime) -> Scheduler:
 # What a kind begins with whose units run in, and are counted in, one worker
 _IN_WORKER = "worker-"
 
-# More slots of each kind than units, and the snapshot's own job: the worker
-# starts this many runners for async jobs, and then adds none
-_WORKER_SLOTS = 256
-
 
 def _one_worker(rt: Runtime) -> Scheduler:
     """The runtime's spawner: a Scheduler of one worker process."""
-    policy = SchedulerPolicy(
-        max_workers=1, sync_slots=_WORKER_SLOTS, async_slots=_WORKER_SLOTS
-    )
-    return Scheduler(rt, policy, kind=TaskKind.PROCESS)
+    return Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
 
 
 async def _counted() -> dict[str, Any]:

@@ -200,8 +200,8 @@ class TestWaitFor:
 
 class TestRunners:
     def test_one_is_added_only_when_none_is_left_to_take_a_job(self) -> None:
-        """Two runners, three jobs that run on: the second job takes the last
-        runner, so a third is added for the third job, and a fourth then."""
+        """One runner, three jobs that run on: each job takes the last runner,
+        so one more is added for the next."""
         taken: list[int] = []
 
         async def run() -> None:
@@ -217,7 +217,7 @@ class TestRunners:
                 await asyncio.Future()
 
             with patch.object(worker, "_run_job", runs_on):
-                runners.start(2)
+                runners.add()
                 for jid in range(3):
                     lane.put_nowait(jid)
                 for _ in range(1000):  # yields: the runners take the jobs

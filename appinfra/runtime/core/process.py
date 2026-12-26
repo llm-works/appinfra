@@ -130,7 +130,6 @@ class _ProcessTask(_Task):
         "_exited",
         "_settled",
         "_log_ended",
-        "nested",
     )
 
     kind = TaskKind.PROCESS
@@ -179,9 +178,8 @@ class _ProcessTask(_Task):
         self._crossing: Crossing | None = None
         self._told = False
         # rt-io's: the link ended; the child exited; reaped, outcome recorded; log
-        # read to the end; nested: a Scheduler's job asked for it, maybe indirectly
-        self._link_ended = self._exited = self._settled = False
-        self._log_ended = self.nested = False
+        # read to the end
+        self._link_ended = self._exited = self._settled = self._log_ended = False
 
     def launch(self) -> None:
         """Start the thread that starts the child."""

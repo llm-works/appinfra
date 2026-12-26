@@ -37,7 +37,7 @@ from ..errors import StoppedError, TaskLostError
 from ..scope import Scope
 from .dispatcher import Dispatcher
 from .job import STOPPED, SUBMIT, Settles, _Job
-from .policy import Lane, Load, Policy
+from .policy import Load, Policy
 
 # From the scheduler's process, on the caller's events Chan
 OUTCOME = "outcome"  # (OUTCOME, job id, result, error): the job ended
@@ -330,4 +330,4 @@ def _accept(handles: dict[int, Settles], jid: int) -> None:
 
 
 def _no_load() -> Load:
-    return Load(time.monotonic(), dict.fromkeys(Lane, 0), (), 0)
+    return Load(time.monotonic(), ())

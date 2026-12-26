@@ -344,24 +344,14 @@ Where it runs, a service adds this to what its runtime runs (see the runtime's
 [What runs](runtime.md#what-runs)), and no more: an `AsyncService` one coroutine, its
 lifecycle's, besides its own, and no thread; a `Service` one thread, and three coroutines on the
 event loop, which call its steps and wait for them. A `Scheduler`'s worker adds coroutines of its
-own for each service it runs, which start it and wait for its end: two more for an `AsyncService`,
-whose slot stops waiting for a task meanwhile, six for a `Service`, and no thread. The manager is
-one thread, whatever the number of its services.
+own for each service it runs, which start it and wait for its end: six, and no thread. The manager
+is one thread, whatever the number of its services.
 
-On `Scheduler` workers a service holds one of its worker's slots for as long as it runs, as any
-task does (see the runtime's [Policy](runtime.md#policy)): a `Service` a sync slot, an
-`AsyncService` an async slot. With the default policy a worker has one sync slot and 100 async
-ones, and there is a worker per core but one. A service spawned while no worker has a free slot
-of its kind waits for one, pending, and starts as one frees: it is not refused. A service
-idling in `run()` frees its slot only as it ends, so on a 32-core machine the 32nd `Service`
-waits until one of the first 31 ends, and the 3,101st `AsyncService` likewise.
-
-Where many services run at once:
-- **`AsyncService`**: a hundred to a worker, not one
-- **More sync slots**: a `SchedulerPolicy(sync_slots=N)` for the runtime's `Scheduler`; the
-  services then share their worker's cores
-- **`Target.LOCAL`**: each `Service` on a thread of its own in the caller's process, with no
-  slot to wait for
+On `Scheduler` workers each service gets a worker of its own while fewer than one per core but one
+run; past that, services share workers. By default a worker runs any number of them. With the
+runtime's [policy](runtime.md#policy) set to limit that, a `Service` counts toward `max_threads`
+and an `AsyncService` toward `max_coroutines`, from its launch until it has ended, idle or not. A
+service launched past the limit, a restart included, ends with `SchedulerFullError`.
 
 ## Restarts
 

@@ -387,14 +387,13 @@ def _disturb(rng: random.Random, sched: Scheduler, roots: list[Task]) -> str:
     return how
 
 
-def _every_slot_free(sched: Scheduler) -> bool:
-    """Whether the scheduler's workers come to hold no task, nor a slot."""
+def _every_worker_idle(sched: Scheduler) -> bool:
+    """Whether the scheduler's workers come to have no task left."""
     deadline = time.monotonic() + _DUE_PROCESSES
     while True:
-        load = sched.load()
-        held = [n for w in load.workers for n in w.running.values()]
-        idle = all(w.idle_since is not None for w in load.workers if w.ready)
-        if idle and not any(held) and not any(load.queued.values()):
+        workers = sched.load().workers
+        idle = all(w.idle_since is not None for w in workers if w.ready)
+        if idle and not any(w.busy for w in workers):
             return True
         if time.monotonic() > deadline:
             return False
@@ -402,7 +401,7 @@ def _every_slot_free(sched: Scheduler) -> bool:
 
 
 class Nested(_Stress):
-    """Trees of tasks on a Scheduler with few slots, each task waiting for
+    """Trees of tasks on a Scheduler of few workers, each task waiting for
     those it spawned: some left alone, some disturbed."""
 
     name = "nested"
@@ -410,12 +409,8 @@ class Nested(_Stress):
     rounds = 200
 
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
-        """Up to four trees; they all end, and leave every slot free."""
-        policy = SchedulerPolicy(
-            max_workers=rng.randint(1, 3),
-            sync_slots=rng.randint(1, 2),
-            async_slots=rng.randint(1, 2),
-        )
+        """Up to four trees; they all end, and leave every worker idle."""
+        policy = SchedulerPolicy(max_workers=rng.randint(1, 3))
         seeds = [rng.getrandbits(32) for _ in range(rng.randint(1, 4))]
         with _running(lg) as rt:
             sched = Scheduler(rt, policy, kind=rng.choice(list(TaskKind)))
@@ -427,7 +422,7 @@ class Nested(_Stress):
                 sizes = [root.wait(0) for root in roots]
                 if sizes != [_size(seed, _DEPTH) for seed in seeds]:
                     return f"{_UNEXPECTED} tasks are missing"
-            return how if _every_slot_free(sched) else f"{_STUCK}: a slot"
+            return how if _every_worker_idle(sched) else f"{_STUCK}: a worker"
 
 
 # -- pool: tasks of a Scope and a Pool that wait for tasks they spawn ----------
@@ -882,7 +877,7 @@ class Cross(_Stress):
         )
         dies_after = rng.randint(1, 6) if how == "child died" else 0
         done, ids = Chan[TaskDone](None), Chan[_Spawned](None)
-        policy = SchedulerPolicy(max_workers=1, sync_slots=2, async_slots=2)
+        policy = SchedulerPolicy(max_workers=1)
         spawner = functools.partial(Scheduler, policy=policy)
         with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
             scope = Scope(rt)
@@ -956,8 +951,7 @@ class Depends(_Stress):
     def round(self, lg: Logger, rng: random.Random, n: int) -> str:
         """_PAIRS pairs, each dependent spawned first, on SCHED or ISOLATED."""
         target = rng.choice((Target.SCHED, Target.ISOLATED))
-        # A sync slot for each service: each holds one as it runs
-        policy = SchedulerPolicy(max_workers=2, sync_slots=_PAIRS)
+        policy = SchedulerPolicy(max_workers=2)
         spawner = functools.partial(Scheduler, policy=policy)
         with _running(lg, _DUE_PROCESSES, spawner=spawner) as rt:
             config = ServicesConfig(target=target)

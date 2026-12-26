@@ -151,8 +151,8 @@ class TestEachKind:
     def test_an_argument_that_does_not_unpickle_fails_its_task(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
-        """What unpickling it raised is the task's error, and its slot is free."""
-        policy = SchedulerPolicy(max_workers=1, sync_slots=1)
+        """What unpickling it raised is the task's error, and its place is free."""
+        policy = SchedulerPolicy(max_workers=1, max_threads=1)
         sched = Scheduler(rt, policy, kind=kind)
         with pytest.raises(TypeError, match="code"):
             sched.spawn(takes, UnrebuiltError("m", 1)).wait(DUE)
@@ -163,7 +163,7 @@ class TestEachKind:
     ) -> None:
         """Its policy fails while a task that ignores its stop runs: as the
         task that failed ends, spawn() raises, though it has not ended yet."""
-        policy = FailsPlacingBesideABusyOne(max_workers=1, sync_slots=2)
+        policy = FailsPlacingBesideABusyOne(max_workers=1)
         sched = Scheduler(rt, policy, kind=kind)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)
@@ -181,9 +181,9 @@ class TestEachKind:
     def test_failed_its_tasks_end_as_cancelled(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
-        """TaskDone.cancelled is set for the one waiting, which fails with the
+        """TaskDone.cancelled is set for the one not placed, which fails with the
         policy's error, and for the one running, which returns all the same."""
-        policy = FailsPlacingBesideABusyOne(max_workers=1, sync_slots=2)
+        policy = FailsPlacingBesideABusyOne(max_workers=1)
         sched = Scheduler(rt, policy, kind=kind)
         report, gate = Chan[int](None), Chan[None](0)
         ran, waited = Chan[TaskDone](1), Chan[TaskDone](1)
@@ -201,8 +201,8 @@ class TestEachKind:
     def test_a_jobs_own_spawn_is_a_job_of_the_scheduler(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
-        """The one worker runs its sub-job too, in the slot the parent gives
-        back as it waits; the main process would run a task of the runtime's."""
+        """The one worker runs its sub-job too, beside the parent that waits;
+        the main process would run a task of the runtime's."""
         sched = one_worker(rt, kind)
         parent, sub = sched.spawn(spawns, Target.SCHED).wait(DUE)
         assert parent == sub
@@ -356,7 +356,7 @@ class TestOnAThread:
                     raise ValueError("drain failed")
                 super()._on(event)
 
-        policy = SchedulerPolicy(max_workers=1, sync_slots=2)
+        policy = SchedulerPolicy(max_workers=1)
         sched = dispatched_by(FailsDraining)(rt, policy, kind=TaskKind.THREAD)
         report: Chan[int] = Chan(None)
         never: Chan[None] = Chan(0)
@@ -512,7 +512,7 @@ class TestInAProcess:
         """A job's outcome waits behind a held SUBMIT as the process is killed:
         the job ends with it, and only the job never handed over as stopped."""
         held_in = HeldStandIn(monkeypatch)
-        policy = SchedulerPolicy(max_workers=1, sync_slots=2)
+        policy = SchedulerPolicy(max_workers=1)
         sched = Scheduler(rt, policy, kind=TaskKind.PROCESS)
         report: Chan[int] = Chan(None)
         gate: Chan[None] = Chan(0)

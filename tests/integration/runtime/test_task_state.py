@@ -25,6 +25,7 @@ from appinfra.runtime import (
 )
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
+from tests.helpers.scheduler import HeldWorkers
 from tests.helpers.wait import wait_until
 
 # Seconds a wait may take at most: the failure path
@@ -39,6 +40,12 @@ def rt() -> Iterator[Runtime]:
     runtime.start()
     yield runtime
     runtime.cancel(DUE).join()
+
+
+def held_worker(rt: Runtime, starts: Chan[None]) -> Scheduler:
+    """A Scheduler in its own process, its one worker ready at a value on *starts*."""
+    policy = SchedulerPolicy(max_workers=1)
+    return HeldWorkers(rt, policy, starts, TaskKind.PROCESS)
 
 
 # -- what the tasks call: module level, so a child imports them ----------------
@@ -122,35 +129,27 @@ class TestState:
             gate.send(None)
 
     def test_a_job_no_worker_has_is_pending(self, rt: Runtime) -> None:
-        gate: Chan[None] = Chan(None)
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
-        first = sched.spawn(held, gate)
-        first.wait_accepted(DUE)
-        second = sched.spawn(held, gate)
-        assert second.state is TaskState.PENDING
+        """Nor one given to a worker that is still starting."""
+        starts, gate = Chan[None](None), Chan[None](None)
+        sched = held_worker(rt, starts)
+        job = sched.spawn(held, gate)
+        assert job.state is TaskState.PENDING
+        starts.send(None)
+        job.wait_accepted(DUE)
+        assert job.state is not TaskState.PENDING
         gate.send(None)
-        second.wait_accepted(DUE)
-        assert second.state is not TaskState.PENDING
-        gate.send(None)
-        assert first.wait(DUE) == second.wait(DUE) == 7
+        assert job.wait(DUE) == 7
 
 
 def test_a_job_its_scheduler_fails_as_it_ends_has_failed(rt: Runtime) -> None:
     """Its own stop did not end it: a StoppedError, read as a failure."""
-    gate: Chan[None] = Chan(None)
-    sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=TaskKind.PROCESS)
-    first = sched.spawn(held, gate)
-    first.wait_accepted(DUE)
-    queued = sched.spawn(held, gate)
+    sched = held_worker(rt, Chan(None))  # which never gets ready
+    job = sched.spawn(held, Chan[None](None))
     sched.cancel()
-    try:
-        assert queued.join(DUE)
-        with pytest.raises(StoppedError):
-            queued.wait(0)
-        assert queued.state is TaskState.FAILED
-    finally:
-        gate.send(None)
-    assert first.join(DUE)
+    assert job.join(DUE)
+    with pytest.raises(StoppedError):
+        job.wait(0)
+    assert job.state is TaskState.FAILED
 
 
 def test_a_handle_not_told_the_outcome_reads_ended(rt: Runtime) -> None:

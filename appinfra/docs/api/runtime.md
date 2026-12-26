@@ -673,8 +673,8 @@ async def run_hooks(hooks: list[Callable[[Any], Any]], item: Any) -> Any:
   installs them, need it
 - a call made while the task's own thread is busy, or by a task spawned in the child, runs on
   another of the call threads
-- on a `Scheduler`, a plain call holds no slot of its own: an async function that does its work in
-  plain calls is marked `@sync_lane` to hold a sync slot
+- on a `Scheduler`, a plain call counts toward no limit: an async function that does its work in
+  plain calls is marked `@sync_lane` to count toward `max_threads`
 - an async generator function raises `TypeError`
 
 ### Promise
@@ -771,7 +771,7 @@ A cancel made while the handle is `alive()` counts; one of a task that has ended
 crosses with the end, made in one process while the other's word that the task ended is on its way,
 may count only in the process it was made in: the `TaskDone` of the two then differ, and a `done`
 Chan gets that of the process that sends the end. A lost task's is always `True`, and so is that of
-one its `Scheduler` still has, waiting for a worker or running, as the `Scheduler` stops or fails.
+one its `Scheduler` still has, its worker starting or running it, as the `Scheduler` stops or fails.
 
 The ending task never waits for room: an end that finds the channel full is sent from the loop once
 there is room, and an end on a closed channel is dropped. `join()` waits for the ends still
@@ -941,7 +941,7 @@ runtime:
 | `kill_timeout` | `1s` | how long a task has to end after its hard stop, before it is [lost](#the-task-handle); `0` loses it at once. A thread is lost at once whatever it is. It comes on top of a stop's timeout |
 | `default_target` | `sched` from `Factory`, `local` in `Config` | where a task spawned with no target runs, in every process of the runtime: `local`, `sched` or `isolated`, a [`Target`](#spawning)'s value. `sched` needs [a spawner of its own](#the-runtimes-spawner), which a runtime from `Factory` has |
 | `scheduler.kind` | `loop` | what the runtime's scheduler's own task runs as: `loop`, `thread` or `process` (see [Scheduler](#scheduler)) |
-| `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `sync_slots`, `async_slots`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float`, `float \| None` or `Optional[float]` in seconds or a duration |
+| `scheduler.<field>` | the policy's | a field of the scheduler's [policy](#policy): `max_workers`, `min_workers`, `max_threads`, `max_coroutines`, `idle_timeout`, `ready_timeout`, and a subclass's own, which may not be named `kind`; one annotated `float`, `float \| None` or `Optional[float]` in seconds or a duration |
 | `pool.limit` | none | the slots of `Factory.pool()`'s Pool; an entry without it has no pool |
 | `inbox.max_unread` | `16777216` | bytes of one request's answer that the caller of `Factory.inbox()`'s Inbox may leave unread before the next value finds no room; `null` for no limit |
 | `inbox.max_pending` | `100` | requests each client may have unanswered at once |
@@ -1121,33 +1121,13 @@ child's link: the task is told to stop, and fails in the parent with `ProcessExi
 
 A wait in a task is the task's own: the runtime ends it at its `timeout`, at the `stop=` given,
 or when what it waits for happens. Two tasks can still wait for each other, as in any concurrent
-program. One case comes with what bounds how many tasks run: a task that holds a slot and waits
-for another that needs one. Once every slot is held by such a task, none frees.
+program. One case comes with a `Pool`, which makes tasks wait: tasks that spawn into the pool they
+run in, and wait for what they spawned, need a limit above the number that can wait at once, or a
+pool of their own for the tasks they spawn. What they spawned stays pending for good otherwise.
+What a task spawns through `this_task()` takes no slot, whatever its `scope=`: only a spawn on the
+pool does.
 
-- **`Pool`**: tasks that spawn into the pool they run in, and wait for what they spawned, need a
-  limit above the number that can wait at once, or a pool of their own for the tasks they spawn.
-  What they spawned stays pending for good otherwise. What a task spawns through `this_task()`
-  takes no slot, whatever its `scope=`: only a spawn on the pool does
-- **`Scheduler`**: a task that waits for a task it spawned there
-  [gives its slot back](#scheduler) meanwhile, so nested tasks need no slots to spare. Three waits,
-  of which the first two keep the slot, need more slots than there are tasks in them at once:
-  - a wait for a task spawned elsewhere, as by a `recv()` of what it is to send, while no task
-    it spawned there is running: with one running, that wait gives the slot back too. A task
-    spawned by a spawned task counts as elsewhere once the one between has ended, unless it is in
-    a [`Scope`](#scope) that the waiting task made
-  - a wait the runtime does not see, for any task: on a lock or a `threading.Event`, or in a loop
-    that polls, by a Chan's `recv()` with a `timeout` of 10 ms or less too
-  - a wait for a spawned task that itself waits for one that may not take a slot given back, for
-    as long as that one is queued
-
-```python
-sub = this_task().spawn(work, target=Target.SCHED)
-while sub.alive():  # keeps the slot: work() may never get one
-    time.sleep(0.1)
-
-while not sub.join(timeout=0.1):  # gives it back
-    ...
-```
+A `Scheduler` makes no task wait for another to end: one past [its limits](#policy) fails instead.
 
 ## Channels
 
@@ -1870,7 +1850,7 @@ mixin's included, is abstract, or declares `__slots__`, whose fields would have 
   process does: those spawned in it there, with any target, and what they spawn, in whichever
   process they run. The main process tells the scope's process of each task spawned in another
   one, before it is launched; as above, its outcome is not told. All of them are cancelled once
-  the scope's process ends. A job in its scope's `join()` gives its slot back for them
+  the scope's process ends
 - the tasks of one scope may be spawned through a `Pool`, and one pool may bound the tasks of
   several scopes. A task past the limit is in its scope as it is spawned, pending; a cancel
   reaches it with the rest, the latest first, and it ends without waiting for a slot, whoever
@@ -1945,8 +1925,8 @@ pages = [task.wait(timeout=30.0) for task in tasks]
 - the pending tasks are held in memory, as many as are spawned: nothing slows the caller. For
   backpressure, wait for each task's slot before spawning the next, `task.wait_accepted()`, or
   `await task.accepted` in a coroutine: the caller then runs at most one task ahead of the limit.
-  A pool's limit bounds anything only below what its spawner runs at once: a `Scheduler` with
-  fewer slots accepts fewer
+- a pool in front of a `Scheduler` with [limits](#policy) has a `limit` no higher than theirs,
+  `max_workers` times the limit in each: a task launched past those ends with `SchedulerFullError`
 - the function may be a plain one, a coroutine function, or run in a process of its own,
   whatever the spawner takes
 - a task holds its slot until it has ended, however it ends. The slot comes back as the runtime
@@ -2003,7 +1983,7 @@ coordinates: the home of every Chan its workers use and every child's link go th
 work holding its GIL would slow every worker down.
 
 ```python
-from appinfra.runtime import Runtime, Scheduler, SchedulerPolicy
+from appinfra.runtime import Pool, Runtime, Scheduler, SchedulerPolicy
 
 
 def render(path: str) -> int:  # module level: a worker imports it
@@ -2013,9 +1993,11 @@ def render(path: str) -> int:  # module level: a worker imports it
 if __name__ == "__main__":
     with Runtime(lg) as rt:
         # The default policy: a worker per core but one
-        sched = Scheduler(rt, SchedulerPolicy())
-        # Those past the workers' slots wait their turn
-        tasks = [sched.spawn(render, path) for path in paths]
+        policy = SchedulerPolicy()
+        sched = Scheduler(rt, policy)
+        # One frame per worker at a time: the pool makes the others wait
+        pool = Pool(sched, limit=policy.max_workers)
+        tasks = [pool.spawn(render, path) for path in paths]
         frames = [t.wait() for t in tasks]
 ```
 
@@ -2030,62 +2012,50 @@ spawns what is given no target on it, as `rt.spawner`.
   `derive_lg` is `<runtime>/worker-<id>/<derive_lg>`, below the worker that runs it. As any
   task, it is a peer of the task that spawned it and runs on past it; one spawned with
   `scope=Scope(this_task())` stops with the task that owns the scope. Its `cancel()` ends
-  the `Task` at once if no worker has it yet (queued, or `Target.ISOLATED` with its worker still
-  starting): its function never runs. Otherwise it tells the worker to stop the call, and the
-  `Task` ends once the call has, with what the function did: its result, its error, or
-  `StoppedError` if its stop ended it. A `cancel()` ends no call by force, a `Target.ISOLATED`
-  one included; `kill()`, below, does
-- a task with no free slot in any worker waits in its lane's queue, and `spawn()` never does.
-  The oldest goes first, but a slot given back goes to the oldest of those that may take one,
-  below. What bounds how many run is the workers' slots (see [Policy](#policy)), and nothing
-  bounds how many wait. Each holds its function and arguments in memory until it ends. A caller
-  that is to slow down to the workers' pace calls [`wait_accepted()`](#the-task-handle) on each
-  task before it spawns the next
+  the `Task` at once if its worker is still starting: its function never runs. Otherwise it tells
+  the worker to stop the call, and the `Task` ends once the call has, with what the function did:
+  its result, its error, or `StoppedError` if its stop ended it. A `cancel()` ends no call by
+  force, a `Target.ISOLATED` one included; `kill()`, below, does
+- no task waits for another to end: each goes to a worker as it is spawned. One given to a worker
+  that is still starting runs once that is ready, and fails with what ended the worker if it never
+  is
+- the policy's `max_threads` and `max_coroutines` limit how many tasks each worker runs at once
+  (see [Policy](#policy)); unset, there is no limit. Once every worker is at its limit, `spawn()`
+  raises `SchedulerFullError`, until a task ends. A task launched after its `spawn()` has returned
+  ends with that error instead: one a `Pool` or an `After` held back, one spawned in a worker or
+  another process, a service restarted. A [lost](#the-task-handle) task counts until its call has
+  ended, or its worker
+- tasks that are to wait for room are spawned through a [`Pool`](#pool) in front:
+  `Pool(sched, limit=N)`, with N no higher than the scheduler's own limit
 - a known limit: the scheduler's tasks, their stops and outcomes, and its workers' reports reach
   its own task on unbounded channels, sent without waiting ([`post()`](#channels-across-processes)).
   Nothing slows their senders to its pace: a scheduler that falls behind, its process or its loop
   busy, holds the backlog in memory, with no bound
 - in a worker, `this_task().spawn()` with `Target.SCHED` or `Target.ISOLATED` spawns on the
-  same scheduler. A `SCHED` task takes a slot, or waits for one, as any. An `ISOLATED` task is
-  given a worker of its own and takes no slot. The `Task` returned in the worker is waited for,
-  cancelled and killed as any. `Target.LOCAL` runs the new task in the same worker, and no
-  target is the runtime's `default_target`. The main process is told of each `LOCAL` task, as of
-  one in a [`Scope`](#scope), at the same cost: `rt.cancel()` reaches it as any other, and
-  `rt.join()` waits for it, also once the task that spawned it has ended. A runtime with
+  same scheduler. A `SCHED` task counts toward the limits, as any, beside the task that spawned it.
+  An `ISOLATED` task is given a worker of its own and counts toward none. The `Task` returned in the
+  worker is waited for, cancelled and killed as any. `Target.LOCAL` runs the new task in the same
+  worker, and no target is the runtime's `default_target`. The main process is told of each `LOCAL`
+  task, as of one in a [`Scope`](#scope), at the same cost: `rt.cancel()` reaches it as any other,
+  and `rt.join()` waits for it, also once the task that spawned it has ended. A runtime with
   [a spawner of its own](#the-runtimes-spawner) places a `SCHED` task as its own; the runtime
   spawns an `ISOLATED` one
-- a task gives its slot back while it waits and such a task it spawned has not ended: in
-  `wait()`, `await`, a Chan's `recv()` or any other wait of the runtime, its own or that of a
-  `LOCAL` task it spawned, even while the task itself computes. A wait on a Chan counts once it has
-  lasted 10 ms: in a worker, each `send()` and `recv()` on a Chan of another process waits for its
-  answer, most often for less, and longer while that process is busy. Tasks that spawn tasks and
-  wait for them so need only one slot, however deep they nest. A wait by other means
-  (`time.sleep()`, a lock, a request over the network) keeps the slot. The task resumes at once as
-  its wait ends, with no wait for a slot: a worker may then run more tasks than it has slots, and
-  is given none until it does not. What other tasks spawn in a [`Scope`](#scope) the task made
-  counts as what it spawned, and in another process with any target, `LOCAL` too
-- two plain functions can therefore run at once in one worker, even with `sync_slots=1`: what they
-  share there, such as a module's globals or a library that is not thread-safe, needs a lock
-- only a task spawned in a worker, or in the process of an `ISOLATED` task spawned there or by
-  one such task in turn, however deep, takes a slot given back. Nothing bounds how many of these
-  wait at once. Of the others, a worker never has more than it has slots, the ones that wait
-  included. Each waiting task still holds its memory, and a plain function its thread
+- plain functions run at once in one worker, each on a thread of its own, unless `max_threads=1`:
+  what they share there, such as a module's globals or a library that is not thread-safe, needs a
+  lock
 - `target=Target.ISOLATED` gives the task a worker process of its own, as `Runtime.spawn()`
-  does: started for it at once, outside `max_workers`, given no other task, and retired as the
-  task ends. Its death fails that task alone. The policy sees it in `load()` as a worker with
-  `dedicated` set and no free slot
+  does: started for it at once, outside `max_workers` and the limits, given no other task, and
+  retired as the task ends. Its death fails that task alone. The policy sees it in `load()` as a
+  worker with `dedicated` set
 - in its worker, the function runs as a task on the worker's runtime, with the name given to
   `spawn()`: a plain function on a thread there, a coroutine function on its loop. Its error
   comes back with the worker's traceback as a note
-- a worker that dies fails the tasks it was running with `ProcessExitError`; the policy starts
-  another as tasks need one
+- a worker that dies fails the tasks it has with `ProcessExitError`; the policy starts another as
+  tasks need one
 - a worker not ready within the policy's `ready_timeout` (60 s) is killed, as the scheduler
-  serves or as it stops, with `WorkerNotReadyError` as what ended it: a `Target.ISOLATED`
-  task's own worker fails that task with it. While no shared worker is ready (one a task can be
-  placed on), its end counts as one before it was ready, and the scheduler fails with it as the
-  last of the workers that keep ending before they are ready (below). Beside a ready shared
-  worker, it is replaced while a task waits for a worker, and no task is held back for the
-  replacement, which may hang too
+  serves or as it stops, and the tasks it was given fail with `WorkerNotReadyError`. While no
+  shared worker is ready (one a task can be placed on), its end counts as one before it was ready:
+  after three in a row the scheduler fails with what ended the last (below)
 - a `Scheduler` is a `Task`: `sched.cancel()` stops it, any worker still starting killed at once,
   and `sched.wait()` returns once every worker has ended, as does `await sched`. Failed, it raises
   once they have the error its tasks end with: a policy's own error, or, for workers that keep
@@ -2096,8 +2066,8 @@ spawns what is given no target on it, as `rt.spawner`.
   of that `Scope`, which stops and waits for it as for any of its tasks. The scope is one of
   the same runtime: any other raises `RuntimeError`, as at a spawn. Once
   stopped, `spawn()` raises `NotRunningError`, with what the scheduler failed with as its cause,
-  and its workers are told to stop. A task no
-  worker has yet fails with `StoppedError`: its function never runs. A running one is told to
+  and its workers are told to stop. A task whose worker is not ready yet fails with
+  `StoppedError`: its function never runs. A running one is told to
   stop by its worker: a coroutine function is cancelled unless it is `@uninterrupted`, a plain
   function sees its stop set. Its `Task` ends once its function has, with what the function did
   after being told: its result, its error, or `StoppedError` if the stop ended it. A stop ends
@@ -2116,17 +2086,14 @@ spawns what is given no target on it, as `rt.spawner`.
   If the process ends on its own, the same follows, the tasks left ending with its error
 - `kill()` on a `Task` of the scheduler hard-stops that one call in its worker, as it does a task
   of its kind: an interruption for a coroutine function; a plain function is told. A
-  `Target.ISOLATED` task has its worker killed. A task no worker has yet ends at once. The
-  `Task` ends once the function has
+  `Target.ISOLATED` task has its worker killed. A task whose worker is not ready yet ends at once.
+  The `Task` ends once the function has
 - a task still running `kill_timeout` after its kill is [lost](#the-task-handle): its `Task` ends
   with a `TaskLostError`, and a `task lost in its worker` warning is logged with its `task_id`
-  and `worker`. It keeps its slot, and its worker takes no more tasks: it ends the other tasks
-  it has, and is killed once the lost ones are all it still runs, at once if there is no other.
-  A `done` channel then hears how the call ended after all: with its function's outcome, or
-  with its worker
-- `load()` is a `SchedulerLoad` snapshot: the tasks queued per lane, each worker's load, and
-  `late`, the shared workers killed in a row for their ready deadline (0 again once one gets
-  ready)
+  and `worker`. Its worker takes no more tasks: it ends the other tasks it has, and is killed once
+  the lost ones are all it still runs, at once if there is no other. A `done` channel then hears
+  how the call ended after all: with its function's outcome, or with its worker
+- `load()` is a `SchedulerLoad` snapshot: each worker's load, and when it was taken
 
 A function spawned on a scheduler is pickled to its worker by name: it is defined at module
 level. The function and its arguments are pickled once, by `spawn()`, which raises `TypeError` for
@@ -2148,38 +2115,45 @@ scheduler's. `SchedulerPolicy` decides, by default:
 | Method | Default answer |
 |--------|----------------|
 | `lane(fn)` | `SchedulerLane.ASYNC` for a coroutine function not marked `@sync_lane`, else `SYNC` |
-| `slots()` | per worker: `sync_slots` (1) sync tasks, which hold a core; `async_slots` (100) async tasks, which yield while they wait |
-| `place(lane, load)` | the least busy ready worker with a free slot in the lane; of equals the one with the fewest tasks that wait, then the oldest. `None`, keeping the task queued, while no slot is free, or while that worker runs a task and a worker starting is left for this one: the sync lane is placed first, so its queued tasks take the starting workers before an async task does. No task waits for a starting worker while `load.late` |
-| `start(load)` | up to `min_workers` (0: none before a task comes), then a worker for each task queued that no idle or starting worker will take, sync or async, up to `max_workers` (every core but one): past that, tasks share workers |
+| `place(lane, load)` | `None`, a new worker, while fewer than `max_workers` run (every core but one) and each has a task; else the least busy worker with room, of equals a ready one before one starting, then the oldest |
+| `start(load)` | the workers `min_workers` still asks for (0: none before a task comes), besides those `place()` starts |
 | `retire(load)` | workers idle for `idle_timeout` (30 s) beyond `min_workers`, the newest first |
 | `next_check(load)` | seconds until `retire()` may answer otherwise with no task coming or ending, 0 once one is due; `None` while no idle worker is beyond `min_workers`. The scheduler waits 1 ms at least, whatever a policy answers |
 
+Two limits hold in each worker, whatever `place()` answers:
+
+| Limit | Tasks one worker runs at once |
+|-------|-------------------------------|
+| `max_threads` | sync tasks, each of which holds a thread |
+| `max_coroutines` | async tasks, which share the worker's loop |
+
+Either is `None` unless set: no limit. With `max_threads=100`, one worker takes 100 sync tasks and
+16 workers take 1,600; `spawn()` of the next raises `SchedulerFullError`.
+`has_room(worker, lane)` tells whether a worker is below its limit.
+
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
-is the scheduler's to start and retire, and the default answers leave it out. A worker's load
-counts the slots its tasks hold: a task that gave its slot back is in `waiting`, in neither
-`running` nor `busy`, and its worker is not idle. In the load `place()` is given for a task
-that may not [take a slot given back](#scheduler), `running` is at least the worker's tasks of that
-kind, those that wait included. A policy that keeps tasks queued until none waits deadlocks: the
-one that waits may wait for one it keeps.
+is the scheduler's to start and retire, and the default answers leave it out. In a worker's load,
+`running` counts the tasks it has per lane, those it is given while it starts included, and `busy`
+all of them.
 
 A task may wait for its worker's process to start. A coroutine that computes holds its worker's
 loop, so a worker each is what spreads async tasks over the cores; one that mostly waits gains
 nothing from a process of its own. Measured on 32 cores, 0.5 s per task, with one worker up as
 by default:
 
-| Tasks | Load | Packed in a worker's async slots | A worker each, then shared |
-|-------|------|----------------------------------|-----------------------------|
-| 10 | async, computes | 5.00 s, 1 process | 0.52 s, 10 processes |
-| 100 | async, computes | 50.0 s, 1 process | 2.09 s, 31 processes |
-| 100 | async, waits | 0.51 s, 1 process | 0.58 s, 31 processes |
-| 100 | sync, computes | 2.07 s, 31 processes | 2.07 s, 31 processes |
+| Tasks | Load | All on one worker | A worker each, then shared |
+|-------|------|-------------------|-----------------------------|
+| 10 | async, computes | 5.01 s, 1 process | 0.52 s, 10 processes |
+| 100 | async, computes | 50.0 s, 1 process | 2.06 s, 31 processes |
+| 100 | async, waits | 0.51 s, 1 process | 0.55 s, 31 processes |
+| 100 | sync, computes | 49.8 s, 1 process | 2.24 s, 31 processes |
 
 A load of async tasks that only wait runs best on a policy of its own with `max_workers=1`.
 
 `@sync_lane` marks an async function whose work is done in plain calls, through
-[`this_task().call()`](#calling-either-kind): its task takes the sync lane and holds a sync slot
-for its whole run, so such tasks spread over the workers as plain functions do. Its plain calls
-run within that slot, on one thread the task holds while it runs, on any runtime. The mark
+[`this_task().call()`](#calling-either-kind): its task takes the sync lane, counting toward
+`max_threads` for its whole run. Its plain calls run on one thread the task holds while it runs,
+on any runtime. The mark
 belongs to the function, as `@uninterrupted`'s does: a callable made from it is not marked. For
 any other than an async function it raises `TypeError`.
 
@@ -2196,11 +2170,11 @@ given, at once, on the scheduler's own task: on the runtime's loop thread, with
 policy in the scheduler's process. `lane()` runs as the task is spawned, in the main process: on
 the spawning thread, or on the I/O thread for a task a worker or a process task's child asks for.
 With `kind=TaskKind.PROCESS` that is the main process's own policy, which the scheduler's copy
-does not update. In each dispatch the scheduler asks `start()` first, then `place()` for each
-queued task, the sync lane before the async one: the load `place()` is given shows the workers
-just started. A worker a policy retires gets no more tasks, drains what it has, and exits. A
-`place()` that names a worker without a free slot is a policy's error: the scheduler fails with
-it, as with any error its policy raises, and so do its tasks.
+does not update. The scheduler asks `place()` once for each task, as that comes, and `start()` as
+its load changes. A worker a policy retires gets no more tasks, drains what it has, and exits. A
+`place()` that names a worker without room, or answers `None` with `max_workers` running, is a
+policy's error: the scheduler fails with it, as with any error its policy raises, and so do its
+tasks.
 
 A known limit: `place()` is given the task's lane and the load, never the task. A policy cannot
 place by a task's function or its arguments, to keep the tasks of one key on one worker, say.
@@ -2210,15 +2184,12 @@ The one choice a spawn has is `target=Target.ISOLATED`, a worker of its own.
 from appinfra.runtime import SchedulerLane, SchedulerLoad, SchedulerPolicy
 
 
-class OneWorker(SchedulerPolicy):
-    """Every task on one worker, however busy."""
+class FillFirst(SchedulerPolicy):
+    """A new worker only once every other is at its limit."""
 
     def place(self, lane: SchedulerLane, load: SchedulerLoad) -> int | None:
-        ready = [w.id for w in load.shared if w.free(lane) > 0]
-        return min(ready, default=None)
-
-    def start(self, load: SchedulerLoad) -> int:
-        return 0 if load.shared else 1
+        room = [w.id for w in load.shared if self.has_room(w, lane)]
+        return min(room, default=None)
 ```
 
 ### The runtime's spawner
@@ -2276,7 +2247,7 @@ process, a process task's child and a worker of any scheduler:
 ### Logging
 
 The scheduler logs under its runtime's logger: its decisions on `<runtime>/sched` at trace level
-(each task queued, placed and ended, by its `task_id`, the id of its `Task`; each worker started,
+(each task submitted, placed and ended, by its `task_id`, the id of its `Task`; each worker started,
 ready, retired and ended), each worker and the tasks it runs on `<runtime>/worker-<id>`; a task
 spawned with `derive_lg="fetch"` on `<runtime>/worker-<id>/fetch`. A runtime from `Factory` logs
 as `runtime`, or `runtime/<name>` for a runtime other than the default: an app's `--log-topic`
@@ -2303,11 +2274,12 @@ turns on the scheduler's decisions alone.
 | `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an `After` |
 | `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
 | `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
-| `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` a sync slot |
+| `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` counts toward `max_threads` |
 | `loop_closing()` | true on a runtime's event loop once it is closing and cancelling the tasks left on it: a task cancelled then calls nothing it would wait for, as the loop's last wait has no bound |
 | `Promise` | a value settled one time and waited for by any number of callers, in any process |
 | `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
 | `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
+| `SchedulerFullError` | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later |
 | `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
 | `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
 | `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
@@ -2326,7 +2298,7 @@ turns on the scheduler's decisions alone.
 | `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest pending: `spawn` |
 | `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
 | `Scheduler` | tasks in worker processes: `spawn`, `load` |
-| `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `slots`, `place`, `start`, `retire`, `next_check` |
+| `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `has_room`, `place`, `start`, `retire`, `next_check` |
 
 ## Known Issues
 

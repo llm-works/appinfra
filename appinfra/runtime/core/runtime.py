@@ -339,29 +339,21 @@ class Runtime(_Runtime):
         not None."""
         on = self._places(process.binding(), target)
         scope = self._scope_asked(process, asker, process.binding(), view)
-        nested = self._is_nested(process)
 
         def spawn(_: str | None) -> Task:
             # Not a default of *scope*'s: the child gave it its scopes' name
             by = on if scope is None else scope
-            call = (by, fn, args, name, done, target, derive_lg, task_id)
-            if _is_scheduler(on):
-                return on._spawn_for(*call, nested=nested)
-            return on._spawn_for(*call)
+            return on._spawn_for(by, fn, args, name, done, target, derive_lg, task_id)
 
         if scope is None:
-            task = spawn(name)
-        else:
-            assert task_id is not None  # a child's request has one
-            placed = _task_target(target, self._config.default_target)
-            kind = kind_for(placed, _makes_coroutine(fn))
-            hold = functools.partial(scope._hold, spawn, name)
-            task = self._hold_telling(
-                process, scope, hold, task_id=task_id, asker=asker, name=name, kind=kind
-            )
-        if isinstance(task._t, _ProcessTask):
-            task._t.nested = nested  # its child's asks come on rt-io: after this
-        return task
+            return spawn(name)
+        assert task_id is not None  # a child's request has one
+        placed = _task_target(target, self._config.default_target)
+        kind = kind_for(placed, _makes_coroutine(fn))
+        hold = functools.partial(scope._hold, spawn, name)
+        return self._hold_telling(
+            process, scope, hold, task_id=task_id, asker=asker, name=name, kind=kind
+        )
 
     @on_io
     def _hold_telling(
@@ -394,14 +386,6 @@ class Runtime(_Runtime):
             raise
         adding.follow(task)
         return task
-
-    def _is_nested(self, process: _ProcessTask) -> bool:
-        """True if *process*'s child asks for one of a Scheduler's jobs, for
-        another of its own: itself, or through a process task the job spawned."""
-        if self._spawner is None:
-            return _is_scheduler(process.binding())
-        # With a spawner of the runtime's, that one's jobs alone
-        return process.nested or process.binding() is self._spawner
 
     def _places(self, starter: Binding | None, target: Target | None) -> SpawnsFor:
         """What spawns a task with *target* that a child asks for whose process

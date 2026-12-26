@@ -21,8 +21,8 @@ from .worker import CLOSE, JOB, Control, Job
 
 # Shared workers in a row that end before they are ready, none ready between,
 # at which the scheduler stops: whatever kills them is not going away, and the
-# jobs waiting would wait for good while one worker after another starts. A
-# dedicated worker is not counted: its death fails its own job, none waits on it
+# policy's min_workers would be started again and again. A dedicated worker is
+# not counted: its death fails its own job
 _UNSTARTED_LIMIT = 3
 
 
@@ -53,81 +53,50 @@ class _Worker:
         task: Task,
         async_lane: Chan[Job],
         control: Chan[Control],
-        slots: dict[Lane, int],
         dedicated_job: _Job | None,
     ) -> None:
         self.id = wid
         self.task = task
         self.async_lane = async_lane
         self.control = control
-        self.slots = slots
         # The target=Target.ISOLATED job it was started for, which alone runs on it
         self.dedicated_job = dedicated_job
-        self.running = dict.fromkeys(Lane, 0)  # the slots taken
-        self.lent = dict.fromkeys(Lane, 0)  # those given back by jobs that wait
-        # Its jobs that are not nested, those that wait included
-        self.outside = dict.fromkeys(Lane, 0)
-        self.jobs: set[int] = set()
-        # Those of its jobs that wait as WAITS (worker.py) says: they take no slot
-        self.waiting: set[int] = set()
-        # Those of its jobs that were lost and run on: they keep their slots
-        self.lost: set[int] = set()
+        self.running = dict.fromkeys(Lane, 0)  # how many jobs it has
+        self.jobs: set[int] = set()  # sent to it, or once it is ready
+        self.lost: set[int] = set()  # those that were lost and run on
         self.ready = False
         self.retiring = False
         self.idle_since: float | None = None
         self.started_at = _now()  # its ready deadline counts from here
         self.late_error: WorkerNotReadyError | None = None  # once killed as late
 
-    def load(self, *, lent: bool = True) -> WorkerLoad:
-        """Its load; unless *lent*, a slot given back by a job that is not
-        nested counts as taken, so that those never outnumber the slots."""
-        running = dict(self.running)
-        if not lent:
-            running = {n: max(taken, self.outside[n]) for n, taken in running.items()}
+    def load(self) -> WorkerLoad:
+        """It, as a Load shows it."""
         return WorkerLoad(
             self.id,
             self.ready,
-            dict(self.slots),
-            running,
-            dict(self.lent),
+            dict(self.running),
             self.idle_since,
             dedicated=self.dedicated_job is not None,
         )
 
     def send(self, lane: Lane, job: Job) -> None:
         """Hand *job* over without waiting: a sync one on the control Chan,
-        an async one on the lane. Only the lane is bounded by the worker's
-        slots: the sync slots are the Board's to check (Board._placed())."""
+        an async one on the lane."""
         if lane is Lane.SYNC:
             self.control.send((JOB, job), timeout=0)
         else:
             self.async_lane.send(job, timeout=0)
 
     def take(self, job: _Job) -> None:
-        """*job* takes a slot: it was sent, or waits no longer."""
-        if job.id in self.waiting:
-            self.waiting.discard(job.id)
-            self.lent[job.lane] -= 1
-        elif job.id not in self.jobs:
-            self.jobs.add(job.id)
-            self.outside[job.lane] += not job.nested
+        """*job* is given to it."""
+        self.jobs.add(job.id)
         self.running[job.lane] += 1
         self.idle_since = None
 
-    def lend(self, job: _Job) -> None:
-        """*job*, which waits, needs no slot for now."""
-        self.waiting.add(job.id)
-        self.lent[job.lane] += 1
-        self.running[job.lane] -= 1
-
     def release(self, job: _Job) -> None:
-        """*job* has ended: its slot is free, if it had not given it back."""
-        if job.id in self.waiting:
-            self.waiting.discard(job.id)
-            self.lent[job.lane] -= 1
-        else:
-            self.running[job.lane] -= 1
-        self.outside[job.lane] -= not job.nested
+        """*job* has ended, or is not sent to it after all."""
+        self.running[job.lane] -= 1
         self.jobs.discard(job.id)
         self.lost.discard(job.id)
         if not self.jobs:
@@ -167,26 +136,20 @@ class Fleet:
         self.workers: dict[int, _Worker] = {}
         self._by_task: dict[int, int] = {}  # a worker's task id: its worker id
         self._unstarted = 0  # workers in a row that ended before ready
-        self.late_in_a_row = 0  # shared workers killed as late: Load.late
 
     @staticmethod
     def now() -> float:
         """The time on the fleet's clock."""
         return _now()
 
-    def start(self, dedicated_job: _Job | None = None) -> None:
-        """Start a worker with the policy's slots, or one slot for *dedicated_job*."""
+    def start(self, dedicated_job: _Job | None = None) -> _Worker:
+        """Start a worker, for *dedicated_job* alone if not None."""
         wid = next(self._ids)
-        if dedicated_job is None:
-            slots = self._policy.slots()
-        else:
-            slots = {lane: int(lane == dedicated_job.lane) for lane in Lane}
-        async_lane: Chan[Job] = Chan(slots[Lane.ASYNC])
+        async_lane: Chan[Job] = Chan(None)
         control: Chan[Control] = Chan(None)
-        task = self._spawn(wid, async_lane, control, slots[Lane.ASYNC])
-        self.workers[wid] = _Worker(
-            wid, task, async_lane, control, slots, dedicated_job
-        )
+        task = self._spawn(wid, async_lane, control)
+        w = _Worker(wid, task, async_lane, control, dedicated_job)
+        self.workers[wid] = w
         self._by_task[task.id] = wid
         self._lg.trace(
             "worker started",
@@ -198,19 +161,14 @@ class Fleet:
                 else dedicated_job.task_id,
             },
         )
+        return w
 
-    def _spawn(
-        self,
-        wid: int,
-        async_lane: Chan[Job],
-        control: Chan[Control],
-        async_slots: int,
-    ) -> Task:
+    def _spawn(self, wid: int, async_lane: Chan[Job], control: Chan[Control]) -> Task:
         """Spawn worker *wid*'s process task on the scheduler's runtime."""
         # The scheduler is its spawner: what a job there spawns with a target
         # other than LOCAL is a job of the scheduler. Only jobs run there
         events = self._events
-        args = (wid, async_lane, control, events, async_slots)
+        args = (wid, async_lane, control, events)
         name, lg = f"{self._name}-worker-{wid}", f"worker-{wid}"
         try:
             return self._runtime._spawn_for(
@@ -225,10 +183,10 @@ class Fleet:
         w = self.workers.get(wid)
         if w is None or w.late_error is not None:
             return None
-        w.ready, w.idle_since = True, _now()
+        w.ready, w.idle_since = True, None if w.jobs else _now()
         self._lg.trace("worker ready", extra={"worker": w.id})
         if w.dedicated_job is None:
-            self._unstarted = self.late_in_a_row = 0
+            self._unstarted = 0
         return w
 
     def ended(self, end: TaskDone) -> _Worker | None:
@@ -238,13 +196,10 @@ class Fleet:
 
     def count_unready(self, w: _Worker, error: BaseException) -> None:
         """Count *w*, ended before it was ready, toward _UNSTARTED_LIMIT; a late
-        one only while no shared worker is ready, and toward Load.late."""
-        dedicated = w.dedicated_job is not None
-        if w.late_error is not None and not dedicated:
-            self.late_in_a_row += 1
+        one only while no shared worker is ready."""
         if w.late_error is not None and self.serving():
-            return  # slow to start, beside one that did: it is replaced
-        if not dedicated and not w.ready and not w.retiring:
+            return  # slow to start, beside one that did
+        if w.dedicated_job is None and not w.ready and not w.retiring:
             self._unstarted += 1
             if self._unstarted >= _UNSTARTED_LIMIT:
                 raise _WorkersNeverReadyError(error)
@@ -305,10 +260,11 @@ class Fleet:
             w.task.kill()
 
     def retire(self, load: Load) -> None:
-        """Close the shared workers the policy retires at *load*."""
+        """Close the shared workers the policy retires at *load*; not one with
+        jobs it is still to be sent, which would come after its close."""
         for wid in self._policy.retire(load):
             w = self.workers.get(wid)
-            if w is not None and w.dedicated_job is None:
+            if w is not None and w.dedicated_job is None and (w.ready or not w.jobs):
                 self.close(w)
 
     def close(self, w: _Worker) -> None:

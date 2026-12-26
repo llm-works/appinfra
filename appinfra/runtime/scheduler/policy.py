@@ -3,7 +3,7 @@
 
 """A Scheduler's decisions: which lane a task takes, which worker it goes to,
 when workers start and when they retire. Each reads a Load, a snapshot of the
-queues and the workers; subclass Policy to change any of them."""
+workers; subclass Policy to change any of them."""
 
 from __future__ import annotations
 
@@ -26,16 +26,20 @@ F = TypeVar("F", bound=Callable[..., Coroutine[Any, Any, Any]])
 
 
 class Lane(enum.Enum):
-    """The queue a task waits in, and the kind of slot it takes in a worker."""
+    """What a task runs as in its worker, and which limit it counts toward."""
 
     SYNC = "sync"  # a plain function: holds a thread, and a core while it computes
     ASYNC = "async"  # a coroutine function: yields while it waits
 
 
+# The field of a Policy that limits each lane's tasks in one worker
+_LIMITS = {Lane.SYNC: "max_threads", Lane.ASYNC: "max_coroutines"}
+
+
 def sync_lane(fn: F) -> F:
     """Mark the async function *fn* as sync work: its task holds one thread
     for its sync calls while it runs, and on a Scheduler takes the sync lane,
-    holding a sync slot for its whole run.
+    counting toward max_threads for its whole run.
 
     For an async function that does its work in sync calls, through
     ``this_task().call()``. *fn* is returned as it is; a callable made from it
@@ -55,45 +59,27 @@ class WorkerLoad:
     """One worker process, as a Load shows it."""
 
     id: int
-    ready: bool  # its process has started and takes tasks
-    slots: Mapping[Lane, int]  # tasks it runs at once, per lane
-    # Tasks that hold a slot now, per lane: each it runs, but for one that waits
-    # for a task it spawned, or one in a Scope it made. More than *slots* when
-    # such a wait has just ended
+    ready: bool  # its process has started and runs tasks
+    # The tasks it has, per lane: those it gets once it is ready included
     running: Mapping[Lane, int]
-    # Tasks that wait so, their slots given back, per lane. In the load place()
-    # is given for a task that may not take a slot given back, *running* is at
-    # least the tasks of that kind, these included
-    waiting: Mapping[Lane, int]
-    # When it last ran no task; None while it runs one, or has one that waits
-    idle_since: float | None
+    idle_since: float | None  # when it last had no task; None while it has one
     # Started for one spawn(target=Target.ISOLATED) task, which alone runs on it: outside
     # max_workers, never placed on, retired as its task ends
     dedicated: bool = False
 
-    def free(self, lane: Lane) -> int:
-        """Free *lane* slots now: 0 until ready, and always 0 if dedicated."""
-        if not self.ready or self.dedicated:
-            return 0
-        return max(0, self.slots[lane] - self.running[lane])
-
     @property
     def busy(self) -> int:
-        """Tasks that hold a slot now, every lane together."""
+        """The tasks it has, every lane together."""
         return sum(self.running.values())
 
 
 @dataclass(frozen=True)
 class Load:
-    """The scheduler at one moment: the tasks waiting, per lane, and the live
-    workers, ready or starting; retiring workers are left out."""
+    """The scheduler at one moment: its live workers, ready or starting;
+    retiring workers, and one killed as not ready in time, are left out."""
 
     now: float  # time.monotonic()
-    queued: Mapping[Lane, int]
     workers: tuple[WorkerLoad, ...]
-    # Shared workers killed in a row for their ready deadline: 0 again once
-    # one gets ready. While it is not, a worker starting may hang too
-    late: int
 
     @property
     def starting(self) -> int:
@@ -104,12 +90,6 @@ class Load:
     def shared(self) -> tuple[WorkerLoad, ...]:
         """The workers tasks are placed on: every one but the dedicated."""
         return tuple(w for w in self.workers if not w.dedicated)
-
-
-def _before(lane: Lane, other: Lane) -> bool:
-    """True if *lane* comes before *other* in Lane's order."""
-    order = list(Lane)
-    return order.index(lane) < order.index(other)
 
 
 def _cores_but_one() -> int:
@@ -126,22 +106,21 @@ class Policy:
     """The default decisions; subclass to change any.
 
     Each task, sync or async, gets a worker of its own while fewer than
-    *max_workers* run; past that, tasks share, the least busy worker with a
-    free slot first. *min_workers* always run; a worker idle for
-    *idle_timeout* seconds beyond those retires; one not ready within
-    *ready_timeout* seconds is killed; while no shared worker is ready, as one
-    that ended before it was ready.
+    *max_workers* run; past that, tasks share, the least busy worker with
+    room first. A worker has at most *max_threads* sync tasks and
+    *max_coroutines* async ones at once, None being no limit.
+    *min_workers* always run; a worker idle for *idle_timeout* seconds beyond
+    those retires; one not ready within *ready_timeout* seconds is killed;
+    while no shared worker is ready, as one that ended before it was ready.
     Either timeout may be ``float("inf")``: never.
-    A sync task takes one of *sync_slots* per worker, an async task one of
-    *async_slots*.
     The counts are of the shared workers: a spawn(target=Target.ISOLATED)
     task's worker is outside them. The methods must answer at once, without blocking.
     """
 
     max_workers: int = field(default_factory=_cores_but_one)
     min_workers: int = 0
-    sync_slots: int = 1
-    async_slots: int = 100
+    max_threads: int | None = None
+    max_coroutines: int | None = None
     idle_timeout: float = 30.0
     ready_timeout: float = 60.0  # for a worker that hangs, not heavy imports
 
@@ -154,8 +133,10 @@ class Policy:
                 f"min_workers must be 0 to max_workers ({self.max_workers}), "
                 f"not {self.min_workers}"
             )
-        if self.sync_slots < 1 or self.async_slots < 1:
-            raise ValueError("a worker has 1 slot or more per lane")
+        for lane in Lane:
+            limit = self._limit(lane)
+            if limit is not None and limit < 1:
+                raise ValueError(f"{_LIMITS[lane]} must be 1 or more, not {limit}")
         # Negated, so that NaN fails them too
         if not self.idle_timeout >= 0:
             raise ValueError(f"idle_timeout must not be negative: {self.idle_timeout}")
@@ -166,8 +147,10 @@ class Policy:
         """Raise TypeError for a count that is not an int, or a timeout that is
         not a number; a bool is neither."""
         # A float count passes the value checks and fails range() at dispatch
-        for name in ("max_workers", "min_workers", "sync_slots", "async_slots"):
+        for name in ("max_workers", "min_workers", *_LIMITS.values()):
             value = getattr(self, name)
+            if value is None and name in _LIMITS.values():
+                continue  # no limit
             if type(value) is not int:
                 raise TypeError(f"{name} must be an int, not {value!r}")
         for name in ("idle_timeout", "ready_timeout"):
@@ -183,39 +166,28 @@ class Policy:
             return Lane.ASYNC
         return Lane.SYNC
 
-    def slots(self) -> dict[Lane, int]:
-        """The slots each worker started from now on has, per lane."""
-        return {Lane.SYNC: self.sync_slots, Lane.ASYNC: self.async_slots}
+    def _limit(self, lane: Lane) -> int | None:
+        """The most *lane* tasks a worker has at once; None is no limit."""
+        return self.max_threads if lane is Lane.SYNC else self.max_coroutines
+
+    def has_room(self, w: WorkerLoad, lane: Lane) -> bool:
+        """Whether *w* may be given one more *lane* task."""
+        limit = self._limit(lane)
+        return limit is None or w.running[lane] < limit
 
     def place(self, lane: Lane, load: Load) -> int | None:
-        """The id of the worker the first task waiting in *lane* goes to, which
-        must have a free *lane* slot; None keeps the task waiting."""
-        free = [w for w in load.shared if w.free(lane) > 0]
-        if not free:
+        """The id of the worker a new *lane* task goes to, one of *load.shared*
+        with room for it, ready or starting; None starts a new one for it,
+        while fewer than *max_workers* run."""
+        room = [w for w in load.shared if self.has_room(w, lane)]
+        best = min(room, key=lambda w: (w.busy, not w.ready, w.id), default=None)
+        if best is None or best.busy and len(load.shared) < self.max_workers:
             return None
-        best = min(free, key=lambda w: (w.busy, sum(w.waiting.values()), w.id))
-        if best.busy and self._starting_for(lane, load):
-            return None  # not beside a running task: a worker is coming up for it
         return best.id
 
     def start(self, load: Load) -> int:
-        """How many workers to start now: one for each task waiting that no
-        idle or starting worker will take."""
-        shared = load.shared
-        live = len(shared)
-        spare = sum(1 for w in shared if not w.busy and not any(w.waiting.values()))
-        need = sum(load.queued.values()) - spare
-        return max(self.min_workers - live, min(self.max_workers - live, need), 0)
-
-    def _starting_for(self, lane: Lane, load: Load) -> bool:
-        """True if a worker starting now is left for the first task waiting
-        in *lane*, once the tasks of the lanes placed before it have theirs."""
-        if load.late:
-            return False  # starts hang: no task waits for one
-        starting = sum(1 for w in load.shared if not w.ready)
-        # The dispatcher places the lanes in Lane's order: the sync one first
-        ahead = sum(load.queued[each] for each in Lane if _before(each, lane))
-        return starting > ahead
+        """How many workers to start now, besides those place() starts."""
+        return max(0, self.min_workers - len(load.shared))
 
     def retire(self, load: Load) -> list[int]:
         """The ids of the workers to retire now; dedicated ones are ignored."""

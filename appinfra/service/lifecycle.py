@@ -46,7 +46,7 @@ async def run_on_sync_lane(
     service: Service, launch_id: int, ready: Handoff, inbox: Chan[Message]
 ) -> Any:
     """run(), for a sync service: its steps in one context, as one plain
-    function's; on a Scheduler, it holds a sync slot."""
+    function's; on a Scheduler, it counts toward max_threads."""
     context = contextvars.copy_context()
     # Entered by one step at a time: a call waits for its step to end, but on
     # the loop's closing, after which run() calls no step

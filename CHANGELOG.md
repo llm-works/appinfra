@@ -27,8 +27,8 @@ For API stability guarantees and deprecation policy, see
   the handle can `select()` its end with other waits, not only the spawner through `done=`.
 - `await this_task().call(fn, *args)`: calls a plain or an async function as part of the task, a
   plain one on a thread, so code that runs callables of either kind is written once.
-  `@sync_lane` marks an async function doing its work so: one thread for its calls, and a
-  `Scheduler` sync slot.
+  `@sync_lane` marks an async function doing its work so: one thread for its calls, and on a
+  `Scheduler` it counts toward `max_threads`.
 - `APPINFRA_DEV_CHECK_INLINE_FAILURES`: `make check.all` prints each failed check's cause below
   the summary, as `make check` does, for runs whose `.build/check/` logs are out of reach.
 - `appinfra.service`, rebuilt on `appinfra.runtime`: each service is a task (`ServiceTask`), run
@@ -120,10 +120,10 @@ For API stability guarantees and deprecation policy, see
   subclassing; no worker starts before a task comes, unless `min_workers` is set;
   `spawn(target=Target.ISOLATED)` gives a task a worker of its own, outside `max_workers`; a
   `SCHED` or `ISOLATED` spawn in a worker is the scheduler's too, unless the runtime has a
-  spawner of its own; a task with no free slot waits for one, and `spawn()` never does; a task
-  that waits for one it spawned gives its slot back meanwhile; itself a `Task`,
-  stopped by its `cancel()`, or with a `Scope` given as `scope=`, and on a thread or in a
-  process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
+  spawner of its own; the policy's `max_threads` and `max_coroutines` limit the tasks in each
+  worker, past which `spawn()` raises `SchedulerFullError`; a `Pool` in front makes tasks wait
+  instead; itself a `Task`, stopped by its `cancel()`, or with a `Scope` given as `scope=`, and
+  on a thread or in a process of its own with `kind=TaskKind.THREAD` or `TaskKind.PROCESS`; made by
   `Runtime(lg, spawner=...)`, it places every task spawned with `SCHED`, but one spawned on
   another `Scheduler`),
   `Target` (where `spawn()` runs a task: `LOCAL` in the caller's process, `SCHED` in a worker of

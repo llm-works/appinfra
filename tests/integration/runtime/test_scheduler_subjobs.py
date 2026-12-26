@@ -6,9 +6,8 @@ a job of the same Scheduler, placed on a worker."""
 
 from __future__ import annotations
 
-import contextlib
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -16,20 +15,17 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import (
     Chan,
-    ChanClosedError,
     Group,
     Runtime,
     Scheduler,
-    SchedulerLane,
+    SchedulerFullError,
     SchedulerPolicy,
-    StoppedError,
     Target,
     TaskKind,
     TaskLostError,
     this_task,
 )
 from tests.helpers.runtime import local_config
-from tests.helpers.wait import wait_until
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
 DUE = 30.0
@@ -118,31 +114,6 @@ def kills_its_sub_job(up: Chan[int]) -> str:
         return "lost"
 
 
-def told(up: Chan[str], go: Chan[None]) -> None:
-    """Report running, and return once *go* closes."""
-    up.send("running", timeout=DUE)
-    with contextlib.suppress(ChanClosedError):
-        go.recv(timeout=DUE)
-
-
-def waits_once_told(up: Chan[str], go: Chan[None]) -> None:
-    """Once told(), wait for a sub-job, which reports."""
-    told(up, go)
-    this_task().spawn(sends, up, "sub-job", target=Target.SCHED).wait(timeout=DUE)
-
-
-async def awaits_one_until_stopped(up: Chan[int]) -> None:
-    """Await a sub-job that reports, and runs until it is stopped."""
-    await this_task().spawn(until_stopped, up, target=Target.SCHED)
-
-
-async def holds(up: Chan[int], go: Chan[None]) -> None:
-    """Report, and hold an async slot until *go* closes."""
-    await up.asend(os.getpid(), timeout=DUE)
-    with contextlib.suppress(ChanClosedError):
-        await go.arecv(timeout=DUE)
-
-
 def chain(depth: int) -> int:
     """The length of a chain of *depth* sub-jobs, each waiting for the next."""
     if depth == 0:
@@ -205,13 +176,8 @@ def in_a_group(depth: int) -> int:
     return 1 + sum(group.wait(DUE))
 
 
-def until(happened: Callable[[], bool]) -> None:
-    """Return once *happened*(): nothing signals a change of load()."""
-    assert wait_until(happened, DUE)
-
-
-class TestEverySlotTaken:
-    """A job that waits for a task it spawned gives its slot back meanwhile."""
+class TestJobsThatWait:
+    """A job that waits for a task it spawned, on the same worker."""
 
     @pytest.mark.parametrize(
         "job",
@@ -229,78 +195,19 @@ class TestEverySlotTaken:
     def test_jobs_that_wait_for_their_sub_jobs_all_end(
         self, rt: Runtime, job: Any
     ) -> None:
-        """One worker, with one slot of each kind."""
-        sched = scheduler(rt, max_workers=1, sync_slots=1, async_slots=1)
+        sched = scheduler(rt, max_workers=1)
         assert sched.spawn(job, 4).wait(timeout=DUE) == 5
 
     @pytest.mark.parametrize("kind", list(TaskKind))
-    def test_jobs_that_hold_every_slot_wait_for_sub_jobs(
+    def test_a_sub_job_past_the_limit_ends_with_the_error(
         self, rt: Runtime, kind: TaskKind
     ) -> None:
-        """Two workers with one sync slot each, both held as the jobs spawn."""
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=2), kind=kind)
-        up: Chan[str] = Chan(None)
-        go: Chan[None] = Chan(0)
-        jobs = [sched.spawn(waits_once_told, up, go) for _ in range(2)]
-        assert [up.recv(timeout=DUE) for _ in jobs] == ["running", "running"]
-        go.close()
-        assert [up.recv(timeout=DUE) for _ in jobs] == ["sub-job", "sub-job"]
-        for job in jobs:
-            job.wait(timeout=DUE)
-
-    @pytest.mark.parametrize("kind", list(TaskKind))
-    def test_a_sub_job_goes_ahead_of_the_jobs_that_wait(
-        self, rt: Runtime, kind: TaskKind
-    ) -> None:
-        """Else every job waiting would start, and hold its thread, before a
-        sub-job did. To a scheduler in a process of its own the wait may be
-        told of before the sub-job is there."""
-        sched = Scheduler(rt, SchedulerPolicy(max_workers=1), kind=kind)
-        up: Chan[str] = Chan(None)
-        go: Chan[None] = Chan(0)
-        first = sched.spawn(waits_once_told, up, go)
-        assert up.recv(timeout=DUE) == "running"
-        second = sched.spawn(sends, up, "second")
-        until(lambda: sched.load().queued[SchedulerLane.SYNC] == 1)
-        go.close()
-        assert [up.recv(timeout=DUE) for _ in range(2)] == ["sub-job", "second"]
-        for job in (first, second):
-            job.wait(timeout=DUE)
-
-    def test_a_job_cancelled_as_it_waits_leaves_the_slots_counted(
-        self, rt: Runtime
-    ) -> None:
-        """The slot it gave back is neither lost nor given back again."""
-        sched = scheduler(rt, max_workers=1)
-        up: Chan[int] = Chan(None)
-        go: Chan[None] = Chan(0)
-
-        def running() -> int:
-            return sched.load().workers[0].running[SchedulerLane.ASYNC]
-
-        job = sched.spawn(awaits_one_until_stopped, up)
-        up.recv(timeout=DUE)
-        until(lambda: running() == 0)
-        job.cancel()
-        with pytest.raises(StoppedError):
-            job.wait(timeout=DUE)
-        holding = sched.spawn(holds, up, go)
-        up.recv(timeout=DUE)
-        until(lambda: running() == 1)
-        go.close()
-        holding.wait(timeout=DUE)
-        until(lambda: running() == 0)
-
-    def test_a_worker_whose_job_waits_is_not_idle(self, rt: Runtime) -> None:
-        """Its job runs on there: no policy is to take the worker for idle."""
-        sched = scheduler(rt, max_workers=1)
-        up: Chan[int] = Chan(None)
-        job = sched.spawn(awaits_one_until_stopped, up)
-        up.recv(timeout=DUE)
-        until(lambda: not sched.load().workers[0].running[SchedulerLane.ASYNC])
-        assert sched.load().workers[0].idle_since is None
-        job.cancel()
-        assert job.join(timeout=DUE)
+        """The job that spawned it has the one place, and counts as it waits."""
+        policy = SchedulerPolicy(max_workers=1, max_threads=1)
+        sched = Scheduler(rt, policy, kind=kind)
+        with pytest.raises(SchedulerFullError, match="max_threads=1"):
+            sched.spawn(chain, 1).wait(timeout=DUE)
+        assert sched.spawn(chain, 0).wait(timeout=DUE) == 1  # the place is free
 
 
 class TestASubJob:
@@ -318,8 +225,8 @@ class TestASubJob:
         assert len({os.getpid(), parent, sub}) == 3
 
     def test_counts_as_a_job_of_the_scheduler(self, rt: Runtime) -> None:
-        """It waits for a slot as any job: the one its parent gives back."""
-        sched = scheduler(rt, max_workers=1, sync_slots=1)
+        """It is placed as any job: here beside its parent."""
+        sched = scheduler(rt, max_workers=1, max_threads=2)
         parent, sub = sched.spawn(spawns, Target.SCHED).wait(timeout=DUE)
         assert parent == sub
 
