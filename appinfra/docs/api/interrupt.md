@@ -57,7 +57,7 @@ microseconds, so they are rare. They are also why a test that passes a thousand 
 
 | Scenario | What can happen | Why |
 |----------|-----------------|-----|
-| Python 3.14, a signal as the main thread enters a `with lock:`, e.g. in a loop that spawns tasks | The lock stays held, and the program hangs at its next use | [python/cpython#148874](https://github.com/python/cpython/issues/148874), fixed in 3.15; 3.14.10 still has it |
+| Python 3.14, a signal as the main thread enters a `with lock:`, e.g. in a loop that spawns tasks | The lock stays held, and the program hangs at its next use | [python/cpython#148874](https://github.com/python/cpython/issues/148874), fixed in 3.15; 3.14.11 still has it |
 | A signal as the main thread is inside `Condition` or `Event.set()`, on any version | The same | Both are Python code that takes a lock |
 | Two signals within milliseconds, as from a script | The second cuts off the cleanup the first began: a runtime's tasks run on until the program exits | A `with` block's exit can be interrupted too |
 | The same under `asyncio.run()` | The program hangs | asyncio's loop can lose the next step of a task, which then never ends |
@@ -90,6 +90,7 @@ microseconds, so they are rare. They are also why a test that passes a thousand 
 A test that provokes one of the cases above hangs now and then, whatever the code under test does:
 
 - To test a handler, call it, or use `signal.raise_signal()` in the test's own code.
-- To test how a program stops, run it as its own process, wait until it says that it is up, send one
-  signal, and wait for its end with a deadline.
+- To test how a program stops, run it as its own process and wait until it says that it is up. Give
+  its main thread a moment to reach its wait, 0.2 s, before each signal, and wait for the program's
+  end with a deadline.
 - Do not send signals at random moments, two at once, or while the main thread spawns tasks.

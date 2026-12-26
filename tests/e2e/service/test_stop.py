@@ -26,6 +26,10 @@ REPO = Path(__file__).resolve().parents[3]
 # it hangs
 DUE = 60.0
 
+# Seconds from a program's line to the signal it is sent: its main thread is then
+# in a wait, not on the way there, where a signal can hang it (docs/api/interrupt.md)
+SETTLE = 0.2
+
 SERVICES = ("web", "api", "indexer", "db")
 
 
@@ -85,11 +89,13 @@ class Program:
 
 def interrupt(program: Program) -> None:
     """Ctrl-C, as a terminal sends it: to the whole process group."""
+    time.sleep(SETTLE)
     os.killpg(program.process.pid, signal.SIGINT)
 
 
 def terminate(program: Program) -> None:
     """SIGTERM to the main process, as a container's stop or kill <pid>."""
+    time.sleep(SETTLE)
     program.process.send_signal(signal.SIGTERM)
 
 
