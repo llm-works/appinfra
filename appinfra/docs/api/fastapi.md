@@ -53,7 +53,6 @@ def main() -> None:
         .routes.with_route("/health", health)
         .done()
         .subprocess.with_ipc()
-        .with_auto_restart(True)
         .done()
         .build()
     )
@@ -103,6 +102,34 @@ class ServeTool(Tool):
             return 130
         return 0
 ```
+
+An app with a [runtime](app-builder.md#runtime-block) runs the server as one of its services
+instead, declared on the builder:
+
+```python
+def api(lg, config):
+    return (
+        ServerBuilder(lg, "api")
+        .with_port(config.server.port)
+        .routes.with_route("/items", items)
+        .done()
+        .build_service(depends_on=("store",))
+    )
+
+
+app = (
+    AppBuilder("myapp")
+    .runtime()
+    .with_service(Store())
+    .with_service(api)
+    .done()
+    .tools(WaitTool(), main="wait")  # run(): self.app.services.join()
+    .build()
+)
+```
+
+The app starts the server once `store` is ready, and stops it before `store`, on a Ctrl-C too. The
+tool only waits. `examples/13_runtime/fastapi_app.py` is a runnable one.
 
 ## ServerBuilder
 
@@ -185,14 +212,6 @@ server = (
     .with_ipc()
     # Run on the application's started Runtime (optional)
     .with_runtime(rt)
-    # Auto-restart on crash
-    .with_auto_restart(True)
-    .with_restart_delay(2.0)
-    .with_max_restarts(10)
-    # Seconds each run has to serve from its start, app build included, else
-    # it counts as a failure; a Lazy factory that never returns is bounded on
-    # the first run only, by start_subprocess()
-    .with_start_timeout(60.0)
     # Log isolation
     .with_log_file("/var/log/api.log")
     # IPC tuning
@@ -215,7 +234,7 @@ In subprocess mode the server runs uvicorn as a process task of an `appinfra.run
 (see [runtime](runtime.md#processes)), started with the runtime's start method.
 `start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
 process ends first, or `StartTimeoutError` (a `StartError` and a `TimeoutError`) if it does not
-bind in time. A run that fails is started again under the restart settings above; one
+bind in time. A run that fails is started again under the [restart settings](#restarts); one
 that ends cleanly is not. `stop(timeout)` calls off a restart not made yet, stops the task, and
 kills a process still running at the timeout. Without `with_runtime()`, `start_subprocess()`
 starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
@@ -246,6 +265,57 @@ socket's where the host resolves to several addresses, each bound on a port of i
 `server.pid`, `server.is_running`, and `server.process`, the run's `TaskProcess` (see
 [runtime](runtime.md)). A restart runs a new process, so read them when needed. An interrupt
 (SIGINT) reaching the server's process ends it cleanly, without a restart.
+
+### Restarts
+
+For a server in a subprocess, and for one run as a [service](#the-server-as-a-service):
+
+```python
+server = (
+    ServerBuilder(lg, "myapi")
+    .with_auto_restart(True)  # Restart a run that fails (the default)
+    .with_restart_delay(2.0)
+    .with_max_restarts(10)  # In a row; 0 = no limit
+    # Seconds each run has to serve from its start, app build included, else
+    # it counts as a failure; a Lazy factory that never returns is bounded on
+    # the first run only, by start_subprocess()
+    .with_start_timeout(60.0)
+    .subprocess.with_ipc()
+    .done()
+    .build()
+)
+```
+
+### The server as a service
+
+`build_service()` makes a service in place of a `Server`, for an app's `with_service()` or for
+`Services.spawn()` (see [service](service.md)). The `Services` starts, restarts and stops it as any
+other:
+
+```python
+api = (
+    ServerBuilder(lg, "api")
+    .with_port(8000)
+    .routes.with_route("/items", items)
+    .done()
+    .build_service(depends_on=("store",))
+)
+services.spawn(api)
+services.wait_ready("api", timeout=30.0)
+```
+
+- It has the builder's name, and is ready once it serves. `depends_on` names the services its
+  routes need: it starts once they are ready, and is stopped before them.
+- It runs on a thread of the program, so its routes share the program's objects. uvicorn's own log
+  lines, such as each request's, go to the console, not to the program's log handlers.
+- With `.subprocess.with_ipc()` it runs in a process of its own. The routes' requests come to
+  `api.inbox`, which outlives a restart. In an app, build it in the tool's `run()` then, and spawn
+  it on `self.app.services`: a function given to `with_service()` is called again for each restart,
+  and would make a new inbox.
+- A stop while it starts cancels the startup callbacks. Work one has put on a thread
+  (`asyncio.to_thread()`) cannot be cancelled: the stop waits for it, up to its timeout.
+- A configuration it cannot serve by raises `ConfigError` in `build_service()`.
+- It does not report its port, so it needs a fixed one: nothing tells which one port 0 became.
 
 ### Rate Limiting
 
@@ -549,7 +619,7 @@ Access via `.uvicorn`:
 ```python
 server = (
     ServerBuilder(lg, "myapi")
-    .uvicorn.with_workers(1)  # subprocess mode requires 1
+    .uvicorn.with_workers(1)  # required in a subprocess or as a service
     .with_log_level("info")
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
@@ -565,9 +635,9 @@ server = (
 )
 ```
 
-Subprocess mode requires `workers=1`: uvicorn runs multiple workers only from an import string,
-and the subprocess passes it the built app. Other values make `start_subprocess()` raise
-`ConfigError` before any process starts.
+Subprocess mode and `build_service()` require `workers=1`: uvicorn runs multiple workers only from
+an import string, and is passed the built app there. Other values make `start_subprocess()` or
+`build_service()` raise `ConfigError` before anything starts.
 
 ## Server
 
@@ -850,7 +920,6 @@ def main() -> None:
         .with_port(8000)
         .subprocess.with_ipc()
         .with_response_timeout(60.0)
-        .with_auto_restart(True)
         .done()
         .routes.with_router(router)  # Router with /generate, /stream endpoints
         .done()
@@ -890,10 +959,10 @@ config = ApiConfig(
     title="My API",  # API title
     description="...",  # API description
     version="1.0.0",  # API version
-    # Subprocess settings
     response_timeout=60.0,  # Default timeout (when no IPC)
     log_file="/var/log/api.log",  # Subprocess log file
-    auto_restart=True,  # Restart on crash
+    # In a subprocess or as a service
+    auto_restart=True,  # Restart a run that fails
     restart_delay=1.0,  # Delay before restart
     max_restarts=5,  # Max restarts (0=unlimited)
     start_timeout=30.0,  # Seconds each run has to serve, app build included

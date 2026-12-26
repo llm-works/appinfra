@@ -79,7 +79,7 @@ class Step:
 
 @dataclass(frozen=True)
 class Child:
-    """What an app built in the subprocess gets: its IPC channel and logger."""
+    """What a service's app gets where it runs: its IPC channel and logger."""
 
     ipc: IPCChannel | None
     lg: Logger
@@ -113,7 +113,7 @@ def check_telemetry(config: ApiConfig) -> None:
 def build_app(
     config: ApiConfig, steps: list[Step], child: Child | None = None
 ) -> FastAPI:
-    """Replay *steps* on a new app, Lazy arguments resolved; in the subprocess,
+    """Replay *steps* on a new app, Lazy arguments resolved; in a service,
     *child*'s IPC channel and logger go on app.state."""
     ipc, lg = (child.ipc, child.lg) if child is not None else (None, None)
     steps = [_resolved(step, lg) for step in steps]

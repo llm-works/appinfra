@@ -57,9 +57,9 @@ requests from `server.inbox`, each under a key, and replies by that key.
 server = (
     ServerBuilder(lg, "worker-api")
     .with_port(25443)
-    .subprocess.with_ipc()  # makes server.inbox
     .with_auto_restart(True)
     .with_max_restarts(3)
+    .subprocess.with_ipc()  # makes server.inbox
     .done()
     .routes.with_route("/health", health_handler)
     .with_route("/work/{data}", work_handler)  # await ipc.submit(WorkRequest(data))

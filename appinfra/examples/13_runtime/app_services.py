@@ -99,7 +99,7 @@ def build() -> App:
         .cli(log=True)
         .runtime(name="default")
         .with_service(Reader(interval=1.0))
-        .with_service(lambda config: Writer(config.writer.interval))
+        .with_service(lambda lg, config: Writer(config.writer.interval))
         .done()
         .tools(Serve(), main="serve")
         .build()

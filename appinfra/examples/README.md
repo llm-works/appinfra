@@ -101,6 +101,7 @@ Concurrency patterns on tasks and channels, within a process and across processe
 - `channels.py` - Pipeline, fan-out/fan-in, worker pool, semaphore, timeout, rate limiting
 - `processes.py` - Process Chans between a process and its process tasks
 - `app_services.py` - An App with a runtime and services, declared on its builder
+- `fastapi_app.py` - An App with a FastAPI server as one of its services
 - `service_jobs.py` - A service that handles its own tasks' failures, timeouts and losses
 
 ## Running Examples

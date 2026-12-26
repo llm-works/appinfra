@@ -75,12 +75,11 @@ def _server(
         builder.routes.with_exception_handler(ValueError, on_error)
     if startup is not None:
         builder.with_on_startup(startup)
-    facet = builder.subprocess.with_ipc()
     if restarts:
-        facet.with_restart_delay(0.0)
+        builder.with_restart_delay(0.0)
     else:
-        facet.with_auto_restart(False)
-    return facet.done().build()
+        builder.with_auto_restart(False)
+    return builder.subprocess.with_ipc().done().build()
 
 
 @pytest.mark.parametrize(

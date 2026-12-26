@@ -1,12 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Subprocess logging isolation utilities."""
+"""uvicorn's logging in the program's process, and the subprocess's own."""
 
 import logging
 import sys
 from pathlib import Path
 from typing import TextIO
+
+
+def add_uvicorn_handlers() -> None:
+    """Turn uvicorn's loggers on and give them its default console handlers,
+    unless they have some; for a uvicorn.Config with log_config=None."""
+    # Not by its default log_config: dictConfig() closes the program's handlers
+    from uvicorn.config import LOGGING_CONFIG
+    from uvicorn.logging import AccessFormatter, DefaultFormatter
+
+    for name in LOGGING_CONFIG["loggers"]:
+        logging.getLogger(name).disabled = False  # as its log_config does
+    formats = LOGGING_CONFIG["formatters"]
+    for name, formatter, stream in (
+        ("uvicorn", DefaultFormatter(formats["default"]["fmt"]), sys.stderr),
+        ("uvicorn.access", AccessFormatter(formats["access"]["fmt"]), sys.stdout),
+    ):
+        logger = logging.getLogger(name)
+        if not logger.handlers:
+            handler = logging.StreamHandler(stream)
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            logger.propagate = False
 
 
 def setup_subprocess_logging(

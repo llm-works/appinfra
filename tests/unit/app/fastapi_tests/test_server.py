@@ -4,13 +4,16 @@
 """Tests for Server runtime."""
 
 import asyncio
+import logging
 import sys
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
+import uvicorn
 
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
+from appinfra.app.fastapi.config.uvicorn import UvicornConfig
 from appinfra.app.fastapi.errors import ConfigError, StartError, StartTimeoutError
 from appinfra.app.fastapi.runtime.app import Step
 from appinfra.runtime import (
@@ -235,7 +238,7 @@ class TestServerSubprocessMode:
         )
         _subprocess_server(config).start_subprocess()
 
-        policy = runtime_deps["services"].spawn.call_args.kwargs["restart"]
+        policy = runtime_deps["services"].spawn.call_args.args[0].restart_policy
         limit = max_restarts or None
         expected = RestartPolicy(
             max_restarts=limit, delay=2.5, backoff=1.0, max_delay=2.5
@@ -693,6 +696,69 @@ class TestBuildUvicornLogConfig:
         log_config = _build_uvicorn_log_config(config)
 
         assert log_config["loggers"]["uvicorn.access"]["level"] == "INFO"
+
+
+def _configure_as_a_service(config: ApiConfig) -> None:
+    """Configure uvicorn as a service on a thread of this process does."""
+    from appinfra.app.fastapi.runtime.child import Uvicorn
+
+    service = Uvicorn("test", [], config, None, ())
+    service._lg = MagicMock()
+    service._uvicorn_config()
+
+
+def _configure_in_start(config: ApiConfig) -> None:
+    """Configure uvicorn as start() does in the calling thread."""
+    from appinfra.app.fastapi.runtime.server import Server
+
+    with patch("uvicorn.run", uvicorn.Config):
+        Server(MagicMock(), "test", config, []).start()
+
+
+@pytest.mark.parametrize("configure", [_configure_as_a_service, _configure_in_start])
+class TestInProcessLogging:
+    """uvicorn in the program's own process, whose logging is set up already."""
+
+    @pytest.fixture(autouse=True)
+    def uvicorn_loggers(self):
+        """uvicorn's loggers with no handlers yet; put back after the test."""
+        loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
+        before = [(lg.handlers, lg.propagate) for lg in loggers]
+        for lg in loggers:
+            lg.handlers, lg.propagate = [], True
+        yield
+        for lg, (handlers, propagate) in zip(loggers, before, strict=True):
+            lg.handlers, lg.propagate = handlers, propagate
+
+    def test_the_programs_handlers_stay_open(self, configure):
+        handler = logging.StreamHandler()
+
+        with patch.object(handler, "close") as close:
+            configure(ApiConfig())
+
+        close.assert_not_called()
+
+    def test_uvicorns_loggers_are_turned_on(self, configure, monkeypatch):
+        """The program's own dictConfig() turns off the loggers it finds."""
+        logger = logging.getLogger("uvicorn.error")
+        monkeypatch.setattr(logger, "disabled", True)
+
+        configure(ApiConfig())
+
+        assert not logger.disabled
+
+    def test_uvicorns_lines_are_printed_once_after_a_restart(self, configure, capsys):
+        config = ApiConfig(uvicorn=UvicornConfig(access_log=True, log_level="info"))
+        for _ in range(2):
+            configure(config)
+
+        logging.getLogger("uvicorn.error").info("started")
+        request = ("127.0.0.1:50000", "GET", "/ping", "1.1", 200)
+        logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', *request)
+
+        printed = capsys.readouterr()
+        assert printed.err.count("started") == 1
+        assert printed.out.count("GET /ping HTTP/1.1") == 1
 
 
 class TestServerStart:

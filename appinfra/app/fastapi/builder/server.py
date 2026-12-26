@@ -27,6 +27,7 @@ from ..config.ipc import IPCConfig
 from ..errors import ConfigError
 from ..ratelimit.middleware import RateLimitMiddleware
 from ..runtime.app import RATE_LIMIT, SentResponse, Step
+from ..runtime.child import Uvicorn, check_config
 from ..runtime.server import Server
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
@@ -114,6 +115,29 @@ class ServerBuilder:
     def with_config(self, config: ApiConfig) -> Self:
         """Set the whole API config; the builder works on a copy of it."""
         self._api = _copy_api(config)
+        return self
+
+    # The runs of a service, or of a server in a subprocess
+
+    def with_auto_restart(self, enabled: bool = True) -> Self:
+        """Restart a run that fails (the default)."""
+        self._api.auto_restart = enabled
+        return self
+
+    def with_restart_delay(self, seconds: float) -> Self:
+        """Seconds to wait before a restart."""
+        self._api.restart_delay = seconds
+        return self
+
+    def with_max_restarts(self, count: int) -> Self:
+        """Restarts in a row before giving up, 0 for no limit; a run that
+        serves starts the count again."""
+        self._api.max_restarts = count
+        return self
+
+    def with_start_timeout(self, seconds: float) -> Self:
+        """Seconds a run has to serve, else it is stopped as a failure."""
+        self._api.start_timeout = seconds
         return self
 
     # Lifecycle callback methods
@@ -255,6 +279,24 @@ class ServerBuilder:
             inbox=self._build_inbox(config),
             runtime=self._runtime,
         )
+
+    def build_service(self, *, depends_on: tuple[str, ...] = ()) -> Uvicorn:
+        """Build the server as a service, for an App's runtime().with_service()
+        or a Services: on a thread of this process, or with IPC in a subprocess,
+        its requests taken by the service's inbox. Each call makes a new inbox:
+        with IPC, not for a function given to with_service(), which is called
+        again for each restart. *depends_on* names the services its routes need.
+
+        Raises:
+            ConfigError: As build() does, for a config it cannot serve by, or
+                after subprocess.with_runtime().
+        """
+        if self._runtime is not None:
+            raise ConfigError("with_runtime() is for build(): spawn a service instead")
+        config = self._build_config()
+        check_config(config)
+        inbox = self._build_inbox(config)
+        return Uvicorn(self._name, list(self._steps), config, inbox, depends_on)
 
     def _build_inbox(self, config: ApiConfig) -> Inbox | None:
         """The inbox of the server's requests, with the limits of *config*;

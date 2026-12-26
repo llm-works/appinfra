@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,11 @@ from ....net.address import ip_of
 from ....runtime import StopSignal
 from ..errors import StartTimeoutError
 from .child import Bound
+
+# For the lifespan of a stopped startup: its errors, but not that it was cancelled
+_stopped_log = logging.getLogger("uvicorn.error.stopped")
+_CANCELLED = "\nasyncio.exceptions.CancelledError\n"  # a traceback's last line
+_stopped_log.addFilter(lambda r: not r.getMessage().endswith(_CANCELLED))
 
 
 class WatchedServer(uvicorn.Server):
@@ -45,14 +51,29 @@ class WatchedServer(uvicorn.Server):
         # Before the main loop: a stop's tick cannot end a startup stuck here
         left = max(0.0, self._deadline - time.monotonic())
         try:
-            await asyncio.wait_for(super().startup(sockets=sockets), left)
+            async with asyncio.timeout(left) as limit:
+                watch = asyncio.create_task(self._end_at_stop(limit))
+                try:
+                    await super().startup(sockets=sockets)
+                finally:
+                    watch.cancel()
         except TimeoutError:
+            if self._stopping.is_set():
+                self.should_exit = True
+                _stopped_log.disabled = False  # by a program's dictConfig(), say
+                self.lifespan.logger = _stopped_log
+                return
             raise StartTimeoutError(
                 "uvicorn not serving by its start deadline"
             ) from None
         if self.started:
             names = (s.getsockname() for srv in self.servers for s in srv.sockets)
             await self._serving(tuple((ip_of(n), int(n[1])) for n in names))
+
+    async def _end_at_stop(self, limit: asyncio.Timeout) -> None:
+        """Have *limit*, the startup's, expire once the task is stopping."""
+        await self._stopping.stopped()
+        limit.reschedule(0)
 
     async def on_tick(self, counter: int) -> bool:
         """Start shutdown once the task is stopping."""

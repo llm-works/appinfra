@@ -440,8 +440,8 @@ from appinfra.app.fastapi import ServerBuilder
 server = (
     ServerBuilder(lg, "api")
     .with_port(8000)
-    .subprocess.with_ipc()
     .with_auto_restart(enabled=True)
+    .subprocess.with_ipc()
     .done()
     .build()
 )

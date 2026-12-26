@@ -145,6 +145,18 @@ Ctrl-C kills what still runs.
 python app_services.py
 ```
 
+## `fastapi_app.py`
+
+An App that serves HTTP beside its other services: `ServerBuilder.build_service()` makes the server
+a service, declared with `with_service()`. Its route reads what one service counts, and another
+calls that route every second. Ctrl-C stops the caller, then the server, then the counter. Needs
+the `fastapi` extra.
+
+```bash
+python fastapi_app.py
+curl http://127.0.0.1:25445/ticks
+```
+
 ## `service_jobs.py`
 
 A service that runs many tasks and handles those that go wrong. A `Services` restarts a service

@@ -25,7 +25,7 @@ class SubprocessConfigurer(Generic[P]):
 
     Example:
         server = (ServerBuilder(lg, "myapi")
-            .subprocess.with_ipc().with_max_restarts(10).done()
+            .subprocess.with_ipc().with_max_pending(200).done()
             .build())
         server.start_subprocess()
         for key, request in server.inbox:
@@ -51,12 +51,14 @@ class SubprocessConfigurer(Generic[P]):
 
     def with_runtime(self, runtime: Runtime) -> Self:
         """Run the subprocess on *runtime*, a started one the server's stop()
-        leaves running; by default the server runs one of its own."""
+        leaves running; by default the server runs one of its own. Not for
+        build_service(), whose service runs where it is spawned."""
         self._parent._runtime = runtime
         return self
 
     def with_log_file(self, path: str) -> Self:
-        """Send the subprocess's logs, stdout and stderr to *path*."""
+        """Send the subprocess's logs, stdout and stderr to *path*; without
+        with_ipc() there is none, and this does nothing."""
         self._parent._api.log_file = path
         return self
 
@@ -86,27 +88,6 @@ class SubprocessConfigurer(Generic[P]):
     def with_health_reporting(self, enabled: bool = True) -> Self:
         """Report IPC health on /_health (the default)."""
         self._ipc().enable_health_reporting = enabled
-        return self
-
-    def with_auto_restart(self, enabled: bool = True) -> Self:
-        """Restart the subprocess when it crashes (the default)."""
-        self._parent._api.auto_restart = enabled
-        return self
-
-    def with_restart_delay(self, seconds: float) -> Self:
-        """Seconds to wait before a restart."""
-        self._parent._api.restart_delay = seconds
-        return self
-
-    def with_max_restarts(self, count: int) -> Self:
-        """Restarts in a row before giving up, 0 for no limit; a run that
-        serves starts the count again."""
-        self._parent._api.max_restarts = count
-        return self
-
-    def with_start_timeout(self, seconds: float) -> Self:
-        """Seconds a run has to serve, else it is stopped as a failure."""
-        self._parent._api.start_timeout = seconds
         return self
 
     def with_config(self, config: IPCConfig) -> Self:
