@@ -36,6 +36,7 @@ from appinfra.runtime import (
 )
 from appinfra.runtime.core.process import _ProcessTask
 from appinfra.runtime.core.thread import _ThreadTask
+from appinfra.runtime.gated import Gated
 from appinfra.runtime.pool import _COMPACT_MIN
 from tests.helpers.crash import crash
 from tests.helpers.interleave import Round, rounds
@@ -525,6 +526,30 @@ class TestCapacity:
         assert Slow(pool).spawn(double, 21).wait(DUE) == 42
         assert not pool._placed  # Private: its place too is free again
 
+    def test_a_slot_back_as_another_is_passed_on_counts(self, rt: Runtime) -> None:
+        """The thread that passes slots on is held as it launches a task."""
+        entered, leave = threading.Event(), threading.Event()
+
+        class Holds(Gated):
+            def _gate(self, task: Task, go: Callable[[], None]) -> None:
+                if task.name == "held":
+                    entered.set()
+                    leave.wait(DUE)
+                go()
+
+        pool = Pool(Holds(rt), 2, capacity=1)
+        first, second = hold(pool), hold(pool)
+        held = pool.spawn(double, 1, name="held")
+        first.cancel()
+        assert entered.wait(DUE)
+        assert second.cancel().join(DUE)
+        pool.spawn(this_task_waits)  # the slot of the second
+        waiting = pool.spawn(double, 21)
+        with pytest.raises(PoolFullError):
+            pool.spawn(double, 1)
+        leave.set()
+        assert held.wait(DUE) == 2 and waiting.wait(DUE) == 42
+
     def test_a_group_goes_on_without_one_refused(self, rt: Runtime) -> None:
         pool = Pool(rt, 1, capacity=1)
         first, g = hold(pool), Group(pool)
@@ -617,6 +642,26 @@ class TestFullBehindAGate:
         assert first.cancel().join(DUE)
         assert front.spawn(double, 21).wait(DUE) == 42
 
+    def test_a_kill_as_it_is_refused_ends_it_once(
+        self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The kill lands after the task left the pending ones and before the
+        refusal ends it: whichever ends it first, it ends once."""
+        pool, done = Pool(rt, 1, capacity=0), Chan[TaskDone](None)
+        hold(pool)
+        never_called = _ThreadTask._never_called
+
+        def killed_first(t: _ThreadTask) -> bool:
+            Task._of(rt, t).kill()
+            return never_called(t)
+
+        monkeypatch.setattr(_ThreadTask, "_never_called", killed_first)  # Private
+        task = Pool(pool, 1).spawn(double, 1, done=done)
+        assert task.join(DUE)
+        assert isinstance(done.recv(timeout=DUE).error, StoppedError)
+        with pytest.raises(TimeoutError):
+            done.recv(timeout=0)
+
     def test_a_group_with_a_limit_fails(self, rt: Runtime) -> None:
         """Its limit is a pool in front of the full one."""
         pool = Pool(rt, 1, capacity=0)
@@ -626,6 +671,30 @@ class TestFullBehindAGate:
             g.spawn(double, 1).wait(DUE)
         with pytest.raises(PoolFullError):
             g.wait(DUE)
+
+
+class TestRoomBehindAGate:
+    """A pool refuses none of a gate in front that lets go no more than it takes."""
+
+    @pytest.mark.parametrize("fn", [double, adouble])
+    @pytest.mark.parametrize("limit, capacity", [(1, 0), (2, 2)])
+    def test_of_a_pool(
+        self, rt: Runtime, limit: int, capacity: int, fn: Callable[..., Any]
+    ) -> None:
+        """Its slot is back before the one in front passes its own on."""
+        front, go = Pool(Pool(rt, limit, capacity), limit + capacity), threading.Event()
+        first = [front.spawn(go.wait, DUE) for _ in range(limit + capacity)]
+        pending = [front.spawn(fn, n) for n in range(6)]
+        go.set()
+        assert all(task.wait(DUE) for task in first)
+        assert [task.wait(DUE) for task in pending] == [n * 2 for n in range(6)]
+
+    def test_of_a_group(self, rt: Runtime) -> None:
+        g, go = Group(Pool(rt, 2, capacity=0), limit=2), threading.Event()
+        for _ in range(6):
+            g.spawn(go.wait, DUE)
+        go.set()
+        assert g.wait(DUE) == [True] * 6
 
 
 # What only the context a task was spawned in holds

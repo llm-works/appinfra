@@ -671,7 +671,8 @@ class Task:
     def _when_returned(self, fn: Callable[[], None]) -> None:
         """Call *fn*, which must not block or raise, once the task's call has
         ended: as it ends, before its waits see the end, but for a lost task
-        only when its function returns after all. At once if it has."""
+        only when its function returns after all. At once if it has. The
+        latest registered is called first."""
         self._rt._when_returned(self._t, fn)
 
     def _refuse(self, error: Exception) -> None:

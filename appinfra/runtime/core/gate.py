@@ -34,19 +34,20 @@ class Gates:
     first that may hold the task, alone may refuse it: past one that holds
     it, there may be no spawn() to raise from any more."""
 
-    __slots__ = ("_gates", "_admit", "_at")
+    __slots__ = ("_gates", "_at", "_admit")
 
-    def __init__(self) -> None:
-        self._gates: list[Gate] = []
-        self._admit: Admit | None = None
-        self._at: int | None = None  # where the one spawned through is
+    def __init__(
+        self, gates: list[Gate], at: int | None = None, admit: Admit | None = None
+    ) -> None:
+        """*gates*, the one spawned through at *at* if not None, its Admit *admit*."""
+        self._gates, self._at, self._admit = gates, at, admit
 
-    def add(self, gate: Gate, admit: Admit | None, holds: bool) -> None:
-        """Add *gate*, behind those added; *admit* and *holds* are
-        gated_spawn()'s."""
+    def with_gate(self, gate: Gate, admit: Admit | None, holds: bool) -> Gates:
+        """These and *gate*, behind them; *admit* and *holds* are gated_spawn()'s."""
+        gates = [*self._gates, gate]
         if holds and self._at is None:
-            self._at, self._admit = len(self._gates), admit
-        self._gates.append(gate)
+            return Gates(gates, len(self._gates), admit)
+        return Gates(gates, self._at, self._admit)
 
     def admit(self, task_id: int) -> None:
         """Have the gate spawned through admit the task *task_id*, or raise."""
@@ -63,8 +64,8 @@ class _Spawn:
 
     __slots__ = ("gates",)
 
-    def __init__(self) -> None:
-        self.gates: Gates | None = Gates()
+    def __init__(self, gates: Gates) -> None:
+        self.gates: Gates | None = gates
 
 
 # In a spawn through a Pool, an After or a Group: the gates its task is to pass
@@ -91,11 +92,14 @@ def gated_spawn(
     """
     outer = _spawning.get()
     if outer is not None and outer.gates is not None:
-        outer.gates.add(gate, admit, holds)
-        return spawn()  # the outer gated_spawn() checks the spawn
-    own = _Spawn()
-    assert own.gates is not None, "not taken yet"
-    own.gates.add(gate, admit, holds)
+        before = outer.gates
+        outer.gates = before.with_gate(gate, admit, holds)
+        try:
+            return spawn()  # the outer gated_spawn() checks the spawn
+        except BaseException:
+            outer.gates = before  # a spawn made in its place passes these
+            raise
+    own = _Spawn(Gates([]).with_gate(gate, admit, holds))
     token = _spawning.set(own)
     try:
         task = spawn()
@@ -121,6 +125,14 @@ def take_gates() -> Gates | None:
     # The task's context, copied at its spawn, keeps *spawning*: not the gates
     gates, spawning.gates = spawning.gates, None
     return gates
+
+
+def put_back(gates: Gates | None) -> None:
+    """Undo the take_gates() that gave *gates*, its spawn refused: one made in
+    its place passes them."""
+    spawning = _spawning.get()
+    if spawning is not None and gates is not None:
+        spawning.gates = gates
 
 
 def _run(gates: list[Gate], task: Task, launch: Callable[[], object]) -> None:

@@ -36,7 +36,7 @@ from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
 from .delivery import Delivery
 from .ending import Ending
-from .gate import take_gates
+from .gate import Gates, put_back, take_gates
 from .ids import TaskIds
 from .loop import LoopHost, _LoopTask
 from .shutdown import KILL_SHARE, STAGE_TIMEOUT, _joined, _left
@@ -242,6 +242,29 @@ class _Runtime:
         None, *binding* if that is one."""
         fork.check()
         gates = take_gates()  # before the task is made: it does not inherit them
+        try:
+            t, late = self._register(make, task_id, done, binding, held_by, gates)
+        except BaseException:
+            put_back(gates)
+            raise
+        if late:
+            self._cancel_late(t)
+        task = Task._of(self, t)
+        if gates is not None:
+            gates.run(task, functools.partial(self._launch_pending, t))
+        return task
+
+    def _register(
+        self,
+        make: Callable[[Callable[[_Task], None], int, StopSignal], _Task],
+        task_id: int | None,
+        done: Chan[TaskDone] | None,
+        binding: Binding,
+        held_by: Branch[Any] | None,
+        gates: Gates | None,
+    ) -> tuple[_Task, bool]:
+        """Make _admit()'s task and enter it among the runtime's; whether it
+        comes after a cancel too."""
         stop = StopSignal()
         with self._lock:
             last = self._ends_last(binding)
@@ -257,13 +280,7 @@ class _Runtime:
                 # and that takes this lock
                 gates.admit(task_id)
             t.done_chan, t.held_by = done, held_by
-            late = self._add(t, last=last, pending=gates is not None)
-        if late:
-            self._cancel_late(t)
-        task = Task._of(self, t)
-        if gates is not None:
-            gates.run(task, functools.partial(self._launch_pending, t))
-        return task
+            return t, self._add(t, last=last, pending=gates is not None)
 
     def _add(self, t: _Task, *, last: bool, pending: bool) -> bool:
         """Under the lock: enter *t* among the tasks, launched, or kept for its

@@ -66,8 +66,9 @@ class Pool(Gated):
         self._pending: collections.deque[_Entry] = collections.deque()  # spawn order
         # The length at which ended ones are dropped from _pending
         self._compact_at = _COMPACT_MIN
-        self._returned = 0  # slots given back, not yet passed on
-        self._passing = False  # a thread passes them on
+        # Those a slot came back to, until launched, and whether a thread does it
+        self._starting: collections.deque[_Entry] = collections.deque()
+        self._launching = False
         self._full = f"the pool is full: limit={limit}, capacity={capacity}"
 
     def _admission(self) -> Admit | None:
@@ -105,12 +106,12 @@ class Pool(Gated):
             now = self._free > 0  # for one placed: a slot came back since
             if now:
                 self._free -= 1
+                self._placed.discard(task.id)
             elif placed := placed or self._take_place(task.id):
                 dropped = self._compact()
                 self._pending.append(entry)
         del dropped
         if now:
-            self._placed.discard(task.id)
             self._run(task, go)
         elif not placed:
             task._refuse(PoolFullError(self._full))
@@ -137,26 +138,39 @@ class Pool(Gated):
 
     def _give_back(self) -> None:
         """A task's slot is free: launch the next pending task, or keep it.
-        Never waits or raises; one thread passes the slots on, so a pending
+        Never waits or raises; one thread does the launches, so a pending
         task that ends as it is launched does not recurse here."""
         with self._lock:
-            self._returned += 1
-            if self._passing:
+            # At once, also if another thread launches it: a pool in front
+            # passes its own slot on next, and counts on this one
+            ended = self._pass_on()
+            if self._launching:
                 return
-            self._passing = True
+            self._launching = True
+        del ended
         while True:
             with self._lock:
-                if not self._returned:
-                    self._passing = False
+                if not self._starting:
+                    self._launching = False
                     return
-                self._returned -= 1
-                if not self._pending:
-                    self._free += 1
-                    continue
-                task, go = self._pending.popleft()
-            self._placed.discard(task.id)
+                task, go = self._starting.popleft()
             self._run(task, go)
             del task, go  # before the lock is taken again
+
+    def _pass_on(self) -> list[_Entry]:
+        """Under the lock: give a slot that came back to the next pending
+        task, or free it. Returns the ended ones it dropped, to be let go of
+        once the lock is released."""
+        ended: list[_Entry] = []
+        while self._pending:
+            entry = self._pending.popleft()
+            if entry[0].alive():
+                self._placed.discard(entry[0].id)
+                self._starting.append(entry)
+                return ended
+            ended.append(entry)
+        self._free += 1
+        return ended
 
 
 def _check_int(name: str, value: object, least: int) -> None:

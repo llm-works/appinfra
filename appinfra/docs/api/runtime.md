@@ -1597,8 +1597,9 @@ def versions_of(names: list[str]) -> list[str]:
   [full](#pool), say. One registered whose launch fails, as a thread that cannot start, ends with
   the error, as a `Pool`'s does
 - a `limit` puts a pool of the group's own in front of the spawner. If that is a `Pool` with a
-  `capacity`, a task that finds it full ends with `PoolFullError`, and so fails the group: give
-  the group a `limit` no higher than that pool can take, or none
+  `capacity`, a task that finds it full ends with `PoolFullError`, and so fails the group. None does
+  with a `limit` no higher than that pool's `limit` and `capacity` together, and nothing else
+  spawned through that pool
 
 A group keeps its tasks and their results until it is dropped, and each wait joins them all: it
 is for a batch. For work that keeps coming, use a [`Pool`](#pool), which keeps nothing.
@@ -1947,11 +1948,11 @@ pages = [task.wait(timeout=30.0) for task in tasks]
   the caller. With one, `spawn()` raises `PoolFullError` while `limit` tasks run and `capacity` are
   pending; nothing of that task is left, in its scope or on its `done` channel. With
   `limit=40, capacity=100` that is the 141st, with `capacity=0` the 41st. There is room again once
-  a pending task starts, or has ended, cancelled or killed
+  a running task gives its slot back, or a pending one has ended, cancelled or killed
 - a task that comes to a full pool from a gate in front, an `After` or another `Pool`, ends with
   `PoolFullError` instead, also one that gate let through at once: only the pool that is spawned
-  through raises. A pool in front of one with a `capacity` has a `limit` no higher than that
-  one's `limit` and `capacity` together, or it passes its pending tasks on to be refused
+  through raises. A pool in front of one with a `capacity` has none refused if its `limit` is no
+  higher than that one's `limit` and `capacity` together, and nothing else spawns through that one
 - for a caller that is to wait rather than be refused, wait for each task's slot before spawning
   the next, `task.wait_accepted()`, or `await task.accepted` in a coroutine: the caller then runs at
   most one task ahead of the limit. Not in a task of the same pool, which holds a slot meanwhile:

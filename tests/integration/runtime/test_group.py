@@ -20,6 +20,7 @@ from appinfra.runtime import (
     Pool,
     Runtime,
     Scope,
+    Spawner,
     StoppedError,
     Target,
     Task,
@@ -73,6 +74,19 @@ class Refusing:
 
     def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
         raise ValueError("refused")
+
+
+class FallsBack:
+    """A spawner that spawns on *then* what *first* refuses."""
+
+    def __init__(self, first: Spawner, then: Spawner) -> None:
+        self._first, self._then = first, then
+
+    def spawn(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Task:
+        try:
+            return self._first.spawn(fn, *args, **kwargs)
+        except RuntimeError:
+            return self._then.spawn(fn, *args, **kwargs)
 
 
 class TestResults:
@@ -375,6 +389,18 @@ class TestFailure:
     def test_a_task_the_spawner_refuses_fails_the_spawn(self, rt: Runtime) -> None:
         with pytest.raises(ValueError, match="refused"):
             Group(Refusing()).spawn(double, 1)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("refuses", ["a full pool", "a stopped runtime"])
+    def test_a_task_spawned_in_place_of_one_refused_joins_the_group(
+        self, rt: Runtime, refuses: str
+    ) -> None:
+        full, stopped = Pool(rt, 1, capacity=0), Runtime(rt._lg, local_config())
+        full.spawn(until_stopped)
+        stopped.start()
+        assert stopped.cancel().join(DUE)
+        g = Group(FallsBack(full if refuses == "a full pool" else stopped, rt))
+        assert g.spawn(double, 21).wait(DUE) == 42
+        assert g.wait(DUE) == [42]
 
     def test_a_stopped_caller_stops_a_group_in_its_scope(self, rt: Runtime) -> None:
         """In a Scope of the calling task, the caller owns the tasks: a
