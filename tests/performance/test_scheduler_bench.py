@@ -82,8 +82,10 @@ def receives(values: Chan[int]) -> float:
 
 def receives_from_a_sub_job() -> float:
     values: Chan[int] = Chan(1)
-    this_task().spawn(sends, values, target=Target.SCHED)
-    return receives(values)
+    sender = this_task().spawn(sends, values, target=Target.SCHED)
+    rate = receives(values)
+    sender.wait(DUE)  # or the pair measured next shares the other worker
+    return rate
 
 
 def receives_from_another_job(handed: Chan[Chan[int]]) -> float:
