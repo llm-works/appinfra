@@ -260,6 +260,17 @@ class TestSettle:
         task.settle(1, None)
         assert job.call == (b"", ()) and task.result == 1
 
+    def test_one_refused_a_place_lets_go_of_it_too(self) -> None:
+        """Ended without settle(), as the runtime ends what it cannot launch."""
+        room = Room(Policy(max_workers=1, max_threads=1), Lane.SYNC)
+        room.take()
+        task, _, _, job = handle(room=room)
+        with pytest.raises(SchedulerFullError) as refused:
+            task.launch()
+        task._raised(refused.value)
+        task._end()
+        assert job.call == (b"", ()) and task.exception is refused.value
+
     def test_it_has_ended_even_if_reporting_its_end_raises(self) -> None:
         task, _, on_end, _ = handle()
         on_end.side_effect = RuntimeError("hook")

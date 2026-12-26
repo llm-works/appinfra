@@ -285,8 +285,6 @@ class _JobTask(_Task):
         # Before the end is told: a task a Pool launches for it finds the place
         if has_place and self._room is not None:
             self._room.give_back()
-        # Its worker ran a copy: a Task kept holds none of the job's inputs
-        self._job.call = _NO_CALL
         self.result = result
         if error is not None:
             self._raised(error)
@@ -294,6 +292,8 @@ class _JobTask(_Task):
 
     def _end(self) -> None:
         """_Task._end(): also of one that was refused a place as launched."""
+        # Its worker ran a copy: a Task kept holds none of the job's inputs
+        self._job.call = _NO_CALL
         try:
             super()._end()
         finally:  # ended even if reporting the end raises
