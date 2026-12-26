@@ -10,7 +10,8 @@ import pytest
 from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.config.ipc import IPCConfig
 from appinfra.app.fastapi.config.uvicorn import UvicornConfig
-from appinfra.runtime import InboxConfig
+from appinfra.app.fastapi.errors import ConfigError
+from appinfra.runtime import InboxConfig, Target
 
 
 @pytest.fixture
@@ -253,13 +254,32 @@ class TestSubprocessConfigurer:
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
-        builder.subprocess.with_auto_restart(True).with_restart_delay(
-            2.0
-        ).with_max_restarts(10).done()
+        builder.with_auto_restart(True).with_restart_delay(2.0).with_max_restarts(10)
 
         assert builder._api.auto_restart is True
         assert builder._api.restart_delay == 2.0
         assert builder._api.max_restarts == 10
+
+    def test_a_service_is_as_configured(self, mock_lg):
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "api").with_max_restarts(3)
+        here = builder.build_service(depends_on=("db",))
+        apart = builder.with_auto_restart(False).subprocess.with_ipc().done()
+        apart = apart.build_service()
+
+        assert (here.name, here.depends_on) == ("api", ("db",))
+        assert here.restart_policy.max_restarts == 3
+        assert (here.default_target, here.inbox) == (Target.LOCAL, None)
+        assert apart.restart_policy is None
+        assert apart.default_target is Target.ISOLATED
+        assert apart.inbox.client().config == InboxConfig()
+
+    def test_a_service_that_cannot_serve_is_refused(self, mock_lg):
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        with pytest.raises(ConfigError, match="Invalid port"):
+            ServerBuilder(mock_lg, "api").with_port(-1).build_service()
 
     def test_with_runtime_reaches_the_server(self, mock_lg):
         """The runtime given is the one the built server spawns into."""
@@ -290,7 +310,7 @@ class TestSubprocessConfigurer:
         builder = ServerBuilder(mock_lg, "test-api").with_config(
             ApiConfig(restart_delay=5.0, max_restarts=20)
         )
-        builder.subprocess.with_auto_restart(True).done()
+        builder.with_auto_restart(True)
 
         assert builder._api.restart_delay == 5.0
         assert builder._api.max_restarts == 20
@@ -333,16 +353,16 @@ class TestSubprocessConfigurer:
         assert builder._api.ipc.max_pending == 500
 
     def test_reopening_facet_keeps_earlier_settings(self, mock_lg):
-        """Log file set in one opening survives auto-restart set in another."""
+        """A setting of one opening survives another's."""
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
         builder.subprocess.with_log_file("/var/log/server.log").done()
-        builder.subprocess.with_auto_restart(False).done()
+        builder.subprocess.with_max_pending(7).done()
+        builder.subprocess.with_response_timeout(5.0).done()
 
         assert builder._api.log_file == "/var/log/server.log"
-        assert builder._api.auto_restart is False
-        assert builder._api.restart_delay == ApiConfig().restart_delay
+        assert builder._api.ipc == IPCConfig(max_pending=7, response_timeout=5.0)
 
     def test_response_timeout(self, mock_lg):
         """Test response timeout configuration."""
@@ -357,7 +377,7 @@ class TestSubprocessConfigurer:
         from appinfra.app.fastapi.builder.server import ServerBuilder
 
         builder = ServerBuilder(mock_lg, "test-api")
-        builder.subprocess.with_start_timeout(7.0).done()
+        builder.with_start_timeout(7.0)
 
         assert builder._api.start_timeout == 7.0
 

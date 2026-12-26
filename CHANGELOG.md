@@ -52,6 +52,8 @@ For API stability guarantees and deprecation policy, see
 - `Inbox`, in `appinfra.runtime`: requests from any process, each answered by its key with one value
   or a stream, from any thread or event loop. It tells when a caller has left, and limits what a
   slow one leaves unread. `Factory.inbox()` reads its limits from a runtime section.
+- `ServerBuilder.build_service()`: a FastAPI server as a service, for an App's
+  `runtime().with_service()` or a `Services`, on a thread or, with IPC, in a subprocess.
 - `IPCConfig.max_unread` (`with_max_unread()`, 16 MB): the bytes of one answer a FastAPI client may
   leave unread before its request is ended; `None` for no limit.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
@@ -219,6 +221,8 @@ For API stability guarantees and deprecation policy, see
   keys requests by a field unique to each. `IPCConfig.poll_interval`,
   `.subprocess.with_poll_interval()` and `IPCChannel.start_polling()`/`stop_polling()` are gone.
 - **Breaking:** `IPCChannel.submit_stream()` is renamed `stream()`.
+- **Breaking:** `with_auto_restart()`, `with_restart_delay()` and `with_max_restarts()` move from
+  `ServerBuilder.subprocess` to `ServerBuilder`: they also apply to a server run as a service.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with
   once it has no restart left, instead of returning.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
@@ -300,6 +304,8 @@ For API stability guarantees and deprecation policy, see
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 
 ### Fixed
+- An in-process FastAPI server no longer closes the program's log handlers as it starts: a log
+  file opened with mode `w` got no more lines.
 - A `rotating_file` or `timed_rotating_file` log handler from config takes its path as `file:`,
   as a `file` handler does; it raised `LogConfigError` before.
 - A runtime whose I/O thread or log thread dies fails: its tasks are cancelled, and `spawn()` and

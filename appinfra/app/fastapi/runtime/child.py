@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The server's subprocess: uvicorn as a service in a process of its own."""
+"""uvicorn as a service: on a thread, or in a process of its own."""
 
 from __future__ import annotations
 
@@ -12,16 +12,17 @@ from typing import Any
 from ....runtime import (
     Chan,
     ChanClosedError,
-    InboxClient,
+    Inbox,
     StoppedError,
     Target,
     this_task,
 )
-from ....service import Service
+from ....service import RestartPolicy, Service
 from ..config.api import ApiConfig
 from ..errors import ConfigError
 from .app import Child, Step, build_app, check_telemetry
 from .ipc import IPCChannel
+from .logging import add_uvicorn_handlers, setup_subprocess_logging
 
 # A run of a server's subprocess: the server's start, the run's task id
 Run = tuple[int, int]
@@ -32,30 +33,40 @@ Bound = tuple[tuple[str, int], ...]
 
 
 class Uvicorn(Service):
-    """uvicorn serving the app *steps* build; ready once it serves, its run,
-    *start* and the task id, and addresses sent on *ports*. Routes reach the
-    parent through *client*."""
+    """uvicorn serving the app *steps* build, ready once it serves: in a process
+    of its own, whose routes send requests to *inbox*, or with None on a thread
+    of this one. ServerBuilder.build_service() makes it."""
 
     announces_ready = True
-    default_target = Target.ISOLATED
 
     def __init__(
         self,
         name: str,
         steps: list[Step],
         config: ApiConfig,
-        client: InboxClient,
-        ports: Chan[tuple[Run, Bound]],
-        start: int,
+        inbox: Inbox | None,
+        depends_on: tuple[str, ...],
     ) -> None:
-        self._name = name
+        self._name, self.depends_on = name, depends_on
         self._steps, self._config = steps, config
-        self._client, self._ports = client, ports
-        self._start = start  # the server's start whose runs these are
+        self._inbox = inbox
+        self._client = None if inbox is None else inbox.client()
+        self.default_target = Target.LOCAL if inbox is None else Target.ISOLATED
+        self.restart_policy = _restart_policy(config)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """The subprocess's copy has a client, not the inbox."""
+        return self.__dict__ | {"_inbox": None}
 
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def inbox(self) -> Inbox | None:
+        """The requests of the subprocess's routes, each with a key to reply
+        by; None without IPC. It outlives a restart."""
+        return self._inbox
 
     def setup(self) -> None:
         """Take the logger of the run's task: a logger is not sent across."""
@@ -64,19 +75,12 @@ class Uvicorn(Service):
     def run(self) -> None:
         """Serve until stopped; RuntimeError if uvicorn exits or did not start,
         StartTimeoutError if it is not serving within start_timeout."""
-        from .logging import setup_subprocess_logging
         from .watched_server import WatchedServer
 
-        config = self._config
-        deadline = time.monotonic() + config.start_timeout  # app build included
-        setup_subprocess_logging(config.log_file, log_level=config.uvicorn.log_level)
-        child = Child(IPCChannel(self._client), self._lg)
-        app = build_app(config, self._steps, child)
+        # App build included
+        deadline = time.monotonic() + self._config.start_timeout
         server = WatchedServer(
-            uvicorn_config(app, config),
-            self.stopping,
-            self._serving,
-            deadline,
+            self._uvicorn_config(), self.stopping, self._serving, deadline
         )
         try:
             server.run()
@@ -91,6 +95,50 @@ class Uvicorn(Service):
         if not server.started:
             raise RuntimeError(f"{self._name}: uvicorn did not start")
 
+    def _uvicorn_config(self) -> Any:
+        """The uvicorn.Config of a run, its app built here."""
+        import uvicorn
+
+        from .server import _build_uvicorn_log_config
+
+        config = self._config
+        child, log_config = None, None
+        if self._client is None:  # this process: its logging is the program's
+            add_uvicorn_handlers()
+        else:
+            setup_subprocess_logging(config.log_file, config.uvicorn.log_level)
+            child = Child(IPCChannel(self._client), self._lg)
+            log_config = _build_uvicorn_log_config(config)
+        return uvicorn.Config(
+            build_app(config, self._steps, child),
+            host=config.host,
+            port=config.port,
+            log_config=log_config,
+            **config.uvicorn.to_uvicorn_kwargs(),
+        )
+
+    async def _serving(self, bound: Bound) -> None:
+        """Announce the run ready, on the addresses *bound*."""
+        self.ready()
+
+
+class ServerRun(Uvicorn):
+    """What a Server runs: Uvicorn that sends its run, *start* and the task id,
+    and the addresses it serves on, on *ports*."""
+
+    def __init__(
+        self,
+        name: str,
+        steps: list[Step],
+        config: ApiConfig,
+        inbox: Inbox,
+        ports: Chan[tuple[Run, Bound]],
+        start: int,
+    ) -> None:
+        super().__init__(name, steps, config, inbox, ())
+        self._ports = ports
+        self._start = start  # the server's start whose runs these are
+
     async def _serving(self, bound: Bound) -> None:
         """Report the addresses *bound*, then announce the run ready."""
         # A stop now, or the parent's death, is seen again by the next tick
@@ -101,19 +149,16 @@ class Uvicorn(Service):
         self.ready()
 
 
-def uvicorn_config(app: Any, config: ApiConfig) -> Any:
-    """The uvicorn.Config *config* gives, for *app*."""
-    import uvicorn
-
-    from .server import _build_uvicorn_log_config
-
-    kwargs = config.uvicorn.to_uvicorn_kwargs()
-    kwargs["log_config"] = _build_uvicorn_log_config(config)
-    return uvicorn.Config(app, host=config.host, port=config.port, **kwargs)
+def _restart_policy(config: ApiConfig) -> RestartPolicy | None:
+    """The configured restarts; max_restarts 0 is no limit."""
+    if not config.auto_restart:
+        return None
+    delay, limit = config.restart_delay, config.max_restarts or None
+    return RestartPolicy(max_restarts=limit, delay=delay, backoff=1.0, max_delay=delay)
 
 
 def check_config(config: ApiConfig) -> None:
-    """Raise ConfigError for a config a subprocess cannot run: a port outside
+    """Raise ConfigError for a config a service cannot run: a port outside
     0-65535, no host, more than one worker (uvicorn takes an app object only
     with one), a telemetry the installed FastAPI cannot take, or a
     start_timeout of 0 or less."""
@@ -123,7 +168,7 @@ def check_config(config: ApiConfig) -> None:
     if not config.host:
         raise ConfigError("Host is required")
     if config.uvicorn.workers != 1:
-        raise ConfigError("uvicorn workers must be 1 in subprocess mode")
+        raise ConfigError("uvicorn workers must be 1 in subprocess mode or a service")
     if not config.start_timeout > 0:  # NaN too
         raise ConfigError(
             f"start_timeout must be more than 0, not {config.start_timeout}"

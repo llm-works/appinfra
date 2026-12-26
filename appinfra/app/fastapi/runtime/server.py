@@ -26,12 +26,13 @@ from ....runtime import (
     this_task,
 )
 from ....runtime.core.task import _current_stop
-from ....service import NotReadyError, RestartPolicy, Services, ServiceTask
+from ....service import NotReadyError, Services, ServiceTask
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
 from ..errors import StartError, StartTimeoutError
 from .app import Step, build_app
-from .child import Bound, Run, Uvicorn, check_config
+from .child import Bound, Run, ServerRun, check_config
+from .logging import add_uvicorn_handlers
 
 # Seconds the follower of the runs is given to end once no run follows
 FOLLOWER_GRACE = 1.0
@@ -259,17 +260,6 @@ class Server:
             self._own_runtime = runtime
         return self._own_runtime
 
-    def _policy(self) -> RestartPolicy | None:
-        """The configured restarts; max_restarts 0 is no limit."""
-        config = self._config
-        if not config.auto_restart:
-            return None
-        delay = config.restart_delay
-        limit = config.max_restarts or None
-        return RestartPolicy(
-            max_restarts=limit, delay=delay, backoff=1.0, max_delay=delay
-        )
-
     def start_subprocess(self) -> None:
         """Start the subprocess and return once it serves; not in a coroutine.
 
@@ -326,12 +316,11 @@ class Server:
         self._services = services
         if self._stop_asked:
             services.cancel()
-        client = self._inbox.client()
-        service = Uvicorn(
-            name, self._steps, self._config, client, self._ports, self._starts
+        service = ServerRun(
+            name, self._steps, self._config, self._inbox, self._ports, self._starts
         )
         try:
-            run = self._run = services.spawn(service, restart=self._policy())
+            run = self._run = services.spawn(service)
             run.wait_ready(timeout, stop=_current_stop())
         except (TimeoutError, NotReadyError, RuntimeError) as e:
             self._raise_start_error(e, name)
@@ -440,10 +429,12 @@ class Server:
             },
         )
 
+        add_uvicorn_handlers()
         uvicorn.run(
             app,
             host=self._config.host,
             port=self._config.port,
+            log_config=None,
             **self._config.uvicorn.to_uvicorn_kwargs(),
         )
 

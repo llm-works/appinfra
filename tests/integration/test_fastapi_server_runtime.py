@@ -77,9 +77,9 @@ def rt() -> Iterator[Runtime]:
     runtime.cancel(10.0).join()
 
 
-def _build_server(rt: Runtime, port: int = 0, **subprocess: Any) -> Any:
-    """A subprocess-mode server in *rt*; *subprocess* are with_*() settings of
-    the subprocess facet, by name: auto_restart=False calls with_auto_restart(False)."""
+def _build_server(rt: Runtime, port: int = 0, **settings: Any) -> Any:
+    """A subprocess-mode server in *rt*; *settings* are the builder's with_*(),
+    by name: auto_restart=False calls with_auto_restart(False)."""
     from appinfra.app.fastapi.builder.server import ServerBuilder
 
     builder = (
@@ -89,10 +89,9 @@ def _build_server(rt: Runtime, port: int = 0, **subprocess: Any) -> Any:
         .routes.with_route("/ping", _ping_handler, methods=["GET"])
         .done()
     )
-    facet = builder.subprocess.with_ipc().with_runtime(rt)
-    for setting, value in subprocess.items():
-        getattr(facet, f"with_{setting}")(value)
-    return facet.done()
+    for setting, value in settings.items():
+        getattr(builder, f"with_{setting}")(value)
+    return builder.subprocess.with_ipc().with_runtime(rt).done()
 
 
 def _wait_ready(server: Any) -> None:

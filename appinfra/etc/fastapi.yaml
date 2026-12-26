@@ -21,11 +21,12 @@ api:
   telemetry:
     logs: false                # On opentelemetry-api 1.46 FastAPI's log records fail every request
 
-  # Subprocess Settings
-  # -------------------
-  # Controls behavior when running API server in a separate process
-  log_file: null               # Path for subprocess log isolation (null = no file logging)
-  auto_restart: true           # Automatically restart subprocess on crash
+  # Subprocess and Service Settings
+  # -------------------------------
+  log_file: null               # In a subprocess: path for its logs (null = no file logging)
+
+  # In a subprocess, or as a service (ServerBuilder.build_service())
+  auto_restart: true           # Restart the server when its run fails
   restart_delay: !duration 1s  # How long to wait before restarting
   max_restarts: 5              # Maximum restart attempts (0 = unlimited)
 
@@ -33,7 +34,7 @@ api:
 # ================
 # Configuration passed to uvicorn ASGI server
 uvicorn:
-  workers: 1                   # Number of worker processes (1 recommended for subprocess mode)
+  workers: 1                   # Number of worker processes (must be 1 in a subprocess or as a service)
   log_level: "warning"         # Uvicorn log level: debug, info, warning, error, critical
   access_log: false            # Enable HTTP access logging (increases verbosity)
   timeout_keep_alive: 5        # Keep-alive timeout in seconds

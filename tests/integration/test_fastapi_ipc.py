@@ -125,7 +125,7 @@ class _Serving:
         assert not self._thread.is_alive()
 
 
-def _start(rt: Runtime, **subprocess: Any) -> Any:
+def _start(rt: Runtime, restart_delay: float = 1.0, **subprocess: Any) -> Any:
     """A started subprocess-mode server in *rt*; *subprocess* are with_*()
     settings of the subprocess facet, by name."""
     from appinfra.app.fastapi.builder.server import ServerBuilder
@@ -134,6 +134,7 @@ def _start(rt: Runtime, **subprocess: Any) -> Any:
         ServerBuilder(Logger(NAME), NAME)
         .with_host("127.0.0.1")
         .with_port(0)
+        .with_restart_delay(restart_delay)
         .routes.with_route("/ping", _ping_handler, methods=["GET"])
         .with_route("/echo/{data}", _echo_handler, methods=["GET"])
         .with_route("/stream/{data}", _stream_handler, methods=["GET"])

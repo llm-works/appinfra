@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""WatchedServer's and Uvicorn's port report, with uvicorn's own startup mocked."""
+"""WatchedServer's and ServerRun's port report, with uvicorn's own startup mocked."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import uvicorn
 
+from appinfra.app.fastapi.config.api import ApiConfig
 from appinfra.app.fastapi.errors import StartTimeoutError
-from appinfra.app.fastapi.runtime.child import Uvicorn
+from appinfra.app.fastapi.runtime.child import ServerRun
 from appinfra.app.fastapi.runtime.watched_server import WatchedServer
 from appinfra.runtime import ChanClosedError, StoppedError
 
@@ -141,8 +142,7 @@ async def test_a_stop_during_the_port_report_leaves_the_shutdown_to_run(
     shutdown."""
     ports = MagicMock()
     ports.asend = AsyncMock(side_effect=error)
-    mocks = [MagicMock() for _ in range(3)]
-    service = Uvicorn("uvicorn-test", *mocks, ports, 1)
+    service = ServerRun("uvicorn-test", [], ApiConfig(), MagicMock(), ports, 1)
     service.stopping = MagicMock()
     service._announce = MagicMock()
 
