@@ -17,7 +17,7 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime, Target, TaskState
+from appinfra.runtime import Factory, Runtime, Target, TaskState
 from appinfra.service import NotReadyError, Service, Services
 from tests.helpers.crash import crash
 from tests.helpers.runtime import local_config
@@ -164,15 +164,17 @@ def test_a_crashed_subprocess_is_restarted_and_asks_the_same_inbox(
     assert not answering.is_alive()
 
 
-def test_one_with_ipc_does_not_run_in_this_process(
-    services: Services, builder: Any
+@pytest.mark.parametrize("target", [Target.LOCAL, Target.SCHED])
+def test_one_with_ipc_does_not_run_where_other_tasks_do(
+    builder: Any, target: Target
 ) -> None:
-    """Its logging would replace the program's."""
+    """Its logging would replace theirs: the program's, or a worker's."""
     service = builder.subprocess.with_ipc().done().build_service()
-    run = services.spawn(service, target=Target.LOCAL)
 
-    with pytest.raises(NotReadyError) as raised:
-        run.wait_ready(DUE)
+    with Factory(Logger(NAME)).runtime() as rt:
+        run = Services.start(rt).spawn(service, target=target)
+        with pytest.raises(NotReadyError) as raised:
+            run.wait_ready(DUE)
 
     assert "runs in a process of its own" in str(raised.value.__cause__)
 

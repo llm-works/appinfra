@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from threading import current_thread, main_thread
 from typing import Any
 
 from ....runtime import (
@@ -70,7 +71,9 @@ class Uvicorn(Service):
 
     def setup(self) -> None:
         """Take the logger of the run's task: a logger is not sent across."""
-        if self._inbox is not None:  # a subprocess's copy has none
+        # Its logging replaces the process's, so it needs one to itself: only
+        # there a service runs on the main thread
+        if self._client is not None and current_thread() is not main_thread():
             raise ConfigError("a server with IPC runs in a process of its own")
         self._lg = this_task().lg
 

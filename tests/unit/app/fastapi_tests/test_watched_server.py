@@ -67,6 +67,23 @@ def test_a_stopped_startup_logs_errors_not_its_cancellation(
 
 
 @pytest.mark.asyncio
+async def test_a_stopped_startups_logger_is_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The program's own dictConfig() turns off the loggers it finds."""
+    monkeypatch.setattr(_stopped_log, "disabled", True)
+    stopping = MagicMock(stopped=AsyncMock())  # set already
+    server = WatchedServer(uvicorn.Config(app=MagicMock()), stopping, AsyncMock(), DUE)
+    server.lifespan = MagicMock()
+
+    with patch.object(uvicorn.Server, "startup", new=_never_started):
+        await server.startup()
+
+    assert server.lifespan.logger is _stopped_log
+    assert not _stopped_log.disabled
+
+
+@pytest.mark.asyncio
 async def test_a_startup_not_done_within_the_start_timeout_fails() -> None:
     """The run fails, a failure its restart policy counts."""
     serving = AsyncMock()

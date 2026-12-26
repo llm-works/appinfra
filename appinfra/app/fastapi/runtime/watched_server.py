@@ -60,6 +60,7 @@ class WatchedServer(uvicorn.Server):
         except TimeoutError:
             if self._stopping.is_set():
                 self.should_exit = True
+                _stopped_log.disabled = False  # by a program's dictConfig(), say
                 self.lifespan.logger = _stopped_log
                 return
             raise StartTimeoutError(
