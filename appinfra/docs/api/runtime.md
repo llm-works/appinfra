@@ -82,8 +82,10 @@ with Runtime(lg) as rt:
    with `await this_task().call(fn)` ([Calling either kind](runtime/tasks.md#calling-either-kind)).
 4. **A function for another process is defined at module level**, and the main script starts its
    runtime under `if __name__ == "__main__":` ([Processes](runtime/processes.md#process-tasks)).
-5. **What must stop with a task is spawned in a `Scope` the task owns.** Any other task it spawns
-   is its peer, and runs on ([Scope](runtime/scopes.md#scope)).
+5. **What must stop with a task is spawned in a `Scope` the task owns**
+   ([Scope](runtime/scopes.md#scope)). Any other task it spawns is its peer, and runs on, but for a
+   `LOCAL` one in a process task's child, which stops with that process task
+   ([What a child spawns](runtime/processes.md#what-a-child-spawns)).
 6. **A task of a `Pool` never waits for another task of that pool**: with every slot held by a
    waiting task, none ends ([Deadlocks](runtime/threads.md#deadlocks)).
 7. **A pickle method or a log handler never blocks.** It may run on the I/O thread, which delivers
