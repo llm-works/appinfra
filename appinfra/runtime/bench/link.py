@@ -136,8 +136,13 @@ class _Plan:
 
     @property
     def senders(self) -> int:
-        """The tasks that send at once: with recv(), the receivers are many."""
+        """The tasks that send at once: many, but with recv()."""
         return 1 if self.way == "recv" else self.tasks
+
+    @property
+    def receivers(self) -> int:
+        """The tasks that receive at once: many only with recv()."""
+        return self.tasks if self.way == "recv" else 1
 
     @property
     def sends(self) -> int:
@@ -180,7 +185,7 @@ def take(
     get = source.get if queued else functools.partial(source.recv, timeout=DUE)
     reached.send(time.perf_counter(), timeout=DUE)
     for _ in range(ROUNDS):
-        _at_once(this_task(), get, plan.tasks, plan.each)
+        _at_once(this_task(), get, plan.receivers, plan.sends // plan.receivers)
         reached.send(time.perf_counter(), timeout=DUE)
     for _ in range(plan.samples):
         get()

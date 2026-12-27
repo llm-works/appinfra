@@ -18,7 +18,14 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime import ChanClosedError, ProcessExitError, Runtime
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ProcessExitError,
+    Runtime,
+    Target,
+    this_task,
+)
 from appinfra.runtime.bench import Load, link_rates
 from appinfra.runtime.bench import link as link_module
 from tests.helpers.lg import quiet_lg
@@ -139,6 +146,32 @@ def test_a_killed_child_raises_how_it_ended(monkeypatch: pytest.MonkeyPatch) -> 
     with Runtime(quiet_lg()) as rt, pytest.raises(ProcessExitError) as raised:
         link_module._stream(rt, Load(b"x"), plan)
     assert raised.value.exitcode == -signal.SIGKILL
+
+
+class Taken(list[int]):
+    """A source of values: the id of the task that took each."""
+
+    def get(self) -> None:
+        """Take one, as from a Queue."""
+        self.append(this_task().id)
+
+    def recv(self, timeout: float) -> None:
+        """Take one, as from a Chan."""
+        self.get()
+
+
+@pytest.mark.parametrize(
+    ("way", "receivers"), [("post", 1), ("send", 1), ("recv", 4), ("queue", 1)]
+)
+def test_many_tasks_receive_only_with_recv(
+    monkeypatch: pytest.MonkeyPatch, way: str, receivers: int
+) -> None:
+    monkeypatch.setattr(link_module, "ROUNDS", 1)
+    plan, taken = link_module._Plan(way, tasks=4, each=3, samples=0), Taken()
+    args = (plan, taken, Chan(1), Chan(None))
+    with Runtime(quiet_lg()) as rt:
+        rt.spawn(link_module.take, *args, target=Target.LOCAL).wait(timeout=10.0)
+    assert (len(taken), len(set(taken))) == (12, receivers)
 
 
 @pytest.mark.parametrize("senders", [1, 2])
