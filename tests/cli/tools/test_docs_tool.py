@@ -396,6 +396,30 @@ class TestDocsListTool:
             assert "GUIDES:" in captured.out
             assert "setup" in captured.out
 
+    @pytest.mark.integration
+    def test_lists_a_subdirectorys_pages_after_the_page_it_belongs_to(self, tmp_path):
+        """Test each page is listed once, by the topic `docs show` finds it with."""
+        pages = ("api/run", "api/run/tasks", "api/run/chans", "api/runner", "top")
+        for page in pages:
+            path = tmp_path / f"{page}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# {page}")
+        out = Mock()
+        tool = DocsListTool(out=out)
+        tool._parsed_args = Mock()
+        module = "appinfra.cli.tools.docs_tool"
+
+        with (
+            patch(f"{module}.get_docs_dir", return_value=tmp_path),
+            patch(f"{module}.get_examples_dir", return_value=tmp_path / "none"),
+        ):
+            tool.run()
+
+        lines = [call.args[0] for call in out.write.call_args_list if call.args]
+        topics = [line.split()[0] for line in lines if line.startswith("  ")]
+        assert topics == ["run", "run/chans", "run/tasks", "runner", "top"]
+        assert all(find_doc(tmp_path, topic) for topic in topics)
+
 
 # =============================================================================
 # Test DocsShowTool

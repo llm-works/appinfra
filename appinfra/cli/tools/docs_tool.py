@@ -210,9 +210,11 @@ class DocsListTool(Tool):
 
         docs_dir = get_docs_dir()
         if docs_dir.exists():
-            self._list_section("GUIDES:", docs_dir / "guides")
-            self._list_section("API REFERENCE:", docs_dir / "api", skip_index=True)
-            self._list_section("OTHER DOCS:", docs_dir, skip_index=True)
+            api = docs_dir / "api"
+            self._list_section("GUIDES:", docs_dir / "guides", "**/*.md")
+            self._list_section("API REFERENCE:", api, "**/*.md", skip_index=True)
+            # Not its subdirectories: they are the sections above
+            self._list_section("OTHER DOCS:", docs_dir, "*.md", skip_index=True)
 
         self._list_examples()
 
@@ -222,15 +224,19 @@ class DocsListTool(Tool):
         return 0
 
     def _list_section(
-        self, header: str, directory: Path, skip_index: bool = False
+        self, header: str, directory: Path, pattern: str, skip_index: bool = False
     ) -> None:
-        """List markdown files in a directory section."""
+        """List the markdown files in *directory* that match *pattern*, by topic."""
         self.out.write(header)
         if directory.exists():
-            for md_file in sorted(directory.glob("*.md")):
+            # Without the suffix, "run" sorts before "run/tasks"
+            for md_file in sorted(
+                directory.glob(pattern), key=lambda f: f.with_suffix("")
+            ):
                 if skip_index and md_file.stem == "index":
                     continue
-                self.out.write(f"  {md_file.stem:<35} {extract_title(md_file)}")
+                topic = md_file.relative_to(directory).with_suffix("").as_posix()
+                self.out.write(f"  {topic:<35} {extract_title(md_file)}")
             # Also list LICENSE if present (non-.md file)
             license_file = directory / "LICENSE"
             if license_file.exists() and license_file.is_file():

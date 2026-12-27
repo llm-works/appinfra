@@ -60,7 +60,7 @@ class Scope(Branch[T], Generic[T]):
     tasks spawns through this_task() is in the scope too, and a task's failure
     stays with it. Owned by a task, a cancel or kill of that one reaches every
     task of the scope, a level down, also once it has ended; its end alone
-    stops none. See docs/api/runtime.md.
+    stops none. See docs/api/runtime/scopes.md.
 
     Example:
         with Scope(this_task()) as scope:
