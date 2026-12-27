@@ -599,6 +599,34 @@ class TestDocsShowTool:
             captured = capsys.readouterr()
             assert "print('hello from example')" in captured.out
 
+    @pytest.mark.integration
+    @pytest.mark.parametrize("name", ["tasks.py", "tasks.yaml"])
+    def test_a_directorys_hint_opens_the_file_and_not_a_page(self, tmp_path, name):
+        """Test the printed topic opens the listed file, though a page has its name."""
+        files = {
+            "docs/api/runtime/tasks.md": "page",
+            f"ex/13_runtime/{name}": "example",
+        }
+        for path, text in files.items():
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text(text)
+        out = Mock()
+        tool = DocsShowTool(out=out)
+        module = "appinfra.cli.tools.docs_tool"
+
+        with (
+            patch(f"{module}.get_docs_dir", return_value=tmp_path / "docs"),
+            patch(f"{module}.get_examples_dir", return_value=tmp_path / "ex"),
+        ):
+            tool._parsed_args = Mock(topic="13_runtime")
+            tool.run()
+            hint = out.write.call_args.args[0]
+            tool._parsed_args = Mock(topic=hint.split()[-1])
+            tool.run()
+
+        assert hint.startswith("View with: appinfra docs show ")
+        assert out.write.call_args.args[0] == "example"
+
 
 # =============================================================================
 # Test DocsFindTool

@@ -337,7 +337,9 @@ class DocsShowTool(Tool):
             for f in all_files:
                 self.out.write(f"  {f.name}")
             self.out.write()
-            self.out.write(f"View with: appinfra docs show {all_files[0].stem}")
+            # In full: a page may have the bare name, and only .py may be left out
+            topic = f"{example_path.name}/{all_files[0].name}"
+            self.out.write(f"View with: appinfra docs show {topic}")
 
         return 0
 

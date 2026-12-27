@@ -74,9 +74,11 @@ with Runtime(lg) as rt:
 
 1. **A thread task gives its stop to every channel wait**: `jobs.recv(stop=this_task().stop)`.
    Without it the wait goes on past a cancel ([StopSignal](runtime/tasks.md#stopsignal)).
-2. **A task returns within its cancel's timeout**, 5 s by default. Nothing can interrupt a function
+2. **A task returns within its cancel's timeout**, 5 s by default. When the cancel comes from the
+   task that owns its `Scope`, it has less: 2.9 s, and 1.7 s a level further down
+   ([A cancel's timeout](runtime/stopping.md#a-cancels-timeout)). Nothing can interrupt a function
    on a thread: one that runs on is [lost](runtime/tasks.md#lost-tasks). Work that must be killable
-   runs with `Target.ISOLATED` ([A cancel's timeout](runtime/stopping.md#a-cancels-timeout)).
+   runs with `Target.ISOLATED`.
 3. **A coroutine never blocks its event loop**, which every async task shares. It uses the `await`
    forms ([Refused waits](runtime/tasks.md#refused-waits)), and calls a plain function that blocks
    with `await this_task().call(fn)` ([Calling either kind](runtime/tasks.md#calling-either-kind)).
@@ -90,9 +92,9 @@ with Runtime(lg) as rt:
    waiting task, none ends ([Deadlocks](runtime/threads.md#deadlocks)).
 7. **A pickle method or a log handler never blocks.** It may run on the I/O thread, which delivers
    everything between processes ([The I/O thread](runtime/threads.md#the-io-thread)).
-8. **A finalizer never spawns, cancels, kills or joins**: not a `__del__`, a `weakref.finalize()`
-   callback, or the cleanup of a dropped generator. It can hang the program
-   ([Deadlocks](runtime/threads.md#deadlocks)).
+8. **A finalizer calls nothing on a task, a scope, a pool, a channel or the runtime**: not a
+   `__del__`, a `weakref.finalize()` callback, or the cleanup of a dropped generator. It can hang
+   the program ([Deadlocks](runtime/threads.md#deadlocks)).
 9. **SIGTERM goes to the main process alone.** A child that gets it ends at once, with no cleanup.
    Under systemd that takes `KillMode=mixed`
    ([Ctrl-C and SIGTERM](runtime/stopping.md#ctrl-c-and-sigterm)).
@@ -103,14 +105,18 @@ To run something:
 
 | Need | Use |
 |------|-----|
-| One function, on a thread or the event loop | [`rt.spawn()`](runtime/tasks.md#spawning), or `this_task().spawn()` in a task |
+| One function, on a thread or the event loop | [`rt.spawn()`](runtime/tasks.md#spawning) with `target=Target.LOCAL`, or `this_task().spawn()` with it in a task |
 | One that can be killed, or may crash | the same with [`target=Target.ISOLATED`](runtime/processes.md#process-tasks) |
-| CPU-bound Python on every core | a [`Scheduler`](runtime/scheduler.md#scheduler) |
+| CPU-bound Python on every core | a [`Scheduler`](runtime/scheduler.md#scheduler); a runtime from `Factory`, such as an App's, has one: `target=Target.SCHED` |
 | Tasks that stop together, or with the task that spawned them | a [`Scope`](runtime/scopes.md#scope) |
 | A batch: every result, or the first failure and the rest cancelled | a [`Group`](runtime/scopes.md#group) |
 | At most N at once, for work that keeps coming | a [`Pool`](runtime/scopes.md#pool) |
 | Tasks that start once something has happened | an [`After`](runtime/scopes.md#after) |
 | Long-running services that depend on each other, with restarts | [`Services`](service.md) |
+
+With no `target`, a task runs where the runtime's `default_target` says: in this process on a
+`Runtime(lg)`, in a worker on one from `Factory`, such as an App's
+([Configuration](#configuration)).
 
 They combine: a `Group`, a `Pool` and an `After` each take what they spawn on, a `Runtime`,
 `this_task()`, a `Scheduler`, a `Pool` or an `After`, and the `spawn()` of each takes `scope=`.
@@ -228,49 +234,50 @@ runtime:
 
 | Name | Kind |
 |------|------|
-| `Runtime` | runs tasks: `start`, `spawn`, `cancel`, `kill`, `join`, `ajoin`, `config`, `lg`, `spawner`, `process_context`, context manager |
-| `Config`, `ProcessConfig` | what a runtime is configured with: start method, stop and kill timeouts, default target |
-| `NotRunningError` | a `RuntimeError`: `spawn()` on a runtime that is not running |
-| `Factory` | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `inbox(name, key)`; `runtime_config(name)`, `scheduler_config(name, policy)`, `inbox_config(name)` |
-| `SchedulerConfig` | a Scheduler's `kind` and `policy`; `from_config(section, policy)` |
-| `Task` | the handle `spawn()` returns |
-| `Target` | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
-| `TaskKind` | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
-| `TaskState` | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST`, and `ENDED` where the outcome is not told |
-| `TaskProcess`, `ProcessDetail` | a process task's child, and its `pid`, `exitcode`, `alive` |
-| `process_context()` | a multiprocessing context for what is shared with a child before any runtime exists |
-| `Lazy` | a value built in the child from a factory's name and a picklable config: `resolve()` |
-| `TaskDone` | `(task_id, name, result, error, overdue, cancelled)`, sent on `done` |
-| `this_task()`, `TaskContext` | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
-| `Spawner` | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an `After` |
-| `StopSignal`, `StoppedError` | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
-| `uninterrupted` | marks an async function that a stop is not to cancel: it sees its stop and returns |
-| `sync_lane` | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` counts toward `max_threads` |
+| [`Runtime`](#quick-start) | runs tasks: `start`, `spawn`, `cancel`, `kill`, `join`, `ajoin`, `config`, `lg`, `spawner`, `process_context`, context manager |
+| [`Config`](#configuration), [`ProcessConfig`](#configuration) | what a runtime is configured with: start method, stop and kill timeouts, default target |
+| [`NotRunningError`](runtime/tasks.md#spawning) | a `RuntimeError`: `spawn()` on a runtime that is not running |
+| [`RuntimeFailedError`](runtime/threads.md#when-a-thread-of-the-runtimes-dies) | a `NotRunningError`: a thread of the runtime's own ended with an exception, its `__cause__`; raised by `spawn()`, by `join()` and on leaving `with Runtime(...)` |
+| [`Factory`](#configuration) | what a runtime section describes, by name: `runtime(name, policy)`, which starts with a Scheduler for its spawner and logs as `runtime` or `runtime/<name>`; `scheduler(rt, name, policy)`; `pool(spawner, name)`; `inbox(name, key)`; `runtime_config(name)`, `scheduler_config(name, policy)`, `inbox_config(name)` |
+| [`SchedulerConfig`](#configuration) | a Scheduler's `kind` and `policy`; `from_config(section, policy)` |
+| [`Task`](runtime/tasks.md#the-task-handle) | the handle `spawn()` returns |
+| [`Target`](runtime/tasks.md#spawning) | where `spawn()` runs a task: `LOCAL`, `SCHED`, `ISOLATED` |
+| [`TaskKind`](runtime/tasks.md#the-task-handle) | what a task runs as: `LOOP`, `THREAD`, `PROCESS` |
+| [`TaskState`](runtime/tasks.md#the-task-handle) | where a task is, `Task.state`: `PENDING`, `RUNNING`, `STOPPING`, `SUCCEEDED`, `FAILED`, `STOPPED`, `LOST`, and `ENDED` where the outcome is not told |
+| [`TaskProcess`](runtime/processes.md#process-tasks), [`ProcessDetail`](runtime/processes.md#process-tasks) | a process task's child, and its `pid`, `exitcode`, `alive` |
+| [`process_context()`](runtime/processes.md#process-tasks) | a multiprocessing context for what is shared with a child before any runtime exists |
+| [`Lazy`](runtime/processes.md#lazy) | a value built in the child from a factory's name and a picklable config: `resolve()` |
+| [`TaskDone`](runtime/tasks.md#spawn-options) | `(task_id, name, result, error, overdue, cancelled)`, sent on `done` |
+| [`this_task()`](runtime/tasks.md#inside-a-task), [`TaskContext`](runtime/tasks.md#inside-a-task) | the current task: its `id`, `name`, `lg` and `stop`, and `spawn()` for tasks on its runtime |
+| [`Spawner`](runtime/tasks.md#inside-a-task) | the protocol of what spawns tasks: a `Runtime`, `this_task()`, a `Scheduler`, a `Pool` or an `After` |
+| [`StopSignal`](runtime/tasks.md#stopsignal), [`StoppedError`](runtime/tasks.md#stopsignal) | a task's stop, given to a wait as `stop=`, and the error it ends the wait with |
+| [`uninterrupted`](runtime/tasks.md#stopsignal) | marks an async function that a stop is not to cancel: it sees its stop and returns |
+| [`sync_lane`](runtime/tasks.md#sync_lane) | marks an async function whose work is done in plain calls: its task holds one thread for them, and on a `Scheduler` counts toward `max_threads` |
 | `loop_closing()` | true on a runtime's event loop once it is closing and cancelling the tasks left on it: a task cancelled then calls nothing it would wait for, as the loop's last wait has no bound |
-| `Promise` | a value settled one time and waited for by any number of callers, in any process |
-| `ProcessExitError` | a process task's child exited without an outcome; `exitcode` |
-| `TaskLostError` | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
-| `SchedulerFullError` | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later or one the policy's `place()` finds no worker for |
-| `PoolFullError` | a `RuntimeError`: a task past the `limit` and `capacity` of a `Pool`, raised by `spawn()`, or by `wait()` for one that came to the pool from a gate in front |
-| `WorkerNotReadyError` | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
-| `Chan`, `ChanClosedError` | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
-| `select`, `aselect`, `ChanRecv`, `ChanSend` | select and its cases |
-| `Latest` | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |
-| `ChanReply` | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
-| `Inbox` | requests from any process, each answered by its key: `recv`, `arecv`, iteration, `reply`, `areply`, `fail`, `gone`, `client`, `pending_count`, `close` |
-| `InboxClient` | makes requests of an `Inbox`, in any process: `submit`, `stream`, `asubmit`, `astream`, `config`, `pending_count` |
-| `InboxConfig`, `BacklogError` | an `Inbox`'s limits: `max_unread`, `max_pending`, `response_timeout`; and the error of a request ended as its caller left too much unread |
-| `Correlator`, `ChanResponseError` | request and reply by key over a caller's message stream, and a failed reply's error |
-| `Group` | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
-| `Scope` | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, `on_cancel`, context manager |
-| `ScopeCancel` | a cancel of a `Scope`, as its `on_cancel()` is given it, to say when each task is told: `hold`, `tell` |
-| `Shutdown` | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
-| `TimeoutPolicy` | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
-| `TimeoutContext` | a task a cancel reaches, as its policy's `give()` sees it: `policy`, `default`, `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `requested`, `limit` |
-| `Pool` | a gate in front of a spawner, at most `limit` of its tasks at once, the rest, at most `capacity`, pending: `spawn` |
-| `After` | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
-| `Scheduler` | tasks in worker processes: `spawn`, `load` |
-| `SchedulerPolicy`, `SchedulerLane`, `SchedulerLoad`, `WorkerLoad` | what a scheduler decides, and the snapshot it decides from: `lane`, `has_room`, `place`, `start`, `retire`, `next_check` |
+| [`Promise`](runtime/channels.md#promise) | a value settled one time and waited for by any number of callers, in any process |
+| [`ProcessExitError`](runtime/processes.md#process-tasks) | a process task's child exited without an outcome; `exitcode` |
+| [`TaskLostError`](runtime/tasks.md#lost-tasks) | a task was still running after its hard stop: what it ended with, for the runtime; `task_id` |
+| [`SchedulerFullError`](runtime/scheduler.md#policy) | a `RuntimeError`: a task past the limits of a `Scheduler`'s policy, raised by `spawn()`, or by `wait()` for one launched later or one the policy's `place()` finds no worker for |
+| [`PoolFullError`](runtime/scopes.md#pool) | a `RuntimeError`: a task past the `limit` and `capacity` of a `Pool`, raised by `spawn()`, or by `wait()` for one that came to the pool from a gate in front |
+| [`WorkerNotReadyError`](runtime/scheduler.md#scheduler) | a `Scheduler` worker was not ready within its policy's `ready_timeout` |
+| [`Chan`](runtime/channels.md#chan), [`ChanClosedError`](runtime/channels.md#chan) | a channel, which can cross into process tasks unless made with `process=False`, and the error a closed one raises |
+| [`select`](runtime/channels.md#select), [`aselect`](runtime/channels.md#select), [`ChanRecv`](runtime/channels.md#select), [`ChanSend`](runtime/channels.md#select) | select and its cases |
+| [`Latest`](runtime/channels.md#latest) | one value, the newest, read and waited on by any number of readers: `get`, `set`, `wait`, `awaited`, `follow`, `close` |
+| [`ChanReply`](runtime/channels.md#request-and-reply) | the one answer to one request, carried with it: `answer`, `fail`, `wait`, awaitable; `Chan.call()` and `acall()` make one, send the request, and wait for its answer |
+| [`Inbox`](runtime/channels.md#inbox) | requests from any process, each answered by its key: `recv`, `arecv`, iteration, `reply`, `areply`, `fail`, `gone`, `client`, `pending_count`, `close` |
+| [`InboxClient`](runtime/channels.md#inbox) | makes requests of an `Inbox`, in any process: `submit`, `stream`, `asubmit`, `astream`, `config`, `pending_count` |
+| [`InboxConfig`](runtime/channels.md#inbox), [`BacklogError`](runtime/channels.md#inbox) | an `Inbox`'s limits: `max_unread`, `max_pending`, `response_timeout`; and the error of a request ended as its caller left too much unread |
+| [`Correlator`](runtime/channels.md#correlator), [`ChanResponseError`](runtime/channels.md#correlator) | request and reply by key over a caller's message stream, and a failed reply's error |
+| [`Group`](runtime/scopes.md#group) | tasks spawned and waited for together, at most `limit` at once: `spawn`, `wait` |
+| [`Scope`](runtime/scopes.md#scope) | tasks stopped together, with their owner's cancel too, each spawned by its `spawn` or with it as `scope=`: `spawn`, `tasks`, `task`, `cancel`, `kill`, `join`, `ajoin`, `alive`, `on_cancel`, context manager |
+| [`ScopeCancel`](runtime/scopes.md#when-each-task-is-told-to-stop) | a cancel of a `Scope`, as its `on_cancel()` is given it, to say when each task is told: `hold`, `tell` |
+| [`Shutdown`](runtime/stopping.md#stopping-a-runtime) | the protocol of what is stopped and waited for: `cancel(timeout)`, `kill()`, `join(timeout)`; a `Task`, a `Scope` or a `Runtime` |
+| [`TimeoutPolicy`](runtime/stopping.md#a-cancels-timeout) | what a cancel gives each task it reaches, a timeout and a `kill_timeout`: `Reduced(timeout, share=0.7)`, the default, `Flat(timeout)`, or a subclass of one's own with its `give()` |
+| [`TimeoutContext`](runtime/stopping.md#a-cancels-timeout) | a task a cancel reaches, as its policy's `give()` sees it: `policy`, `default`, `name`, `kind`, `level`, `height`, `owners`, `elapsed`, `requested`, `limit` |
+| [`Pool`](runtime/scopes.md#pool) | a gate in front of a spawner, at most `limit` of its tasks at once, the rest, at most `capacity`, pending: `spawn` |
+| [`After`](runtime/scopes.md#after) | a gate in front of a spawner, its tasks pending until a `Promise` is settled: `spawn` |
+| [`Scheduler`](runtime/scheduler.md#scheduler) | tasks in worker processes: `spawn`, `load` |
+| [`SchedulerPolicy`](runtime/scheduler.md#policy), [`SchedulerLane`](runtime/scheduler.md#policy), [`SchedulerLoad`](runtime/scheduler.md#policy), [`WorkerLoad`](runtime/scheduler.md#policy) | what a scheduler decides, and the snapshot it decides from: `lane`, `has_room`, `place`, `start`, `retire`, `next_check` |
 
 ## Known Issues
 
