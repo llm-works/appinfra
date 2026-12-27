@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from ...log import Logger
 from ..chan import Chan
+from ..config import Config
 from ..core.runtime import Runtime
 from ..core.task import Target, Task
 from .measure import (
@@ -160,10 +161,10 @@ def loop_latencies(tasks: Runtime, count: int) -> Latencies:
     )
 
 
-def loop_runtime_rates(lg: Logger, count: int) -> tuple[float, float]:
+def loop_runtime_rates(lg: Logger, config: Config, count: int) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* parked tasks on a
     runtime of its own, and tasks per second its one cancel().join() then ends."""
-    return spawn_and_stop_rates(lg, count, _spawn_parked, timeout=60.0)
+    return spawn_and_stop_rates(lg, config, count, _spawn_parked, timeout=60.0)
 
 
 async def _doubler(inbox: Chan[int], outbox: Chan[int]) -> None:
