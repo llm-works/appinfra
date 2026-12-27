@@ -26,6 +26,8 @@ import pytest
 from appinfra.log import LogConfig, LoggerFactory
 from appinfra.runtime import Runtime
 from appinfra.runtime.bench import (
+    LOADS,
+    least_round_trip,
     link_rates,
     loop_rates,
     loop_round_trip_rate,
@@ -183,16 +185,16 @@ class TestLinkCost:
     """No floors, as for process tasks: the numbers are for reading, next to
     their baselines. The measurements run to their end."""
 
-    def test_values_to_a_chan_homed_in_a_child(self, prt):
-        rates = link_rates(prt, TASKS)
+    def test_values_to_another_process(self, prt):
+        rates = link_rates(prt, LOADS["200 B"](), TASKS)
 
-        assert rates.size == 200  # what it measured: the default value size
-        for way in ("queue", "post", "send"):
+        for way in ("post", "send", "recv", "queue"):
             stream = getattr(rates, way)
-            print(
-                f"\n{way}: {stream.sender * 1e6:,.1f} us per value at the sender,"
-                f" {stream.delivered:,.0f}/s delivered"
-            )
-            assert stream.sender > 0 and stream.delivered > 0
-        print(f"\nround trip, least: {rates.least_round_trip * 1e6:,.1f} us")
-        assert rates.least_round_trip > 0
+            print(f"\n{way}: {stream.rate:,.0f}/s, {stream.latency * 1e6:,.1f} us")
+            assert stream.rate > 0 and stream.latency > 0
+
+    def test_least_round_trip(self):
+        least = least_round_trip(TASKS, bytes(200))
+
+        print(f"\nround trip, least: {least * 1e6:,.1f} us")
+        assert least > 0

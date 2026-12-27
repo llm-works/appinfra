@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The link benchmark's least round trip, when its child cannot start or
-does not answer."""
+"""The link benchmark: its values arrive by every way; its least round trip,
+when its child cannot start or does not answer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,10 @@ from typing import Any
 
 import pytest
 
+from appinfra.runtime import Runtime
+from appinfra.runtime.bench import Load, link_rates
 from appinfra.runtime.bench import link as link_module
+from tests.helpers.lg import quiet_lg
 
 _ROOT = Path(__file__).parents[3]  # where tests.helpers imports from
 
@@ -49,7 +52,7 @@ def test_a_child_that_cannot_start_raises_its_own_error(
     monkeypatch.setattr(link_module, "_context", _Context)
     monkeypatch.setattr(link_module.socket, "socketpair", recorded)
     with pytest.raises(OSError, match="no fork"):
-        link_module._socket_round_trip(1, b"x")
+        link_module.least_round_trip(1, b"x")
     assert len(made) == 2
     assert all(end.fileno() == -1 for end in made)  # both closed
 
@@ -80,5 +83,16 @@ def test_a_child_that_does_not_answer_times_out_and_is_reaped(
     monkeypatch.setattr(link_module, "DUE", 0.2)
     monkeypatch.setattr(link_module, "echo", hang)
     with pytest.raises(TimeoutError):
-        link_module._socket_round_trip(1, b"x")
+        link_module.least_round_trip(1, b"x")
     assert multiprocessing.active_children() == []
+
+
+@pytest.mark.parametrize("senders", [1, 2])
+def test_every_way_delivers_its_values(senders: int) -> None:
+    """A latency is of one sender: with several there is none."""
+    load = Load([1, 2, 3], holds=3, tasks=senders)
+    with Runtime(quiet_lg()) as rt:
+        rates = link_rates(rt, load, count=12)
+    for stream in (rates.post, rates.send, rates.recv, rates.queue):
+        assert stream.rate > 0
+        assert (stream.latency is None) == (senders > 1)
