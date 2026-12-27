@@ -51,7 +51,7 @@ from appinfra.runtime.core.ids import BLOCK_SIZE
 from appinfra.runtime.relay import ThreadRelay
 from tests.helpers.crash import crash
 from tests.helpers.lg import quiet_lg
-from tests.helpers.rt_io import as_rt_io, running_io
+from tests.helpers.rt_io import WIRE, as_rt_io, running_io
 from tests.helpers.runtime import local_config
 from tests.helpers.wait import wait_until
 
@@ -708,7 +708,7 @@ class TestStop:
             process_module._child(
                 (1, None, None, called.set, ()),
                 (MagicMock(), None),
-                controls_module.Linked(far, MagicMock(), child_log, 0, 1),
+                controls_module.Linked(far, MagicMock(), child_log, 0, 1, WIRE),
                 MagicMock(),  # the call is skipped: nothing spawns
                 False,  # this process: pytest keeps its group
             )
@@ -822,7 +822,7 @@ class TestAsk:
         answers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         with running_io() as io, log, child_log:
             parent = near.open(io, lambda c, p: asked.set(), lambda c: None)
-            linked = controls_module.Linked(far, MagicMock(), child_log, 0, 1)
+            linked = controls_module.Linked(far, MagicMock(), child_log, 0, 1, WIRE)
             controls_module.open_child(linked)
             try:
                 controls_module.ask("spawn", None, answers.put)

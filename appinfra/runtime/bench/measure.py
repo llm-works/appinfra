@@ -7,6 +7,7 @@ bytes allocated per item, and the rates tasks spawn and end at."""
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import gc
 import math
 import threading
@@ -184,13 +185,14 @@ def spawn_and_cancel_rates(
 
 
 def spawn_and_stop_rates(
-    lg: Logger, count: int, spawn_parked: SpawnParked, timeout: float
+    lg: Logger, config: Config, count: int, spawn_parked: SpawnParked, timeout: float
 ) -> tuple[float, float]:
     """Tasks per second spawned and running, over *count* that *spawn_parked*
-    parks on a runtime of its own, and tasks per second its one
+    parks on a runtime of its own, of *config*, and tasks per second its one
     cancel(*timeout*).join() then ends."""
-    # LOCAL whatever the default: the tasks measured run in this process
-    with Runtime(lg, Config(default_target=Target.LOCAL)) as rt:
+    # LOCAL whatever *config* says: the tasks measured run in this process
+    local = dataclasses.replace(config, default_target=Target.LOCAL)
+    with Runtime(lg, local) as rt:
         _, spawn = spawn_parked(rt, count)
         began = time.perf_counter()
         rt.cancel(timeout).join()

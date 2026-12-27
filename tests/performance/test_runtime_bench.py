@@ -47,6 +47,7 @@ from tests.helpers.runtime import local_config
 # wakeups of a receive that polled every 0.1 s
 IDLE_WINDOW = 0.2
 LG = MagicMock()
+CONFIG = local_config()
 
 
 @pytest.fixture
@@ -94,7 +95,7 @@ class TestTaskCost:
     def test_runtime_spawn_and_stop_rate(self):
         """spawn() into a runtime of its own, then one stop() of it."""
         floor = 5_000 * RATE_SHARE
-        spawn, stop = rates_over(floor, lambda: loop_runtime_rates(LG, TASKS))
+        spawn, stop = rates_over(floor, lambda: loop_runtime_rates(LG, CONFIG, TASKS))
 
         print(f"\nruntime spawn: {spawn:,.0f}/s  stop: {stop:,.0f}/s ({TASKS:,})")
         assert spawn > floor, f"spawn: {spawn:,.0f}/s"
@@ -137,7 +138,9 @@ class TestThreadCost:
     def test_runtime_spawn_and_stop_rate(self):
         """spawn() into a runtime of its own, then one stop() of it."""
         floor = 2_000 * RATE_SHARE
-        spawn, stop = rates_over(floor, lambda: thread_runtime_rates(LG, THREADS))
+        spawn, stop = rates_over(
+            floor, lambda: thread_runtime_rates(LG, CONFIG, THREADS)
+        )
 
         print(f"\nruntime spawn: {spawn:,.0f}/s  stop: {stop:,.0f}/s ({THREADS:,})")
         assert spawn > floor, f"spawn: {spawn:,.0f}/s"
@@ -168,7 +171,7 @@ class TestProcessCost:
         assert spawn > 0 and cancel > 0
 
     def test_runtime_spawn_and_stop_rate(self, real_lg):
-        spawn, stop = process_runtime_rates(real_lg, PROCESSES)
+        spawn, stop = process_runtime_rates(real_lg, CONFIG, PROCESSES)
 
         print(f"\nruntime spawn: {spawn:,.1f}/s  stop: {stop:,.1f}/s ({PROCESSES:,})")
         assert spawn > 0 and stop > 0

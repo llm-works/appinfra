@@ -196,8 +196,9 @@ def posted(call_id: int) -> bool:
     return call_id < 0
 
 
-# On the link a frame is a tuple of its type's place here, then its fields:
-# several times cheaper to pickle than the frame itself
+# Pickled, a frame is a tuple of its type's place here, then its fields: several
+# times cheaper than the frame itself. A wire may encode a Call, a Result or a
+# Return its own way (wire.py): a field added to one is added there too
 _TYPES: tuple[type[Frame], ...] = (
     Call,
     Result,
@@ -230,7 +231,7 @@ _FIELDS = {kind: _fields_of(kind) for kind in _TYPES}
 
 
 def pack(frame: Frame) -> bytes:
-    """*frame* as its bytes on the link."""
+    """*frame* pickled, as unpack() reads it."""
     kind = type(frame)
     return pickle.dumps((_TAGS[kind], *_FIELDS[kind](frame)), pickle.HIGHEST_PROTOCOL)
 

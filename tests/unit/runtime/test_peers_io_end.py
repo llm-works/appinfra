@@ -9,6 +9,7 @@ from collections.abc import Callable
 from unittest.mock import MagicMock
 
 from appinfra.runtime.chan.peers import Peers
+from tests.helpers.rt_io import WIRE
 
 
 class _EndingIO(MagicMock):
@@ -20,5 +21,5 @@ class _EndingIO(MagicMock):
 
 
 def test_an_end_as_peers_registers_leaves_it_gone() -> None:
-    peers = Peers(MagicMock(), _EndingIO(), 1)
+    peers = Peers(MagicMock(), _EndingIO(), 1, WIRE)
     assert peers._io_gone  # Private: what take() waits on

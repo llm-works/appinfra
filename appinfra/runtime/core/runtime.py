@@ -161,7 +161,7 @@ class Runtime(_Runtime):
         if not io.at_end(functools.partial(self._io_ended, io)):
             self._io_ended(io)  # ended already
         self._io = io
-        self._peers = Peers(self._lg, io, MAIN)
+        self._peers = Peers(self._lg, io, MAIN, self._config.process.wire)
         self._handles = Handles(self._lg, io, self._end_hook, self._tree.lose)
         # Before spawns are taken: one with SCHED is refused until the spawner is set
         self._making = self._make_spawner is not None

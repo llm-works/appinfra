@@ -50,7 +50,7 @@ _BUFFER = 1 << 20
 _CHUNK = 1 << 18
 # The longest frame a caller's thread writes itself: its bytes are copied once,
 # and written under the connection's lock
-_DIRECT = 1 << 16
+MAX_DIRECT = 1 << 16
 # Queued chunks one write gathers, well under IOV_MAX (1024 on Linux and macOS)
 _GATHER = 64
 # The longest a select waits: an early wake finds nothing due and waits again;
@@ -586,8 +586,8 @@ class Conn:
     def send_now(self, payload: bytes) -> bool:
         """Write a frame of *payload* from the caller's thread, with no hand
         to the IO thread; False, and nothing sent, unless the connection is
-        open, no bytes wait ahead of the frame and it is at most _DIRECT long."""
-        if len(payload) > _DIRECT:
+        open, no bytes wait and the payload is at most MAX_DIRECT long."""
+        if len(payload) > MAX_DIRECT:
             return False
         data = framed(payload)
         # Under the lock: the thread writes only while _writing, and closes
@@ -688,7 +688,8 @@ class Conn:
             end = start + _HEADER.size + size
             if len(buf) < end:
                 break
-            frame = bytes(buf[start + _HEADER.size : end])
+            # Through a view: a slice of a bytearray would be a copy of its own
+            frame = bytes(memoryview(buf)[start + _HEADER.size : end])
             start = end
             self._io.guarded(lambda: self._on_frame(self, frame))
             if self._state is _CLOSED:  # the callback closed it, or lost it

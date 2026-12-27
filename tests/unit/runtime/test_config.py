@@ -13,6 +13,7 @@ import pytest
 
 from appinfra.dot_dict import DotDict
 from appinfra.runtime import Config, ProcessConfig, Reduced, Runtime, Target
+from appinfra.runtime.chan.wire import WIRES
 from tests.helpers.runtime import local_config
 
 
@@ -77,6 +78,11 @@ class TestConfig:
         with pytest.raises(ValueError, match="own_process_group"):
             ProcessConfig(own_process_group=bad)  # type: ignore[arg-type]
 
+    @pytest.mark.parametrize("bad", ["smoke", "", None, ["pickle"]])
+    def test_an_unknown_wire_is_refused_with_the_known_ones(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="wire must be one of .*'pickle'"):
+            ProcessConfig(wire=bad)  # type: ignore[arg-type]
+
     @pytest.mark.parametrize(
         "bad",
         [
@@ -139,6 +145,13 @@ class TestFromConfig:
         assert ProcessConfig().own_process_group  # out of the terminal's Ctrl-C
         config = Config.from_config({"process": {"own_process_group": False}})
         assert config.process.own_process_group is False
+
+    def test_the_wire_is_read_from_the_section(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(WIRES, "other", WIRES["pickle"])
+        config = Config.from_config({"process": {"wire": "other"}})
+        assert config.process.wire == "other"
 
     def test_a_config_section_is_read_as_a_mapping(self) -> None:
         section = DotDict({"process": {"method": "spawn"}, "stop_timeout": "1m"})

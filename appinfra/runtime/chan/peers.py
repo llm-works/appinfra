@@ -116,10 +116,10 @@ class _Awaiting:
 class Peers:
     """This process's links, keyed by the process at the other end."""
 
-    def __init__(self, lg: Logger, io: IO, me: int) -> None:
-        """The links of process *me*, served on *io*."""
-        self._io = io
-        self.me = me
+    def __init__(self, lg: Logger, io: IO, me: int, wire: str) -> None:
+        """The links of process *me*, served on *io*, each over the *wire* of
+        that name (WIRES): the same one in every process of a runtime."""
+        self._io, self.me, self.wire = io, me, wire
         # Main's: the making of the links between its children
         self.broker = Broker(lg, self) if me == MAIN else None
         # Guards _links, _departed, _handed, _named_on, _taking, _owed and

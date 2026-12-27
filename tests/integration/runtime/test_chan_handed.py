@@ -34,7 +34,7 @@ from appinfra.runtime.chan.link import GONE, Expect, Handed, Want, link
 from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.proxy import _ChanProxy
 from appinfra.runtime.chan.waiter import ThreadWaiter
-from tests.helpers.rt_io import NO_CONTROLS, running_io
+from tests.helpers.rt_io import NO_CONTROLS, WIRE, running_io
 from tests.helpers.wait import wait_until
 
 # Seconds a call expected to end now may take: the failure path, not a wait
@@ -86,14 +86,14 @@ def _encoded(endpoint: Endpoint, value: Any) -> bytes:
 
 def _peers(io: IO, me: int) -> Peers:
     """The links of process *me*, its log a mock."""
-    return Peers(MagicMock(), io, me)
+    return Peers(MagicMock(), io, me, WIRE)
 
 
 def _child(io: IO, main: Peers, child: int, lg: Any) -> tuple[Peers, Endpoint]:
     """Child *child*'s Peers and its link to main, main's end made too."""
     near, far = link()
     Endpoint(MagicMock(), io, near, NO_CONTROLS, main, child)
-    peers = Peers(lg, io, child)
+    peers = Peers(lg, io, child, WIRE)
     return peers, Endpoint(lg, io, far, NO_CONTROLS, peers, MAIN, fds=True)
 
 
@@ -252,7 +252,8 @@ class TestLinks:
             monkeypatch.setattr(io_module, "_CLOEXEC", 0)
         three.proxy(Chan(1))  # the link of A and B made
         for end in (three.link(three.a, B), three.link(three.b, A)):
-            assert not os.get_inheritable(end._conn._sock.fileno())  # Private
+            conn = end._wire._conn  # Private
+            assert not os.get_inheritable(conn._sock.fileno())
 
     def test_a_chan_handed_twice_is_one_proxy(self, three: Three) -> None:
         chan: Chan[int] = Chan(1)

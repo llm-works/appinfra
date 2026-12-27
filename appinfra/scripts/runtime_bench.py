@@ -15,11 +15,16 @@ over Chans. Last, what values of several kinds and sizes cost to send to another
 process: how many arrive per second, and how soon one does, by each way a Chan has,
 next to a multiprocessing.Queue. --only prints one of the three topics. See
 appinfra.runtime.bench and appinfra.service.bench.
+
+The runtimes measured, and their Schedulers, are configured as etc/infra.yaml's default
+one, which a variable overrides: INFRA_RUNTIME_DEFAULT_PROCESS_WIRE names the wire of the
+links measured.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import os
 import platform
@@ -43,8 +48,9 @@ from appinfra.log import Logger  # noqa: E402
 from appinfra.runtime import (  # noqa: E402
     Chan,
     Config,
+    Factory,
     Runtime,
-    SchedulerPolicy,
+    SchedulerConfig,
     Target,
     TaskDone,
     this_task,
@@ -226,8 +232,9 @@ class Bench(App):
             for name in _JOBS
             if (kind := name.split()[0]) in measured
         ]
-        self._log_start(len(jobs))
-        results = _run_jobs(self.lg, jobs, self.args.cores)
+        setup = self._setup()
+        self._log_start(len(jobs), setup)
+        results = _run_jobs(setup, jobs, self.args.cores)
         if results is None:
             return 1
         self.lg.info("jobs finished")
@@ -246,8 +253,16 @@ class Bench(App):
         items |= {_LINK: a.count}
         return {kind: (count, a.count) for kind, count in items.items()}
 
-    def _log_start(self, jobs: int) -> None:
-        """Log what is about to be measured, in *jobs* jobs."""
+    def _setup(self) -> _Setup:
+        """What to measure with: the config's default runtime and its Scheduler,
+        but LOCAL whatever it says, as the tasks measured run in their own process."""
+        factory = Factory(self.lg, self.config.get("runtime") or {})
+        config = factory.runtime_config()
+        config = dataclasses.replace(config, default_target=Target.LOCAL)
+        return _Setup(self.lg, config, factory.scheduler_config())
+
+    def _log_start(self, jobs: int, setup: _Setup) -> None:
+        """Log what is about to be measured, in *jobs* jobs, with *setup*."""
         a = self.args
         self.lg.info(
             "measuring",
@@ -258,20 +273,31 @@ class Bench(App):
                 "threads": a.threads,
                 "services": a.services,
                 "count": a.count,
+                "wire": setup.config.process.wire,
+                "scheduler": setup.scheduler.kind.value,
             },
         )
 
 
+@dataclass(frozen=True)
+class _Setup:
+    """What a measurement runs with: its logger, and the configs of its runtime
+    and of the Scheduler of one that has workers."""
+
+    lg: Logger
+    config: Config
+    scheduler: SchedulerConfig
+
+
 # A measurement's fields of its column, by name
 JobResult = dict[str, float | Latencies | None]
-# A measurement: from a logger, the number of items and the number of round trips
-Job = Callable[[Logger, int, int], JobResult]
+# A measurement: from its setup, the number of items and the number of round trips
+Job = Callable[[_Setup, int, int], JobResult]
 
 
-def _on_runtime(lg: Logger, measure: Callable[[Runtime, int], Any], n: int) -> Any:
+def _on_runtime(setup: _Setup, measure: Callable[[Runtime, int], Any], n: int) -> Any:
     """*measure*(runtime, *n*), on a runtime of its own."""
-    # LOCAL whatever the default: the tasks measured run in this process
-    with Runtime(lg, Config(default_target=Target.LOCAL)) as rt:
+    with Runtime(setup.lg, setup.config) as rt:
         return measure(rt, n)
 
 
@@ -281,93 +307,95 @@ def _pair(first: str, second: str, values: tuple[float, float]) -> JobResult:
 
 
 def _task_memory(
-    lg: Logger, cost_of: Callable[[Runtime, int], Any], n: int
+    setup: _Setup, cost_of: Callable[[Runtime, int], Any], n: int
 ) -> JobResult:
     """Memory per loop or thread task: net, and its part without appinfra and
     appinfra's."""
-    cost = _on_runtime(lg, cost_of, n)
+    cost = _on_runtime(setup, cost_of, n)
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-def _service_memory(lg: Logger, n: int, trips: int) -> JobResult:
+def _service_memory(setup: _Setup, n: int, trips: int) -> JobResult:
     """Memory per idle async service: net, and its part without appinfra and
     appinfra's."""
-    cost = _on_runtime(lg, lambda rt, n: service_cost(rt, lg, n), n)
+    cost = _on_runtime(setup, lambda rt, n: service_cost(rt, setup.lg, n), n)
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-# The Scheduler workers' policy
-_SCHED_POLICY = SchedulerPolicy()
-
-
-def _on_sched(lg: Logger, measure: Callable[[Runtime, int], Any], n: int) -> Any:
+def _on_sched(setup: _Setup, measure: Callable[[Runtime, int], Any], n: int) -> Any:
     """*measure*(runtime, *n*), on a runtime of its own with Scheduler workers,
-    each one up before: their start is paid once, not by what is measured."""
-    config = Config(default_target=Target.LOCAL)
-    with Runtime(lg, config, spawner=lambda rt: Scheduler(rt, _SCHED_POLICY)) as rt:
+    each one up before, and to the end whatever idle_timeout the config has:
+    their start is paid once, not by what is measured."""
+    lg, kind = setup.lg, setup.scheduler.kind
+    policy = dataclasses.replace(setup.scheduler.policy, idle_timeout=float("inf"))
+    with Runtime(
+        lg, setup.config, spawner=lambda rt: Scheduler(rt, policy, kind=kind)
+    ) as rt:
         # A worker of its own for each while fewer than max_workers run
-        service_rates(rt, lg, _SCHED_POLICY.max_workers, Idle, target=Target.SCHED)
+        service_rates(rt, lg, policy.max_workers, Idle, target=Target.SCHED)
         return measure(rt, n)
 
 
 # Runs a measurement on a runtime of its own: _on_runtime or _on_sched
-Runner = Callable[[Logger, Callable[[Runtime, int], Any], int], Any]
+Runner = Callable[[_Setup, Callable[[Runtime, int], Any], int], Any]
 
 
 def _service_rates(
-    lg: Logger, n: int, make: ServiceMaker, on: Runner, target: Target
+    setup: _Setup, n: int, make: ServiceMaker, on: Runner, target: Target
 ) -> JobResult:
     """Services *make* makes, on *target*, spawned until ready, and stopped by
     a cancel() of each."""
 
     def measure(rt: Runtime, n: int) -> tuple[float, float]:
-        return service_rates(rt, lg, n, make, target=target)
+        return service_rates(rt, setup.lg, n, make, target=target)
 
-    return _pair("start", "stop", on(lg, measure, n))
+    return _pair("start", "stop", on(setup, measure, n))
 
 
 def _service_stop_all(
-    lg: Logger, n: int, make: ServiceMaker, on: Runner, target: Target
+    setup: _Setup, n: int, make: ServiceMaker, on: Runner, target: Target
 ) -> JobResult:
     """Services *make* makes, on *target*, stopped by one cancel() of their
     Services."""
 
     def measure(rt: Runtime, n: int) -> float:
-        return service_stop_all_rate(rt, lg, n, make, target=target)
+        return service_stop_all_rate(rt, setup.lg, n, make, target=target)
 
-    return {"stop_all": on(lg, measure, n)}
+    return {"stop_all": on(setup, measure, n)}
 
 
 def _service_latency(
-    lg: Logger, make: ServiceMaker, on: Runner, target: Target
+    setup: _Setup, make: ServiceMaker, on: Runner, target: Target
 ) -> JobResult:
     """Start latencies of services *make* makes, on *target*, over _SAMPLES
     spawns."""
 
     def measure(rt: Runtime, n: int) -> Latencies:
-        return service_latencies(rt, lg, n, make, target=target)
+        return service_latencies(rt, setup.lg, n, make, target=target)
 
-    return {"latency": on(lg, measure, _SAMPLES)}
+    return {"latency": on(setup, measure, _SAMPLES)}
 
 
-def _service_trips(lg: Logger, trips: int, on: Runner, target: Target) -> JobResult:
+def _service_trips(setup: _Setup, trips: int, on: Runner, target: Target) -> JobResult:
     """Round trips between two async services on *target*."""
 
     def measure(rt: Runtime, trips: int) -> float:
-        return service_round_trip_rate(rt, lg, trips, target=target)
+        return service_round_trip_rate(rt, setup.lg, trips, target=target)
 
-    return {"trips": on(lg, measure, trips)}
+    return {"trips": on(setup, measure, trips)}
 
 
-def _latencies(lg: Logger, measure: Callable[[Runtime, int], Latencies]) -> JobResult:
+def _latencies(
+    setup: _Setup, measure: Callable[[Runtime, int], Latencies]
+) -> JobResult:
     """The start latencies *measure* takes over _SAMPLES spawns."""
-    return {"latency": _on_runtime(lg, measure, _SAMPLES)}
+    return {"latency": _on_runtime(setup, measure, _SAMPLES)}
 
 
-def _process_memory(lg: Logger, n: int, trips: int) -> JobResult:
+def _process_memory(setup: _Setup, n: int, trips: int) -> JobResult:
     """Memory per process task: what each more one costs, its child's private
     memory where the OS tells it apart (Linux), else its resident set."""
-    cost = _on_runtime(lg, process_cost, n)
+    cost = _on_runtime(setup, process_cost, n)
     return {"net": cost.resident if cost.private is None else cost.private}
 
 
@@ -381,10 +409,10 @@ _LINK_WAYS = {
 }
 
 
-def _link(load: str, lg: Logger, n: int, trips: int) -> JobResult:
+def _link(load: str, setup: _Setup, n: int, trips: int) -> JobResult:
     """The load named *load* sent to a child, some *n* values by each way: the
     values per second that arrived, and the seconds until one sent alone has."""
-    rates = _on_runtime(lg, lambda rt, n: link_rates(rt, LOADS[load](), n), n)
+    rates = _on_runtime(setup, lambda rt, n: link_rates(rt, LOADS[load](), n), n)
     fields: JobResult = {}
     for way in _LINK_WAYS:
         stream = getattr(rates, way)
@@ -396,93 +424,101 @@ def _link(load: str, lg: Logger, n: int, trips: int) -> JobResult:
 # around them instead of the long ones starting last
 _JOBS: dict[str, Job] = {
     # A runtime of their own: its stop is what stop, all measures
-    "process runtime": lambda lg, n, _: {"stop_all": process_runtime_rates(lg, n)[1]},
-    "process rates": lambda lg, n, _: _pair(
-        "start", "stop", _on_runtime(lg, process_rates, n)
+    "process runtime": lambda s, n, _: {
+        "stop_all": process_runtime_rates(s.lg, s.config, n)[1]
+    },
+    "process rates": lambda s, n, _: _pair(
+        "start", "stop", _on_runtime(s, process_rates, n)
     ),
     # The largest load takes longest
     **{f"{_LINK} {x}": functools.partial(_link, x) for x in reversed(LOADS)},
-    "async latency": lambda lg, n, _: _service_latency(
-        lg, Stamp, _on_runtime, Target.LOCAL
+    "async latency": lambda s, n, _: _service_latency(
+        s, Stamp, _on_runtime, Target.LOCAL
     ),
-    "sched latency": lambda lg, n, _: _service_latency(
-        lg, Stamp, _on_sched, Target.SCHED
+    "sched latency": lambda s, n, _: _service_latency(
+        s, Stamp, _on_sched, Target.SCHED
     ),
-    "sync latency": lambda lg, n, _: _service_latency(
-        lg, StampSync, _on_runtime, Target.LOCAL
+    "sync latency": lambda s, n, _: _service_latency(
+        s, StampSync, _on_runtime, Target.LOCAL
     ),
-    "sched rates": lambda lg, n, _: _service_rates(
-        lg, n, Idle, _on_sched, Target.SCHED
+    "sched rates": lambda s, n, _: _service_rates(s, n, Idle, _on_sched, Target.SCHED),
+    "sched stop": lambda s, n, _: _service_stop_all(
+        s, n, Idle, _on_sched, Target.SCHED
     ),
-    "sched stop": lambda lg, n, _: _service_stop_all(
-        lg, n, Idle, _on_sched, Target.SCHED
-    ),
-    "sched trips": lambda lg, _, t: _service_trips(lg, t, _on_sched, Target.SCHED),
-    "loop runtime": lambda lg, n, _: {"stop_all": loop_runtime_rates(lg, n)[1]},
+    "sched trips": lambda s, _, t: _service_trips(s, t, _on_sched, Target.SCHED),
+    "loop runtime": lambda s, n, _: {
+        "stop_all": loop_runtime_rates(s.lg, s.config, n)[1]
+    },
     "process memory": _process_memory,
-    "thread runtime": lambda lg, n, _: {"stop_all": thread_runtime_rates(lg, n)[1]},
-    "thread rates": lambda lg, n, _: _pair(
-        "start", "stop", _on_runtime(lg, thread_rates, n)
+    "thread runtime": lambda s, n, _: {
+        "stop_all": thread_runtime_rates(s.lg, s.config, n)[1]
+    },
+    "thread rates": lambda s, n, _: _pair(
+        "start", "stop", _on_runtime(s, thread_rates, n)
     ),
-    "loop rates": lambda lg, n, _: _pair(
-        "start", "stop", _on_runtime(lg, loop_rates, n)
-    ),
+    "loop rates": lambda s, n, _: _pair("start", "stop", _on_runtime(s, loop_rates, n)),
     "async memory": _service_memory,
-    "async stop": lambda lg, n, _: _service_stop_all(
-        lg, n, Idle, _on_runtime, Target.LOCAL
+    "async stop": lambda s, n, _: _service_stop_all(
+        s, n, Idle, _on_runtime, Target.LOCAL
     ),
-    "async rates": lambda lg, n, _: _service_rates(
-        lg, n, Idle, _on_runtime, Target.LOCAL
+    "async rates": lambda s, n, _: _service_rates(
+        s, n, Idle, _on_runtime, Target.LOCAL
     ),
-    "sync stop": lambda lg, n, _: _service_stop_all(
-        lg, n, IdleSync, _on_runtime, Target.LOCAL
+    "sync stop": lambda s, n, _: _service_stop_all(
+        s, n, IdleSync, _on_runtime, Target.LOCAL
     ),
-    "sync rates": lambda lg, n, _: _service_rates(
-        lg, n, IdleSync, _on_runtime, Target.LOCAL
+    "sync rates": lambda s, n, _: _service_rates(
+        s, n, IdleSync, _on_runtime, Target.LOCAL
     ),
-    "process latency": lambda lg, n, _: _latencies(lg, process_latencies),
-    "loop latency": lambda lg, n, _: _latencies(lg, loop_latencies),
-    "thread latency": lambda lg, n, _: _latencies(lg, thread_latencies),
-    "loop memory": lambda lg, n, _: _task_memory(lg, loop_cost, n),
-    "thread memory": lambda lg, n, _: _task_memory(lg, thread_cost, n),
-    "process trips": lambda lg, _, t: {
-        "trips": _on_runtime(lg, process_round_trip_rate, t)
+    "process latency": lambda s, n, _: _latencies(s, process_latencies),
+    "loop latency": lambda s, n, _: _latencies(s, loop_latencies),
+    "thread latency": lambda s, n, _: _latencies(s, thread_latencies),
+    "loop memory": lambda s, n, _: _task_memory(s, loop_cost, n),
+    "thread memory": lambda s, n, _: _task_memory(s, thread_cost, n),
+    "process trips": lambda s, _, t: {
+        "trips": _on_runtime(s, process_round_trip_rate, t)
     },
-    "thread trips": lambda lg, _, t: {
-        "trips": _on_runtime(lg, thread_round_trip_rate, t)
+    "thread trips": lambda s, _, t: {
+        "trips": _on_runtime(s, thread_round_trip_rate, t)
     },
-    "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
-    "async trips": lambda lg, _, t: _service_trips(lg, t, _on_runtime, Target.LOCAL),
-    f"{_LINK} least": lambda lg, _, t: {
+    "loop trips": lambda s, _, t: {"trips": _on_runtime(s, loop_round_trip_rate, t)},
+    "async trips": lambda s, _, t: _service_trips(s, t, _on_runtime, Target.LOCAL),
+    f"{_LINK} least": lambda s, _, t: {
         "trip": least_round_trip(t, LOADS[_LEAST]().value)
     },
 }
 
 
-def _job(name: str, count: int, trips: int) -> JobResult:
-    """In a process task's child: run the measurement *name*, logging through
-    the task's logger, whose records the bench's handlers emit."""
-    lg = this_task().lg
+def _job(
+    name: str, count: int, trips: int, config: Config, scheduler: SchedulerConfig
+) -> JobResult:
+    """In a process task's child: run the measurement *name* on a runtime of
+    *config*, its workers *scheduler*'s, logging through the task's logger, whose
+    records the bench's handlers emit."""
+    setup = _Setup(this_task().lg, config, scheduler)
     if name.startswith(("process", _LINK)):
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
-        with Runtime(lg) as rt:
+        with Runtime(setup.lg, config) as rt:
             rt.spawn(int, target=Target.ISOLATED).wait(timeout=120.0)
-    lg.debug("measuring", extra={"job": name, "items": count, "round_trips": trips})
-    return _JOBS[name](lg, count, trips)
+    setup.lg.debug(
+        "measuring", extra={"job": name, "items": count, "round_trips": trips}
+    )
+    return _JOBS[name](setup, count, trips)
 
 
 def _run_jobs(
-    lg: Logger, jobs: list[tuple[str, int, int]], cores: int
+    setup: _Setup, jobs: list[tuple[str, int, int]], cores: int
 ) -> dict[str, JobResult] | None:
     """Run each of *jobs* as a process task, at most *cores* at once, and
     return their results by name; None, logged, if one failed."""
+    lg = setup.lg
     results: dict[str, JobResult] = {}
     pending = list(jobs)
     ends: Chan[TaskDone] = Chan(None)
-    with Runtime(lg) as rt:
+    with Runtime(lg) as rt:  # not measured: on the defaults
         for _ in range(min(cores, len(pending))):
-            _spawn_job(rt, pending.pop(0), ends)
+            _spawn_job(rt, pending.pop(0), setup, ends)
         while len(results) < len(jobs):
             end = ends.recv()
             if end.error is not None:
@@ -494,7 +530,7 @@ def _run_jobs(
             results[str(end.name)] = end.result
             _log_column(lg, jobs, results, str(end.name))
             if pending:
-                _spawn_job(rt, pending.pop(0), ends)
+                _spawn_job(rt, pending.pop(0), setup, ends)
     return results
 
 
@@ -512,15 +548,19 @@ def _log_column(
         lg.info("measured", extra={"column": kind, "items": of_kind[0][1]})
 
 
-def _spawn_job(rt: Runtime, job: tuple[str, int, int], ends: Chan[TaskDone]) -> None:
-    """Spawn *job* on *rt* as a process task, its end sent on *ends*; it
-    logs under a logger named after it."""
+def _spawn_job(
+    rt: Runtime, job: tuple[str, int, int], setup: _Setup, ends: Chan[TaskDone]
+) -> None:
+    """Spawn *job*, which measures with the configs of *setup*, on *rt* as a process
+    task, its end sent on *ends*; it logs under a logger named after it."""
     name, count, trips = job
     rt.spawn(
         _job,
         name,
         count,
         trips,
+        setup.config,
+        setup.scheduler,
         name=name,
         done=ends,
         target=Target.ISOLATED,
@@ -672,6 +712,8 @@ app = (
     AppBuilder("runtime_bench")
     .with_main_cls(Bench)
     .with_description("What idle tasks of each kind cost")
+    .config.with_spec("llm-works", "appinfra", filename="infra.yaml")
+    .done()
     .logging(level="info")
     .cli(log_level=True, quiet=True)
     .build()
