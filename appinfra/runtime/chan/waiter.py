@@ -142,6 +142,27 @@ class ThreadWaiter(Waiter):
                 return False
 
 
+# Told how a send nobody waits on ended: None once sent, or why it was not
+OnEnd = Callable[[BaseException | None], None]
+
+
+class Unwaited(Waiter):
+    """A send nobody waits on: *ended* is called once it is settled."""
+
+    __slots__ = ("_ended",)
+
+    def __init__(self, ended: Callable[[], None], value: Any = None) -> None:
+        """A pending waiter, carrying *value* if the send is parked here."""
+        super().__init__(value)
+        self._ended: Callable[[], None] | None = ended
+
+    def wake(self) -> None:
+        """Call *ended*, which is dropped: it may refer to this waiter."""
+        ended, self._ended = self._ended, None
+        if ended is not None:
+            ended()
+
+
 class LoopWaiter(Waiter):
     """A coroutine awaiting a future on its event loop."""
 

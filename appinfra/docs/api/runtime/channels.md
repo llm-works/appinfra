@@ -413,8 +413,11 @@ for key, request in inbox:  # until inbox.close()
   counter that restarts with its process, or an id a client chose, is not
 - `submit()` and `stream()` are for threads, `asubmit()` and `astream()` for coroutines. `timeout`
   bounds all of a `submit()` and each value of a `stream()`, by default `response_timeout`; `stop=`
-  ends the wait as for a Chan. A client with `max_pending` requests unanswered raises
-  `RuntimeError`; each `inbox.client()`, and each copy in another process, counts its own
+  ends the wait as for a Chan. Both hold though the `Inbox`'s process is stopped, or its GIL held:
+  a request whose caller gave up meanwhile may still be given once that process runs again
+- a client with `max_pending` requests unanswered raises `RuntimeError`. One whose caller gave up
+  counts until the `Inbox`'s process has confirmed or dropped it, or ended. Each `inbox.client()`,
+  and each copy in another process, counts its own
 - no more than `max_pending` requests, of all clients, wait to be taken: while the handler takes
   none, a further one waits to be sent, within its `timeout`. One whose caller gave up keeps its
   place until the handler takes it

@@ -15,7 +15,7 @@ from .deadline import check_valid
 from .errors import ClosedError
 from .link import Token, describe
 from .peers import Peers
-from .waiter import StopLike, Waiter, check_off_io
+from .waiter import OnEnd, StopLike, Waiter, check_off_io
 
 T = TypeVar("T")
 
@@ -56,6 +56,13 @@ class Caller(Protocol):
     def flush(self) -> bool:
         """Wait until the frames posted so far are written; False if the link
         closed first."""
+
+    def start_send(
+        self, object_id: int, value: Any, ended: OnEnd
+    ) -> Callable[[], None]:
+        """Send *value* to the object without waiting, *ended* called once that
+        has ended; returns what takes it back."""
+        ...
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
         """Hand *follower* every value of the object; returns what ends that."""
@@ -142,6 +149,10 @@ class _ChanProxy(Chan[T]):
             self._endpoint.post(self._object_id, "send", (value,))
         except Exception as e:  # post() raises only as it pickles *value*
             raise _UnsendableError(e) from e
+
+    def _start_send(self, value: T, ended: OnEnd) -> Callable[[], None]:
+        """As Chan._start_send(); a link that ends meanwhile ends it."""
+        return self._endpoint.start_send(self._object_id, value, ended)
 
     def _undeliverable(self, error: BaseException) -> None:
         """Tell the home: a value relayed to it was lost here."""

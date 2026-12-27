@@ -8,6 +8,7 @@ made, in any process."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import math
 import pickle
@@ -16,7 +17,7 @@ from collections.abc import AsyncIterator, Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .chan import Chan
+from .chan import Chan, _check_may_wait
 from .deadline import check_valid, deadline_in, time_left
 from .errors import BacklogError, ClosedError
 from .latest import Latest
@@ -28,9 +29,10 @@ from .waiter import Outcome, StopLike, Waiter
 KeyOf = Callable[[Any], Hashable]
 
 # What an answer's frame, (kind, the value pickled), is: a value with more to
-# come, the last one, or the error the request failed with
-_MORE, _LAST, _FAILED = range(3)
-_Frame = tuple[int, bytes]
+# come, the last one, or the error the request failed with. Or, from the caller's
+# own process, (_UNSENT, the error the request could not be sent for)
+_MORE, _LAST, _FAILED, _UNSENT = range(4)
+_Frame = tuple[int, Any]
 
 # A request as sent: its body, the Chan of its answer's frames, and the one its
 # caller posts on how many bytes it has read, closed as it leaves. Both are of
@@ -116,7 +118,8 @@ class InboxClient:
 
     @property
     def pending_count(self) -> int:
-        """This client's requests not answered yet; a copy in another process
+        """This client's requests not answered yet, one whose caller gave up
+        included while it may still be on its way; a copy in another process
         counts its own."""
         return self._pending
 
@@ -129,9 +132,10 @@ class InboxClient:
     ) -> Any:
         """Send *request* and return its answer, within *timeout* seconds
         (None: the config's)."""
-        deadline = deadline_in(self._timeout(timeout))
-        with self._asking() as asked:
-            self._requests.send(asked.sent(request), time_left(deadline), stop=stop)
+        wait = self._timeout(timeout)
+        _check_may_wait(wait, "submit")
+        deadline = deadline_in(wait)
+        with self._asking(request) as asked:
             return asked.read(asked.frames.recv(time_left(deadline), stop=stop))[0]
 
     async def asubmit(
@@ -143,9 +147,7 @@ class InboxClient:
     ) -> Any:
         """submit(), awaited."""
         deadline = deadline_in(self._timeout(timeout))
-        with self._asking() as asked:
-            sent = asked.sent(request)
-            await self._requests.asend(sent, time_left(deadline), stop=stop)
+        with self._asking(request) as asked:
             frame = await asked.frames.arecv(time_left(deadline), stop=stop)
             return asked.read(frame)[0]
 
@@ -160,9 +162,9 @@ class InboxClient:
         each within *timeout* seconds (None: the config's). Closing it early
         tells the handler that its caller is gone."""
         wait = self._timeout(timeout)
+        _check_may_wait(wait, "stream")
         deadline = deadline_in(wait)  # the first value's, its request's sending too
-        with self._asking() as asked:
-            self._requests.send(asked.sent(request), time_left(deadline), stop=stop)
+        with self._asking(request) as asked:
             last = False
             while not last:
                 frame = asked.frames.recv(time_left(deadline), stop=stop)
@@ -180,9 +182,7 @@ class InboxClient:
         """stream(), awaited; contextlib.aclosing() closes one left early."""
         wait = self._timeout(timeout)
         deadline = deadline_in(wait)
-        with self._asking() as asked:
-            sent = asked.sent(request)
-            await self._requests.asend(sent, time_left(deadline), stop=stop)
+        with self._asking(request) as asked:
             last = False
             while not last:
                 frame = await asked.frames.arecv(time_left(deadline), stop=stop)
@@ -191,21 +191,40 @@ class InboxClient:
                 deadline = deadline_in(wait)
 
     @contextlib.contextmanager
-    def _asking(self) -> Iterator[_Asked]:
-        """Context of one request, counted while it lasts; RuntimeError over
-        max_pending."""
+    def _asking(self, request: Any) -> Iterator[_Asked]:
+        """Context of one *request*, sent without waiting: its caller waits for
+        the answer alone, in this process, whatever state the Inbox's is in.
+        RuntimeError over max_pending."""
         most = self._config.max_pending
         with self._lock:
             if self._pending >= most:
                 raise RuntimeError(f"max pending requests exceeded ({most})")
             self._pending += 1
-        asked = _Asked(self._config.max_unread)
+        asked, take_back = _Asked(self._config.max_unread), None
         try:
+            ended = functools.partial(self._send_ended, asked)
+            take_back = self._requests._start_send(asked.sent(request), ended)
             yield asked
         finally:
             asked.leave()
             with self._lock:
+                # Still on its way, it takes memory: it counts until that ends
+                asked.left = take_back is not None and not asked.settled
+                if not asked.left:
+                    self._pending -= 1
+            if take_back is not None and asked.left:
+                take_back()
+
+    def _send_ended(self, asked: _Asked, error: BaseException | None) -> None:
+        """*asked* is no longer on its way: sent, or not for *error*, which its
+        caller raises."""
+        with self._lock:
+            asked.settled = True
+            if asked.left:
                 self._pending -= 1
+        if error is not None:
+            with contextlib.suppress(ClosedError):  # the caller has left
+                asked.frames.post((_UNSENT, error))
 
     def _timeout(self, timeout: float | None) -> float:
         """*timeout*, or the config's for None."""
@@ -216,10 +235,12 @@ class InboxClient:
 class _Asked:
     """A request at its caller."""
 
-    __slots__ = ("frames", "_progress", "_step", "_read", "_told")
+    __slots__ = ("frames", "settled", "left", "_progress", "_step", "_read", "_told")
 
     def __init__(self, max_unread: int | None) -> None:
         self.frames: Chan[_Frame] = Chan(None)
+        self.settled = False  # no longer on its way, or answered already
+        self.left = False  # by its caller while on its way
         self._progress: Chan[int] = Chan(None)
         # Bytes read before the handler is told again
         self._step = math.inf if max_unread is None else max_unread / 4
@@ -232,6 +253,9 @@ class _Asked:
     def read(self, frame: _Frame) -> tuple[Any, bool]:
         """The value of *frame* and whether it is the last; raises its error."""
         kind, data = frame
+        if kind == _UNSENT:
+            raise data
+        self.settled = True
         self._read += len(data) + _PER_VALUE
         if self._read - self._told >= self._step:
             self._told = self._read

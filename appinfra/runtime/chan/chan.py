@@ -21,9 +21,11 @@ from .link import describe
 from .state import KeepingState, State
 from .waiter import (
     LoopWaiter,
+    OnEnd,
     Outcome,
     StopLike,
     ThreadWaiter,
+    Unwaited,
     Waiter,
     Waiters,
     apark,
@@ -230,6 +232,24 @@ class Chan(Generic[T]):
         raises _UnsendableError if it does not pickle. For a bounded Chan of
         this package's own (a Promise's, a Reply's), which post() refuses."""
         self.send(value, timeout=0)
+
+    def _start_send(self, value: T, ended: OnEnd) -> Callable[[], None]:
+        """Send *value* without waiting, now or once there is room. *ended* is
+        called once that has ended, under a lock: it must not wait. Returns what
+        takes a value not sent yet back, which ends it too.
+
+        Raises:
+            ClosedError: If the channel, or on a proxy its link, is closed.
+            Exception: On a proxy, as pickle.dumps() for *value*.
+        """
+        waiter = Unwaited(lambda: ended(_why_unsent(waiter)), value)
+        with self._lock:
+            queue = self._state.queue(sending=True)
+            if self._state.put(value):
+                waiter.settle(Outcome.DONE)
+            else:
+                queue.append(waiter)
+        return functools.partial(self._leave, waiter, queue, Outcome.GONE)
 
     def _undeliverable(self, error: BaseException) -> None:
         """A value sent here from another process was lost on its way: *error*.
@@ -440,6 +460,11 @@ def _result(waiter: Waiter) -> Any:
     if outcome is Outcome.STOPPED:
         raise StoppedError("stopped while waiting")
     raise TimeoutError("channel not ready")
+
+
+def _why_unsent(waiter: Waiter) -> BaseException | None:
+    """Why the value of a sender's *waiter* was not sent; None if it was."""
+    return None if waiter.outcome is Outcome.DONE else ClosedError("channel closed")
 
 
 def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:

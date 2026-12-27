@@ -52,9 +52,11 @@ from .peers import Peers, Side
 from .pending import Decoded, Pending
 from .waiter import (
     LoopWaiter,
+    OnEnd,
     Outcome,
     StopLike,
     ThreadWaiter,
+    Unwaited,
     Waiter,
     apark,
     check_off_io,
@@ -254,6 +256,16 @@ class Endpoint:
             waiter.rearm()
             await apark(waiter, leave, None, None)
         return self._kept(pending)  # no await before: no cancel between
+
+    def start_send(
+        self, object_id: int, value: Any, ended: OnEnd
+    ) -> Callable[[], None]:
+        """Chan._start_send() on *object_id*: *ended* once its home has answered,
+        a send taken back too, or the link has ended."""
+        waiter = Unwaited(lambda: ended(pending.answer.error))
+        pending = Pending(object_id, "send", waiter)
+        self.begin(pending, (value,), None)
+        return functools.partial(self.cancel, pending)
 
     def watch(self, object_id: int, follower: Waiter) -> Callable[[], None]:
         """Hand *follower*, a waiter that stays, every value *object_id* has
