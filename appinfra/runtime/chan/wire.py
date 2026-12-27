@@ -102,7 +102,8 @@ class PickleWire:
         self._on_close()
 
 
-# A header: the frame's kind and flags, two ids (or an id and a seq), a timeout
+# The fixed-length binary header, little-endian: the frame's kind and flags, two
+# ids (or an id and a seq), a timeout
 _HEAD = struct.Struct("<BBqqd")
 _FOLLOWS, _NO_TIMEOUT = 1, 2  # flags: the payload is the next message; no timeout
 # The longest payload rt-io copies behind its header; a longer one follows
@@ -122,10 +123,10 @@ _PICKLED = 0x80
 _Head = tuple[int, int, int, float | None]
 
 
-class StructWire(PickleWire):
-    """A wire that sends a Call, a Result or a Return as a fixed header and its
-    payload, not pickled again: a long one in the next message of the socket,
-    uncopied. Any other frame goes as PickleWire sends it."""
+class FixedLenWire(PickleWire):
+    """A wire that sends a Call, a Result or a Return as a fixed-length binary
+    header and its payload, not pickled again: a long one in the next message of
+    the socket, uncopied. Any other frame goes as PickleWire sends it."""
 
     # rt-io's: the header read last, if its payload is the next message
     _headed: _Head | None = None
@@ -228,5 +229,5 @@ def _framed(head: _Head, payload: bytes) -> Frame:
 # not yet open, over an end of a link
 WIRES: dict[str, Callable[[IO, LinkEnd], Wire]] = {
     "pickle": PickleWire,
-    "struct": StructWire,
+    "fixed_len": FixedLenWire,
 }

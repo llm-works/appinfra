@@ -41,7 +41,8 @@ class ProcessConfig:
             caller's group, for a program that handles the terminal's signals
             in its children.
         wire: How values travel between the runtime's processes: "pickle", or
-            "struct", which is faster for large ones.
+            "fixed_len", a fixed-length binary header and the value as it is,
+            which is faster for large ones.
     """
 
     method: str = "forkserver"
