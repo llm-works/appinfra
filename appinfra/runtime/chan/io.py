@@ -688,7 +688,8 @@ class Conn:
             end = start + _HEADER.size + size
             if len(buf) < end:
                 break
-            frame = bytes(buf[start + _HEADER.size : end])
+            # Through a view: a slice of a bytearray would be a copy of its own
+            frame = bytes(memoryview(buf)[start + _HEADER.size : end])
             start = end
             self._io.guarded(lambda: self._on_frame(self, frame))
             if self._state is _CLOSED:  # the callback closed it, or lost it
