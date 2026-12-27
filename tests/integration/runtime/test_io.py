@@ -30,8 +30,8 @@ from appinfra.runtime.chan import io as io_module
 from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import (
     _COMPACT_MIN,
-    _DIRECT,
     IO,
+    MAX_DIRECT,
     Conn,
     Timer,
 )
@@ -330,7 +330,7 @@ class TestFrames:
     ) -> None:
         mine, peer = pair
         conn, _ = opened(io, mine)
-        assert not conn.send_now(bytes(_DIRECT + 1))
+        assert not conn.send_now(bytes(MAX_DIRECT + 1))
         held = threading.Event()
         io.call_soon(lambda: held.wait(DUE))  # the thread writes nothing meanwhile
         try:

@@ -6,6 +6,7 @@ one process, and with the values of a task in a child."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import queue
@@ -35,7 +36,7 @@ from appinfra.runtime.chan.wire import WIRES, PickleWire, Wire
 from appinfra.runtime.core.cross import Crossing
 from appinfra.runtime.core.cross import controls as controls_module
 from tests.helpers.lg import quiet_lg
-from tests.helpers.rt_io import NO_CONTROLS, PEER, running_io
+from tests.helpers.rt_io import NO_CONTROLS, PEER, as_rt_io, running_io
 
 # Seconds a frame may take: the failure path, not a wait
 DUE = 10.0
@@ -65,9 +66,8 @@ class Side:
     def __init__(self, io: IO, wire: Wire) -> None:
         self.io, self.wire = io, wire
         self.came: queue.SimpleQueue[Frame] = queue.SimpleQueue()
-        self.fds: queue.SimpleQueue[int] = queue.SimpleQueue()
         self.ended = threading.Event()
-        wire.open(self._frame, self.ended.set, fds=True)
+        wire.open(self.came.put, self.ended.set, fds=True)
 
     def send(self, *frames: Frame, fd: int | None = None) -> None:
         """Send *frames* from rt-io, as an endpoint does."""
@@ -82,10 +82,19 @@ class Side:
         """The next *count* frames that came."""
         return [self.came.get(timeout=DUE) for _ in range(count)]
 
-    def _frame(self, frame: Frame) -> None:
-        if isinstance(frame, PeerEnd):
-            self.fds.put(self.wire.take_fd())
-        self.came.put(frame)
+    def flush(self) -> bool:
+        """The wire's flush(), on a thread: queue.Empty if it does not return."""
+        flushed: queue.SimpleQueue[bool] = queue.SimpleQueue()
+        flush = threading.Thread(
+            target=lambda: flushed.put(self.wire.flush()), daemon=True
+        )
+        flush.start()
+        return flushed.get(timeout=DUE)
+
+    def take_fd(self) -> int:
+        """The descriptor of a frame that came; RuntimeError if it had none."""
+        with as_rt_io():
+            return self.wire.take_fd()
 
 
 @pytest.fixture(params=sorted(WIRES))
@@ -117,18 +126,21 @@ def test_a_call_its_thread_cannot_write_is_not_sent(
     assert far.got(2) == [call, Cancel(1)]
 
 
-def test_a_descriptor_comes_with_its_frame(sides: tuple[Side, Side]) -> None:
+@pytest.mark.parametrize("carrier", [PeerEnd(2), FRAMES[0]], ids=["end", "call"])
+def test_a_descriptor_comes_with_its_frame(
+    sides: tuple[Side, Side], carrier: Frame
+) -> None:
     near, far = sides
     read, write = os.pipe()
-    near.send(Cancel(1))
-    near.send(PeerEnd(2), fd=write)
-    near.send(Cancel(2))
-    assert far.got(3) == [Cancel(1), PeerEnd(2), Cancel(2)]
-    came = far.fds.get(timeout=DUE)
-    os.write(came, b"x")
-    assert os.read(read, 1) == b"x"
-    for fd in (read, write, came):
-        os.close(fd)
+    os.set_blocking(read, False)  # what is written is there, or never comes
+    with os.fdopen(read, "rb", 0) as reader, os.fdopen(write, "wb", 0):
+        near.send(Cancel(1))
+        near.send(carrier, fd=write)
+        near.send(Cancel(2))
+        assert far.got(3) == [Cancel(1), carrier, Cancel(2)]
+        with os.fdopen(far.take_fd(), "wb", 0) as came:
+            came.write(b"x")
+        assert reader.read(1) == b"x"
 
 
 @pytest.mark.parametrize("about", [16 << 10, 64 << 10])
@@ -151,13 +163,13 @@ def test_payloads_arrive_whole_where_a_wire_sends_them_another_way(
 def test_what_was_flushed_arrives_before_the_end(sides: tuple[Side, Side]) -> None:
     near, far = sides
     near.send(*FRAMES)
-    assert near.wire.flush()
+    assert near.flush()
     near.wire.close()
     assert far.ended.wait(DUE) and near.ended.wait(DUE)
     assert [far.came.get_nowait() for _ in FRAMES] == list(FRAMES)
     for side in sides:
         assert not side.wire.send_now(Call(1, 7, "len", b"", None))
-        assert not side.wire.flush()
+        assert not side.flush()
         with pytest.raises(ClosedError):
             side.wire.send(Cancel(1))
 
@@ -195,18 +207,19 @@ def test_both_ends_of_a_child_s_link_are_the_wire_the_config_names(
     for attr in ("sink", "io", "endpoint", "peers", "stop", "controls"):
         monkeypatch.setattr(controls_module._Child, attr, None)
     lg = quiet_lg()
-    with Runtime(lg, Config(process=ProcessConfig(wire="other"))) as rt:
+    config = Config(process=ProcessConfig(wire="other"))
+    with Runtime(lg, config) as rt, contextlib.ExitStack() as opened:
         assert rt._io is not None and rt._peers is not None  # Private: started
         crossing = Crossing(
             lg, rt._io, MagicMock(), NO_CONTROLS, 1 << 16, rt._peers, PEER
         )
+        opened.callback(crossing.close)
         near, far = link()
+        opened.callback(near.release)
         linked = dataclasses.replace(crossing.linked, end=far)
         child, _ = controls_module.open_child(linked)
+        assert controls_module._Child.io is not None  # open_child() started it
+        opened.callback(controls_module._Child.io.stop)
         assert child.peer == MAIN
         for endpoint in (crossing.endpoint, child):
             assert isinstance(endpoint._wire, Other)  # Private
-        near.release()
-        crossing.close()
-        assert controls_module._Child.io is not None  # open_child() started it
-        assert controls_module._Child.io.stop()

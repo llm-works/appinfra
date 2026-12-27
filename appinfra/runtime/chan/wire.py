@@ -13,7 +13,7 @@ import struct
 from collections.abc import Callable
 from typing import Protocol
 
-from .io import IO, Conn
+from .io import IO, MAX_DIRECT, Conn
 from .link import Call, Frame, LinkEnd, Result, Return, pack, unpack
 from .waiter import on_io
 
@@ -109,9 +109,9 @@ _FOLLOWS, _NO_TIMEOUT = 1, 2  # flags: the payload is the next message; no timeo
 # The longest payload rt-io copies behind its header; a longer one follows
 # uncopied, which costs less from about here
 _BESIDE = 16 << 10
-# The longest a caller's thread sends, always in one message: of two, the
-# second could be refused
-_AT_ONCE = 64 << 10
+# The longest payload a caller's thread sends, always in one message with its
+# header: of two, the second could be refused
+_AT_ONCE = MAX_DIRECT - _HEAD.size
 # The kinds of a header, all below 0x80, the first byte of every pickle: a
 # Call's is its op's place here, and the other frames' come after
 _OPS = ("send", "recv", "len", "close", "undeliverable")
@@ -126,15 +126,16 @@ _Head = tuple[int, int, int, float | None]
 class FixedLenWire(PickleWire):
     """A wire that sends a Call, a Result or a Return as a fixed-length binary
     header and its payload, not pickled again: a long one in the next message of
-    the socket, uncopied. Any other frame goes as PickleWire sends it."""
+    the socket, uncopied. Any other frame, and one with a descriptor, goes as
+    PickleWire sends it."""
 
     # rt-io's: the header read last, if its payload is the next message
     _headed: _Head | None = None
 
     def send(self, frame: Frame, fd: int | None = None) -> None:
         """As Wire.send()."""
-        packed = _packed(frame, _BESIDE)
-        if packed is None:  # as a PeerEnd is, the frame a descriptor goes with
+        packed = _packed(frame, _BESIDE) if fd is None else None
+        if packed is None:
             super().send(frame, fd)
             return
         head, payload = packed

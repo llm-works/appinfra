@@ -16,8 +16,9 @@ process: how many arrive per second, and how soon one does, by each way a Chan h
 next to a multiprocessing.Queue. --only prints one of the three topics. See
 appinfra.runtime.bench and appinfra.service.bench.
 
-The runtimes measured are configured as etc/infra.yaml's default one, which a variable
-overrides: INFRA_RUNTIME_DEFAULT_PROCESS_WIRE names the wire of the links measured.
+The runtimes measured, and their Schedulers, are configured as etc/infra.yaml's default
+one, which a variable overrides: INFRA_RUNTIME_DEFAULT_PROCESS_WIRE names the wire of the
+links measured.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ from appinfra.runtime import (  # noqa: E402
     Config,
     Factory,
     Runtime,
-    SchedulerPolicy,
+    SchedulerConfig,
     Target,
     TaskDone,
     this_task,
@@ -231,8 +232,8 @@ class Bench(App):
             for name in _JOBS
             if (kind := name.split()[0]) in measured
         ]
-        setup = _Setup(self.lg, self._runtime_config())
-        self._log_start(len(jobs), setup.config)
+        setup = self._setup()
+        self._log_start(len(jobs), setup)
         results = _run_jobs(setup, jobs, self.args.cores)
         if results is None:
             return 1
@@ -252,15 +253,16 @@ class Bench(App):
         items |= {_LINK: a.count}
         return {kind: (count, a.count) for kind, count in items.items()}
 
-    def _runtime_config(self) -> Config:
-        """The config of the runtimes measured: the config's default one, but
-        LOCAL whatever it says, as the tasks measured run in their own process."""
-        config = Factory(self.lg, self.config.get("runtime") or {}).runtime_config()
-        return dataclasses.replace(config, default_target=Target.LOCAL)
+    def _setup(self) -> _Setup:
+        """What to measure with: the config's default runtime and its Scheduler,
+        but LOCAL whatever it says, as the tasks measured run in their own process."""
+        factory = Factory(self.lg, self.config.get("runtime") or {})
+        config = factory.runtime_config()
+        config = dataclasses.replace(config, default_target=Target.LOCAL)
+        return _Setup(self.lg, config, factory.scheduler_config())
 
-    def _log_start(self, jobs: int, config: Config) -> None:
-        """Log what is about to be measured, in *jobs* jobs, on runtimes of
-        *config*."""
+    def _log_start(self, jobs: int, setup: _Setup) -> None:
+        """Log what is about to be measured, in *jobs* jobs, with *setup*."""
         a = self.args
         self.lg.info(
             "measuring",
@@ -271,17 +273,20 @@ class Bench(App):
                 "threads": a.threads,
                 "services": a.services,
                 "count": a.count,
-                "wire": config.process.wire,
+                "wire": setup.config.process.wire,
+                "scheduler": setup.scheduler.kind.value,
             },
         )
 
 
 @dataclass(frozen=True)
 class _Setup:
-    """What a measurement runs with: its logger, and its runtime's config."""
+    """What a measurement runs with: its logger, and the configs of its runtime
+    and of the Scheduler of one that has workers."""
 
     lg: Logger
     config: Config
+    scheduler: SchedulerConfig
 
 
 # A measurement's fields of its column, by name
@@ -317,17 +322,15 @@ def _service_memory(setup: _Setup, n: int, trips: int) -> JobResult:
     return {"net": cost.net, "base": cost.base, "appinfra": cost.runtime}
 
 
-# The Scheduler workers' policy
-_SCHED_POLICY = SchedulerPolicy()
-
-
 def _on_sched(setup: _Setup, measure: Callable[[Runtime, int], Any], n: int) -> Any:
     """*measure*(runtime, *n*), on a runtime of its own with Scheduler workers,
     each one up before: their start is paid once, not by what is measured."""
-    lg, config = setup.lg, setup.config
-    with Runtime(lg, config, spawner=lambda rt: Scheduler(rt, _SCHED_POLICY)) as rt:
+    lg, policy, kind = setup.lg, setup.scheduler.policy, setup.scheduler.kind
+    with Runtime(
+        lg, setup.config, spawner=lambda rt: Scheduler(rt, policy, kind=kind)
+    ) as rt:
         # A worker of its own for each while fewer than max_workers run
-        service_rates(rt, lg, _SCHED_POLICY.max_workers, Idle, target=Target.SCHED)
+        service_rates(rt, lg, policy.max_workers, Idle, target=Target.SCHED)
         return measure(rt, n)
 
 
@@ -484,11 +487,13 @@ _JOBS: dict[str, Job] = {
 }
 
 
-def _job(name: str, count: int, trips: int, config: Config) -> JobResult:
+def _job(
+    name: str, count: int, trips: int, config: Config, scheduler: SchedulerConfig
+) -> JobResult:
     """In a process task's child: run the measurement *name* on a runtime of
-    *config*, logging through the task's logger, whose records the bench's
-    handlers emit."""
-    setup = _Setup(this_task().lg, config)
+    *config*, its workers *scheduler*'s, logging through the task's logger, whose
+    records the bench's handlers emit."""
+    setup = _Setup(this_task().lg, config, scheduler)
     if name.startswith(("process", _LINK)):
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
@@ -511,7 +516,7 @@ def _run_jobs(
     ends: Chan[TaskDone] = Chan(None)
     with Runtime(lg) as rt:  # not measured: on the defaults
         for _ in range(min(cores, len(pending))):
-            _spawn_job(rt, pending.pop(0), setup.config, ends)
+            _spawn_job(rt, pending.pop(0), setup, ends)
         while len(results) < len(jobs):
             end = ends.recv()
             if end.error is not None:
@@ -523,7 +528,7 @@ def _run_jobs(
             results[str(end.name)] = end.result
             _log_column(lg, jobs, results, str(end.name))
             if pending:
-                _spawn_job(rt, pending.pop(0), setup.config, ends)
+                _spawn_job(rt, pending.pop(0), setup, ends)
     return results
 
 
@@ -542,9 +547,9 @@ def _log_column(
 
 
 def _spawn_job(
-    rt: Runtime, job: tuple[str, int, int], config: Config, ends: Chan[TaskDone]
+    rt: Runtime, job: tuple[str, int, int], setup: _Setup, ends: Chan[TaskDone]
 ) -> None:
-    """Spawn *job*, which measures on runtimes of *config*, on *rt* as a process
+    """Spawn *job*, which measures with the configs of *setup*, on *rt* as a process
     task, its end sent on *ends*; it logs under a logger named after it."""
     name, count, trips = job
     rt.spawn(
@@ -552,7 +557,8 @@ def _spawn_job(
         name,
         count,
         trips,
-        config,
+        setup.config,
+        setup.scheduler,
         name=name,
         done=ends,
         target=Target.ISOLATED,

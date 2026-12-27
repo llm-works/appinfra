@@ -40,9 +40,10 @@ class ProcessConfig:
             whose stop reaches the children in order. False keeps them in the
             caller's group, for a program that handles the terminal's signals
             in its children.
-        wire: How values travel between the runtime's processes: "fixed_len", a
-            fixed-length binary header and the value as it is, or "pickle", both
-            pickled together, which is slower for large ones.
+        wire: How values, pickled, travel between the runtime's processes:
+            "fixed_len" sends a fixed-length binary header and the value as it
+            is; "pickle" pickles each again with its header, which is slower
+            for large ones.
     """
 
     method: str = "forkserver"
