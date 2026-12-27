@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..time.delta import delta_to_secs
+from .chan.wire import WIRES
 from .core.cancel.timeout import Reduced, check_kill_timeout
 from .core.task import Target
 
@@ -39,11 +40,14 @@ class ProcessConfig:
             whose stop reaches the children in order. False keeps them in the
             caller's group, for a program that handles the terminal's signals
             in its children.
+        wire: How values travel between the runtime's processes: "pickle", or
+            "struct", which is faster for large ones.
     """
 
     method: str = "forkserver"
     log_buffer: int = 256 << 10
     own_process_group: bool = True
+    wire: str = "pickle"
 
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if any is invalid."""
@@ -65,6 +69,8 @@ class ProcessConfig:
             raise ValueError(
                 f"own_process_group must be a bool, not {self.own_process_group!r}"
             )
+        if self.wire not in (known := tuple(WIRES)):
+            raise ValueError(f"wire must be one of {known}, not {self.wire!r}")
 
 
 @dataclass(frozen=True)

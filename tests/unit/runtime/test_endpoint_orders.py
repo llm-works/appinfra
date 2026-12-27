@@ -153,7 +153,9 @@ class Run:
         end = MagicMock()
         end.open.return_value = self.conn
         self.controls = MagicMock(wraps=NO_CONTROLS)
-        self.endpoint = Endpoint(MagicMock(), io, end, self.controls, MagicMock(), 1)
+        peers = MagicMock(wire="pickle")  # the frames sent are read by unpack()
+        self.endpoint = Endpoint(MagicMock(), io, end, self.controls, peers, 1)
+        _, self.on_payload, self.on_close = end.open.call_args.args
         self.waiter = Counted()
         self.pending = self.endpoint._start(5, "recv", (), None, self.waiter)
         self.outcome: object = None
@@ -192,11 +194,11 @@ class Run:
 
     def _frame(self, frame: Result) -> None:
         with as_rt_io():
-            self.endpoint._on_frame(self.conn, pack(frame))
+            self.on_payload(self.conn, pack(frame))
 
     def _link_ended(self) -> None:
         with as_rt_io():
-            self.endpoint._on_close(self.conn)
+            self.on_close(self.conn)
 
     def _take(self) -> None:
         try:

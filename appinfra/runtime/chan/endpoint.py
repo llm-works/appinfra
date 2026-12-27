@@ -27,7 +27,7 @@ from ...log import Logger
 from .codec import LinkCodec
 from .errors import ClosedError, StoppedError
 from .home import Home
-from .io import IO, Conn
+from .io import IO
 from .link import (
     Await,
     Call,
@@ -46,9 +46,7 @@ from .link import (
     Return,
     Token,
     describe,
-    pack,
     posted,
-    unpack,
 )
 from .peers import Peers, Side
 from .pending import Decoded, Pending
@@ -63,6 +61,7 @@ from .waiter import (
     on_io,
     park,
 )
+from .wire import WIRES, Wire
 
 
 class Controls(Protocol):
@@ -152,13 +151,14 @@ class Endpoint:
         # Closed; and ended, set once this side ended: a frame posted or
         # queued later goes nowhere
         self._closed = self._ended = False
-        self._conn = self._open(end, fds)
+        self._wire: Wire = WIRES[peers.wire](io, end)
+        self._open(fds)
         peers.add(self)
 
-    def _open(self, end: LinkEnd, fds: bool) -> Conn:
-        """Serve *end* on rt-io; the home closed if it cannot be."""
+    def _open(self, fds: bool) -> None:
+        """Open the wire; the home closed if it cannot be."""
         try:
-            return end.open(self._io, self._on_frame, self._on_close, fds=fds)
+            self._wire.open(self._on_frame, self._on_close, fds=fds)
         except BaseException:
             self.home.close()
             raise
@@ -183,13 +183,13 @@ class Endpoint:
     @on_io
     def open_peer(self, peer: int) -> Side:
         """rt-io: the link to *peer* whose end came with the PeerEnd just read."""
-        end = LinkEnd.of(socket.socket(fileno=self._conn.take_fd()))
+        end = LinkEnd.of(socket.socket(fileno=self._wire.take_fd()))
         return Endpoint(self._lg, self._io, end, _PeerControls(), self.peers, peer)
 
     @on_io
     def drop_fd(self) -> None:
         """rt-io: close the descriptor that came with the PeerEnd just read."""
-        socket.socket(fileno=self._conn.take_fd()).close()
+        socket.socket(fileno=self._wire.take_fd()).close()
 
     def proxy(self, object_id: int, bounded: bool) -> Any:
         """The proxy of *object_id*, homed on the other side: one per object,
@@ -306,7 +306,7 @@ class Endpoint:
             if written not in self._flushes:  # the close took it
                 return False
             self._flushes.discard(written)
-        return self._conn.flush()
+        return self._wire.flush()
 
     def close(self) -> None:
         """End this side now: frames not written are dropped, and waiting
@@ -329,7 +329,7 @@ class Endpoint:
                     call.waiter.settle(Outcome.CLOSED if stays else Outcome.DONE)
         self.home.close()
         self._ended = True
-        self._conn.close()
+        self._wire.close()
         for written in flushes:
             written.set()
         self._io.call_soon(self._drain)  # drops what is still queued
@@ -370,7 +370,7 @@ class Endpoint:
         sent ahead of it: a thread's frames keep their order. False if not."""
         if self._ended or self._draining or self._sending or not self._outbox.empty():
             return False
-        return self._conn.send_now(pack(call))
+        return self._wire.send_now(call)
 
     def _number(self, pending: Pending) -> None:
         """Give *pending* the id of its next Call; under the lock."""
@@ -523,7 +523,7 @@ class Endpoint:
         """rt-io: put *frame* on the link; dropped if the link is gone."""
         if isinstance(frame, _WithEnd):
             with contextlib.suppress(ClosedError):
-                self._conn.send(pack(frame.frame), fd=frame.end.fileno())
+                self._wire.send(frame.frame, fd=frame.end.fileno())
             return
         handing = Handing()
         if isinstance(frame, _Carrying):
@@ -533,20 +533,17 @@ class Endpoint:
             frame, handing = self.home.ready(frame)
         try:
             if handing.hands:  # ahead of the frame that carries its tokens
-                self._conn.send(pack(Await(handing.tokens())))
-            self._conn.send(pack(frame))
+                self._wire.send(Await(handing.tokens()))
+            self._wire.send(frame)
         except ClosedError:  # dropped: what it handed was never sent
             self.unsent(handing)
             return
         self._codec.hand_on(handing)
 
     @on_io
-    def _on_frame(self, conn: Conn, payload: bytes) -> None:
-        """rt-io: route a frame to Peers, its caller, the controls, or the
-        home; held behind an Await until its tokens are named. TypeError,
-        which rt-io logs, for one of no link frame type."""
-        self._conn = conn
-        frame = unpack(payload)
+    def _on_frame(self, frame: Frame) -> None:
+        """rt-io: route *frame* to Peers, its caller, the controls, or the
+        home; held behind an Await until its tokens are named."""
         if isinstance(frame, Linking):  # never held: a held link may wait on it
             self.peers.handle(self, frame)
         elif self._held is not None:
@@ -588,10 +585,9 @@ class Endpoint:
             self._link_end()
 
     @on_io
-    def _on_close(self, conn: Conn) -> None:
+    def _on_close(self) -> None:
         """rt-io: the link ended: once the frames held are handled, close
         this side and tell its controls."""
-        self._conn = conn
         if self._held is not None:
             self._ended_held = True
             # What it handed may never be named: its homes say once they know

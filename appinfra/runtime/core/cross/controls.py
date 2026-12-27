@@ -132,6 +132,7 @@ class Linked:
     log: socket.socket
     system_id: int
     me: int  # the child's id among its runtime's processes (Peers)
+    wire: str  # the name of the wire of the runtime's links (Peers)
 
     def endpoint(self) -> Endpoint:
         """In the child: its endpoint of the link, opened on the first call."""
@@ -184,7 +185,7 @@ class Crossing:
         self._far: LinkEnd | None = far  # the child's end, until it has it
         self._far_log: socket.socket | None = far_log
         system_id = self.endpoint.home.register(relay.system)
-        self.linked = Linked(far, self._carried, far_log, system_id, me)
+        self.linked = Linked(far, self._carried, far_log, system_id, me, peers.wire)
         # The handles here of the child's own tasks, and the tasks it asked
         # for, which its frames reach
         self.receivers = Receivers(_task_frames(ToParent))
@@ -479,7 +480,7 @@ def open_child(linked: Linked) -> tuple[Endpoint, StopSignal]:
         controls = _ChildControls(stop)
         io = IO(lg)
         io.start()
-        peers = Peers(lg, io, linked.me)
+        peers = Peers(lg, io, linked.me, linked.wire)
         try:
             endpoint = Endpoint(lg, io, end, controls, peers, MAIN, fds=True)
         except BaseException:

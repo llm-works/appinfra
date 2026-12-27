@@ -13,14 +13,17 @@ from appinfra.runtime.chan.broker import MAIN
 from appinfra.runtime.chan.io import IO
 from appinfra.runtime.chan.peers import Peers
 from appinfra.runtime.chan.waiter import serving_io
+from appinfra.runtime.config import ProcessConfig
 
 # The peer an endpoint a test opens is linked to: no process of the test's
 PEER = 1
+# The wire of the links a test opens: a runtime's own
+WIRE = ProcessConfig().wire
 
 
 def own_peers(io: IO) -> Peers:
     """The links of a process of its own, for one endpoint a test opens."""
-    return Peers(MagicMock(), io, MAIN)
+    return Peers(MagicMock(), io, MAIN, WIRE)
 
 
 class NoControls:

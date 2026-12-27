@@ -347,7 +347,7 @@ class TestEnd:
         closer.join(DUE)
         assert not closer.is_alive()
         assert flushed == [True]  # written before the close
-        assert pair.home._conn.closed.wait(DUE)  # Private: the end read
+        assert pair.home._wire._conn.closed.wait(DUE)  # Private: the end read
         assert pair.chan.recv(timeout=0) is None  # the send, then the close
         with pytest.raises(ClosedError):
             pair.chan.recv(timeout=0)
@@ -439,7 +439,8 @@ class TestOpen:
             Endpoint(MagicMock(), stopped, near, NO_CONTROLS, own_peers(stopped), PEER)
         with running_io() as io:
             other = Endpoint(MagicMock(), io, far, NO_CONTROLS, own_peers(io), PEER)
-            assert other._conn.closed.wait(DUE)  # Private: the near end's close read
+            # Private: the near end's close read
+            assert other._wire._conn.closed.wait(DUE)
         with pytest.raises(ClosedError):
             other.call(1, "len", (), DUE)
 
