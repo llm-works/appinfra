@@ -40,15 +40,15 @@ class ProcessConfig:
             whose stop reaches the children in order. False keeps them in the
             caller's group, for a program that handles the terminal's signals
             in its children.
-        wire: How values travel between the runtime's processes: "pickle", or
-            "fixed_len", a fixed-length binary header and the value as it is,
-            which is faster for large ones.
+        wire: How values travel between the runtime's processes: "fixed_len", a
+            fixed-length binary header and the value as it is, or "pickle", both
+            pickled together, which is slower for large ones.
     """
 
     method: str = "forkserver"
     log_buffer: int = 256 << 10
     own_process_group: bool = True
-    wire: str = "pickle"
+    wire: str = "fixed_len"
 
     def __post_init__(self) -> None:
         """Validate the fields; ValueError if any is invalid."""

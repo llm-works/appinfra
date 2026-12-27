@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """What every wire of a link does with the frames it is given, both ends in
-one process."""
+one process, and with the values of a task in a child."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Config, ProcessConfig, Runtime
+from appinfra.runtime import Chan, Config, ProcessConfig, Runtime, Target
 from appinfra.runtime.chan.broker import MAIN
 from appinfra.runtime.chan.errors import ClosedError
 from appinfra.runtime.chan.io import IO
@@ -160,6 +160,25 @@ def test_what_was_flushed_arrives_before_the_end(sides: tuple[Side, Side]) -> No
         assert not side.wire.flush()
         with pytest.raises(ClosedError):
             side.wire.send(Cancel(1))
+
+
+def echo(requests: Chan[bytes], replies: Chan[bytes]) -> None:
+    """In a child: send back what comes."""
+    for value in requests:
+        replies.send(value, timeout=DUE)
+
+
+@pytest.mark.parametrize("wire", sorted(WIRES))
+def test_values_of_any_size_cross_to_a_child_and_back(wire: str) -> None:
+    values = [LARGE[:size] for size in (200, 32 << 10, 100 << 10, 3 << 20)] * 3
+    requests: Chan[bytes] = Chan(None, process=True)
+    replies: Chan[bytes] = Chan(None, process=True)
+    with Runtime(quiet_lg(), Config(process=ProcessConfig(wire=wire))) as rt:
+        rt.spawn(echo, requests, replies, target=Target.ISOLATED)
+        for value in values:
+            requests.post(value)
+        assert [replies.recv(timeout=DUE) for _ in values] == values
+        requests.close()
 
 
 class Other(PickleWire):
