@@ -396,6 +396,30 @@ class TestDocsListTool:
             assert "GUIDES:" in captured.out
             assert "setup" in captured.out
 
+    @pytest.mark.integration
+    def test_lists_a_subdirectorys_pages_after_the_page_it_belongs_to(self, tmp_path):
+        """Test each page is listed once, by the topic `docs show` finds it with."""
+        pages = ("api/run", "api/run/tasks", "api/run/chans", "api/runner", "top")
+        for page in pages:
+            path = tmp_path / f"{page}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# {page}")
+        out = Mock()
+        tool = DocsListTool(out=out)
+        tool._parsed_args = Mock()
+        module = "appinfra.cli.tools.docs_tool"
+
+        with (
+            patch(f"{module}.get_docs_dir", return_value=tmp_path),
+            patch(f"{module}.get_examples_dir", return_value=tmp_path / "none"),
+        ):
+            tool.run()
+
+        lines = [call.args[0] for call in out.write.call_args_list if call.args]
+        topics = [line.split()[0] for line in lines if line.startswith("  ")]
+        assert topics == ["run", "run/chans", "run/tasks", "runner", "top"]
+        assert all(find_doc(tmp_path, topic) for topic in topics)
+
 
 # =============================================================================
 # Test DocsShowTool
@@ -574,6 +598,34 @@ class TestDocsShowTool:
             assert result == 0
             captured = capsys.readouterr()
             assert "print('hello from example')" in captured.out
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("name", ["tasks.py", "tasks.yaml"])
+    def test_a_directorys_hint_opens_the_file_and_not_a_page(self, tmp_path, name):
+        """Test the printed topic opens the listed file, though a page has its name."""
+        files = {
+            "docs/api/runtime/tasks.md": "page",
+            f"ex/13_runtime/{name}": "example",
+        }
+        for path, text in files.items():
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text(text)
+        out = Mock()
+        tool = DocsShowTool(out=out)
+        module = "appinfra.cli.tools.docs_tool"
+
+        with (
+            patch(f"{module}.get_docs_dir", return_value=tmp_path / "docs"),
+            patch(f"{module}.get_examples_dir", return_value=tmp_path / "ex"),
+        ):
+            tool._parsed_args = Mock(topic="13_runtime")
+            tool.run()
+            hint = out.write.call_args.args[0]
+            tool._parsed_args = Mock(topic=hint.split()[-1])
+            tool.run()
+
+        assert hint.startswith("View with: appinfra docs show ")
+        assert out.write.call_args.args[0] == "example"
 
 
 # =============================================================================

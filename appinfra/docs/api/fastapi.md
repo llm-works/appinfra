@@ -231,7 +231,7 @@ server = (
 #### The runtime the server runs in
 
 In subprocess mode the server runs uvicorn as a process task of an `appinfra.runtime.Runtime`
-(see [runtime](runtime.md#processes)), started with the runtime's start method.
+(see [runtime](runtime/processes.md#process-tasks)), started with the runtime's start method.
 `start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
 process ends first, or `StartTimeoutError` (a `StartError` and a `TimeoutError`) if it does not
 bind in time. A run that fails is started again under the [restart settings](#restarts); one
@@ -263,8 +263,8 @@ context`.
 The current run is read live: `server.port` (with port 0, the one the OS picked; the first
 socket's where the host resolves to several addresses, each bound on a port of its own),
 `server.pid`, `server.is_running`, and `server.process`, the run's `TaskProcess` (see
-[runtime](runtime.md)). A restart runs a new process, so read them when needed. An interrupt
-(SIGINT) reaching the server's process ends it cleanly, without a restart.
+[runtime](runtime/processes.md#process-tasks)). A restart runs a new process, so read them when
+needed. An interrupt (SIGINT) reaching the server's process ends it cleanly, without a restart.
 
 ### Restarts
 
@@ -577,7 +577,7 @@ pickled as it starts. Route handlers, routers, middleware, callbacks —
 anything constructed via a nested function or local class — cannot cross that boundary: the
 pickle protocol rejects any callable whose qualname contains `<locals>`.
 
-Wrap such values in [`Lazy`](runtime.md#lazy) to defer construction to the child process:
+Wrap such values in [`Lazy`](runtime/processes.md#lazy) to defer construction to the child process:
 
 ```python
 from appinfra.app.fastapi import ServerBuilder, Lazy
@@ -610,7 +610,7 @@ closure never pickles.
 
 **Unsupported:** parent state created *after* subprocess spawn (e.g. an `mp.Value` shared
 post-spawn) cannot cross `spawn` at all — `Lazy` is not a workaround for that. See
-[`appinfra.runtime.Lazy`](runtime.md#lazy) for the full contract.
+[`appinfra.runtime.Lazy`](runtime/processes.md#lazy) for the full contract.
 
 ### Uvicorn Configuration
 
@@ -686,14 +686,14 @@ As it shuts down, in either mode, uvicorn accepts no more requests. Those open h
 `UvicornConfig.timeout_graceful_shutdown` seconds to end, 2 by default; it then cancels them and
 runs the shutdown callbacks. For longer responses raise it, and `stop()`'s `timeout` with it, which
 is to leave time for the callbacks. A runtime shut down with the server still running gives the
-subprocess less, 2.9s by default: see [A cancel's timeout](runtime.md#a-cancels-timeout). With
-`None` there is no limit: one client that stops reading holds the shutdown until `stop()` kills the
-subprocess, its callbacks not run, or in in-process mode for as long as it stays connected.
+subprocess less, 2.9s by default: see [A cancel's timeout](runtime/stopping.md#a-cancels-timeout).
+With `None` there is no limit: one client that stops reading holds the shutdown until `stop()` kills
+the subprocess, its callbacks not run, or in in-process mode for as long as it stays connected.
 
 ## IPCChannel
 
-Async IPC for FastAPI route handlers to communicate with the main process, which takes each
-request from `server.inbox`, a runtime [`Inbox`](runtime.md#inbox), and replies to it by its key.
+Async IPC for FastAPI route handlers to communicate with the main process, which takes each request
+from `server.inbox`, a runtime [`Inbox`](runtime/channels.md#inbox), and replies to it by its key.
 Messages need no ids.
 
 ```python
@@ -1019,8 +1019,8 @@ config = IPCConfig(
 
 In YAML, under `ipc:`, `max_unread` takes a size: `max_unread: !size 16MB`. `response_timeout`,
 `max_pending` and `max_unread` are the limits of `server.inbox`, an
-[`InboxConfig`](runtime.md#inbox)'s: one that is not a positive number raises `ConfigError` from
-`build()`.
+[`InboxConfig`](runtime/channels.md#inbox)'s: one that is not a positive number raises `ConfigError`
+from `build()`.
 
 ## Architecture
 

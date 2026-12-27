@@ -25,7 +25,7 @@ A handler of appinfra does one of two things. It never takes a lock, logs, or se
 |-----|-------------|--------------|
 | `App` | raises `KeyboardInterrupt`; exit code 130 for SIGINT, 143 for SIGTERM | ignored, but under [`AppBuilder.runtime()`](app-builder.md#runtime-block) it kills what still runs |
 | `with Ticker(...)` | notes it; the loop ends once the tick is done, and the program goes on | dropped; a tick that is stuck needs a SIGKILL |
-| `Runtime`, `Services` | no handler of their own; they stop in order as a `KeyboardInterrupt` leaves their block | kills what still runs; see [Runtime](runtime.md#ctrl-c-and-sigterm) |
+| `Runtime`, `Services` | no handler of their own; they stop in order as a `KeyboardInterrupt` leaves their block | kills what still runs; see [Runtime](runtime/stopping.md#ctrl-c-and-sigterm) |
 
 For work that a signal must not cut short, make it a tick of a [`with Ticker(...)`](time.md) loop:
 the loop ends only once the tick is done.

@@ -368,7 +368,7 @@ lets through, with its `LogLevelManager` rules and extra fields. A record reache
 the task's link, ahead of the task's outcome, and the parent's handlers emit it, in order, on one
 thread the runtime shares among its children. A child that is killed loses the records it had not
 sent; those still unhandled when the runtime stops are dropped once its stop budget is spent. See
-[Processes](runtime.md#processes).
+[Processes](runtime/processes.md#process-tasks).
 
 ```python
 from appinfra.log import LoggingBuilder

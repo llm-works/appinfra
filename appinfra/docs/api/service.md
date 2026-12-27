@@ -75,18 +75,18 @@ with Runtime(lg) as rt:
 
 ## Services
 
-`Services.start(spawner, *, scope=None)` starts the manager task and returns it once it
-runs: a `Services`, which is a `Task`. It belongs to `spawner`, a `Runtime` or a task's
-`this_task()`, or to `scope`, a [`Scope`](runtime.md#scope), and is cancelled with it. Another
-spawner owns nothing: with one, `scope` is required, as in
-`Services.start(Pool(rt, 8), scope=Scope(rt))`, or `start()` raises `TypeError`.
+`Services.start(spawner, *, scope=None)` starts the manager task and returns it once it runs: a
+`Services`, which is a `Task`. It belongs to `spawner`, a `Runtime` or a task's `this_task()`, or to
+`scope`, a [`Scope`](runtime/scopes.md#scope), and is cancelled with it. Another spawner owns
+nothing: with one, `scope` is required, as in `Services.start(Pool(rt, 8), scope=Scope(rt))`, or
+`start()` raises `TypeError`.
 
 `spawner` spawns the services, their restarts included, and not the manager: a
-[`Pool`](runtime.md#pool) of N runs N services at once, the others pending until a slot frees, and
-an [`After`](runtime.md#after) holds them all until its promise is settled; if that fails, each
-ends stopped without running, and is not restarted. A service waiting for those in its
-`depends_on` takes no slot meanwhile. With a `capacity`, a service or a restart that finds the pool
-full ends with `PoolFullError`, its `spawn()` having returned; a restart refused so counts as a
+[`Pool`](runtime/scopes.md#pool) of N runs N services at once, the others pending until a slot
+frees, and an [`After`](runtime/scopes.md#after) holds them all until its promise is settled; if
+that fails, each ends stopped without running, and is not restarted. A service waiting for those in
+its `depends_on` takes no slot meanwhile. With a `capacity`, a service or a restart that finds the
+pool full ends with `PoolFullError`, its `spawn()` having returned; a restart refused so counts as a
 failed run, toward `max_restarts`.
 
 The manager runs in the caller's process; its services run where `spawn()`, their class or the
@@ -225,15 +225,15 @@ its result, and an `AsyncService` is not interrupted. That one returns after the
 retired counts as one that returned `None`: its task's `state` is `SUCCEEDED`, or `STOPPED` if it
 was cancelled too.
 
-`services.cancel(timeout)` stops all services, and so does a stop of the runtime the `Services`
-is on (see the runtime's [Stopping](runtime.md#stopping)). They stop in reverse dependency order:
-a service is told to stop once every service depending on it has ended, `finalize()` included.
-Until then its `run()` goes on and serves them, so a dependent can still use it in its own
-`finalize()`. One that none depends on is told at once, and no service waits for one that does not
-depend on it. From the cancel on, no service is started or restarted.
+`services.cancel(timeout)` stops all services, and so does a stop of the runtime the `Services` is
+on (see the runtime's [Stopping](runtime/stopping.md#stopping-a-runtime)). They stop in reverse
+dependency order: a service is told to stop once every service depending on it has ended,
+`finalize()` included. Until then its `run()` goes on and serves them, so a dependent can still use
+it in its own `finalize()`. One that none depends on is told at once, and no service waits for one
+that does not depend on it. From the cancel on, no service is started or restarted.
 
-The runtime kills a service that has not ended in its time. That time comes from the cancel's
-policy (see [A cancel's timeout](runtime.md#a-cancels-timeout)), with each service a level below
+The runtime kills a service that has not ended in its time. That time comes from the cancel's policy
+(see [A cancel's timeout](runtime/stopping.md#a-cancels-timeout)), with each service a level below
 those it depends on, and one that depends on none a level below the `Services`. It counts from the
 cancel, not from when the service is told to stop. The default policy gives each level 0.7 of the
 time of the one above, so the first to stop is also the first due:
@@ -269,7 +269,7 @@ does not see the terminal's Ctrl-C itself. A second Ctrl-C kills what still runs
 `examples/13_runtime/ctrl_c.py` shows both. A SIGTERM to the main process stops in the same
 order where the program maps it to `KeyboardInterrupt`, as the App framework does; under
 systemd that takes `KillMode=mixed` (see the runtime's
-[Ctrl-C and SIGTERM](runtime.md#ctrl-c-and-sigterm)).
+[Ctrl-C and SIGTERM](runtime/stopping.md#ctrl-c-and-sigterm)).
 
 A kill is `Task.kill()`. An `AsyncService` is interrupted where it awaits, and an `ISOLATED`
 service is sent SIGKILL. A `Service` on a thread cannot be interrupted: if it ignores its stop, its
@@ -319,7 +319,7 @@ As in any `Scope`, leaving the block is `cancel().join()`: one task that ignores
 the service in `run()` until its deadline kills it. A cancel that stopped the service reached the
 fetchers too, a level down, and set that deadline (a share of its timeout); else it is the
 config's `stop_timeout`. A `fetchers.cancel(t)` in the block gives one too, and the earliest
-holds. A thread is lost, not ended (see the runtime's [Scope](runtime.md#scope)).
+holds. A thread is lost, not ended (see the runtime's [Scope](runtime/scopes.md#scope)).
 
 The `Services` watches none of these tasks: what the end of one means is the service's to decide.
 `task.wait()` raises a task's error in `run()`, and one not caught there fails the service. A
@@ -341,12 +341,12 @@ services.spawn(Indexer(lg), target=Target.ISOLATED)
 
 | `Target` | A service runs |
 |----------|----------------|
-| `SCHED` | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime.md#the-runtimes-spawner) |
+| `SCHED` | in a worker of the runtime's `Scheduler`: the runtime needs [a spawner of its own](runtime/scheduler.md#the-runtimes-spawner) |
 | `LOCAL` | in the caller's process: a `Service` on a thread of its own, an `AsyncService` on the runtime's event loop |
 | `ISOLATED` | in a child process of its own, which ends with it: a `Service` on its main thread, where it can install signal handlers |
 
 Where it runs, a service adds this to what its runtime runs (see the runtime's
-[What runs](runtime.md#what-runs)), and no more: an `AsyncService` one coroutine, its
+[What runs](runtime/threads.md#what-runs)), and no more: an `AsyncService` one coroutine, its
 lifecycle's, besides its own, and no thread; a `Service` one thread, and three coroutines on the
 event loop, which call its steps and wait for them. A `Scheduler`'s worker adds coroutines of its
 own for each service it runs, which start it and wait for its end: six, and no thread. The manager
@@ -354,12 +354,12 @@ is one thread, whatever the number of its services.
 
 On `Scheduler` workers each service gets a worker of its own while fewer than one per core but one
 run; past that, services share workers. By default a worker runs any number of them. With the
-runtime's [policy](runtime.md#policy) set to limit that, a `Service` counts toward `max_threads`
-and an `AsyncService` toward `max_coroutines`, from its launch until it has ended, idle or not. A
-service launched past the limit, a restart included, ends with `SchedulerFullError`. A restart
-refused so counts as a failed run, toward `max_restarts`: a service whose place stays taken is
-given up on. With all that runs there spawned through one [`Pool`](runtime.md#pool), its limit no
-higher than the scheduler's, a restart waits for room instead.
+runtime's [policy](runtime/scheduler.md#policy) set to limit that, a `Service` counts toward
+`max_threads` and an `AsyncService` toward `max_coroutines`, from its launch until it has ended,
+idle or not. A service launched past the limit, a restart included, ends with `SchedulerFullError`.
+A restart refused so counts as a failed run, toward `max_restarts`: a service whose place stays
+taken is given up on. With all that runs there spawned through one [`Pool`](runtime/scopes.md#pool),
+its limit no higher than the scheduler's, a restart waits for room instead.
 
 ## Restarts
 
