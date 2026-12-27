@@ -324,8 +324,10 @@ def _service_memory(setup: _Setup, n: int, trips: int) -> JobResult:
 
 def _on_sched(setup: _Setup, measure: Callable[[Runtime, int], Any], n: int) -> Any:
     """*measure*(runtime, *n*), on a runtime of its own with Scheduler workers,
-    each one up before: their start is paid once, not by what is measured."""
-    lg, policy, kind = setup.lg, setup.scheduler.policy, setup.scheduler.kind
+    each one up before, and to the end whatever idle_timeout the config has:
+    their start is paid once, not by what is measured."""
+    lg, kind = setup.lg, setup.scheduler.kind
+    policy = dataclasses.replace(setup.scheduler.policy, idle_timeout=float("inf"))
     with Runtime(
         lg, setup.config, spawner=lambda rt: Scheduler(rt, policy, kind=kind)
     ) as rt:
