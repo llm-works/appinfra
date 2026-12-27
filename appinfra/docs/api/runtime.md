@@ -74,11 +74,11 @@ with Runtime(lg) as rt:
 
 1. **A thread task gives its stop to every channel wait**: `jobs.recv(stop=this_task().stop)`.
    Without it the wait goes on past a cancel ([StopSignal](runtime/tasks.md#stopsignal)).
-2. **A task returns within its cancel's timeout**, 5 s by default. When the cancel comes from the
-   task that owns its `Scope`, it has less: 2.9 s, and 1.7 s a level further down
-   ([A cancel's timeout](runtime/stopping.md#a-cancels-timeout)). Nothing can interrupt a function
-   on a thread: one that runs on is [lost](runtime/tasks.md#lost-tasks). Work that must be killable
-   runs with `Target.ISOLATED`.
+2. **A task returns within its cancel's timeout**, 5 s by default. In a `Scope` that another task
+   owns, it has less when that task is cancelled, by a stop of the runtime too: 2.9 s, and 1.7 s a
+   level further down ([A cancel's timeout](runtime/stopping.md#a-cancels-timeout)). Nothing can
+   interrupt a function on a thread: one that runs on is [lost](runtime/tasks.md#lost-tasks). Work
+   that must be killable runs with `Target.ISOLATED`.
 3. **A coroutine never blocks its event loop**, which every async task shares. It uses the `await`
    forms ([Refused waits](runtime/tasks.md#refused-waits)), and calls a plain function that blocks
    with `await this_task().call(fn)` ([Calling either kind](runtime/tasks.md#calling-either-kind)).
@@ -92,9 +92,9 @@ with Runtime(lg) as rt:
    waiting task, none ends ([Deadlocks](runtime/threads.md#deadlocks)).
 7. **A pickle method or a log handler never blocks.** It may run on the I/O thread, which delivers
    everything between processes ([The I/O thread](runtime/threads.md#the-io-thread)).
-8. **A finalizer calls nothing on a task, a scope, a pool, a channel or the runtime**: not a
-   `__del__`, a `weakref.finalize()` callback, or the cleanup of a dropped generator. It can hang
-   the program ([Deadlocks](runtime/threads.md#deadlocks)).
+8. **A finalizer calls nothing of `appinfra.runtime`**: not a `__del__`, a `weakref.finalize()`
+   callback, or the cleanup of a dropped generator. It can hang the program
+   ([Deadlocks](runtime/threads.md#deadlocks)).
 9. **SIGTERM goes to the main process alone.** A child that gets it ends at once, with no cleanup.
    Under systemd that takes `KillMode=mixed`
    ([Ctrl-C and SIGTERM](runtime/stopping.md#ctrl-c-and-sigterm)).

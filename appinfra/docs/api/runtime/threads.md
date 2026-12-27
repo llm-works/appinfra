@@ -168,10 +168,11 @@ those can still wait for good.
 A `Scheduler` makes no task wait for another to end: one past [its limits](scheduler.md#policy)
 fails instead.
 
-**A finalizer calls nothing on a task, a scope, a pool, a channel or the runtime**, `detach()` and
-`wait()` included. A finalizer is a `__del__`, a `weakref.finalize()` callback, or the cleanup of a
-generator dropped part-way. Python may run it in the middle of a spawn or a send, where the call
-waits for good, and every later spawn or send with it. Two things follow:
+**A finalizer calls nothing of `appinfra.runtime`**, not even what returns at once elsewhere, such
+as a task's `detach()` or a `Promise`'s `settle()`. A finalizer is a `__del__`, a
+`weakref.finalize()` callback, or the cleanup of a generator dropped part-way. Python may run it in
+the middle of another call into the runtime, a spawn or a send say, where its own call waits for
+good, and every later one with it. Two things follow:
 
 - a generator with a `with Scope(...)` block, which cancels and joins as it ends, is closed by
   whoever iterates it: `with contextlib.closing(rows()) as it:`

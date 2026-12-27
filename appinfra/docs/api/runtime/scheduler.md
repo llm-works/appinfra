@@ -156,9 +156,20 @@ limits alone: past a stricter `has_room()` of a policy's own it raises nothing, 
 with the error.
 
 The counts are of the shared workers, `SchedulerLoad.shared`: a `Target.ISOLATED` task's worker
-is the scheduler's to start and retire, and the default answers leave it out. In a worker's load,
-`running` counts the tasks it has per lane, those it is given while it starts included, and `busy`
-all of them.
+is the scheduler's to start and retire, and the default answers leave it out.
+
+A `SchedulerLoad` has a `WorkerLoad` for each worker, those retiring left out: in `workers`, and
+without the dedicated ones in `shared`. Its `now` is when it was taken, in `time.monotonic()`
+seconds.
+
+| `WorkerLoad` | Meaning |
+|--------------|---------|
+| `id` | the worker's id, which `place()` and `retire()` answer with |
+| `ready` | whether its process has started and runs tasks |
+| `running` | how many tasks it has per lane, those it is given while it starts included |
+| `busy` | how many it has in all |
+| `idle_since` | since when it has had no task, on the clock of `now`; `None` while it has one, and it may be `None` until the worker is `ready` |
+| `dedicated` | whether it was started for one `Target.ISOLATED` task, which alone runs on it |
 
 A task may wait for its worker's process to start. A coroutine that computes holds its worker's
 loop, so a worker each is what spreads async tasks over the cores; one that mostly waits gains
