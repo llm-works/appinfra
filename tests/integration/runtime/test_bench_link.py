@@ -87,6 +87,25 @@ def test_a_child_that_does_not_answer_times_out_and_is_reaped(
     assert multiprocessing.active_children() == []
 
 
+def fail(*args: Any) -> None:
+    """In the child: fail before the first report."""
+    raise ValueError("no values taken")
+
+
+@pytest.mark.parametrize("way", ["post", "send", "recv", "queue"])
+def test_a_child_that_fails_raises_its_own_error(
+    monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    monkeypatch.setattr(link_module, "DUE", 10.0)  # the failure path: a timeout
+    monkeypatch.setattr(link_module, "take", fail)
+    plan = link_module._Plan(way, tasks=1, each=1, samples=0)
+    with (
+        Runtime(quiet_lg()) as rt,
+        pytest.raises(ValueError, match="no values taken"),
+    ):
+        link_module._stream(rt, Load(b"x"), plan)
+
+
 @pytest.mark.parametrize("senders", [1, 2])
 def test_every_way_delivers_its_values(senders: int) -> None:
     """A latency is of one sender: with several there is none."""

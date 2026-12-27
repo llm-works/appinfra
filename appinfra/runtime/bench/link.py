@@ -23,12 +23,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.queues import Queue
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..chan import Chan
 from ..core.runtime import Runtime, process_context
-from ..core.task import Spawner, Target, Task, this_task
-from .measure import check_count
+from ..core.task import Spawner, Target, Task, TaskDone, this_task
+from .measure import cancel_all, check_count
 
 # Seconds a child may take to start, or one step of a measurement to end
 DUE = 120.0
@@ -43,6 +43,8 @@ SAMPLES = 100
 # Seconds before each of those: the other process waits for it by then
 _SETTLE = 0.0005
 _HEAD = struct.Struct("!I")
+# How a value gets to the other process: the fields of LinkRates
+Way = Literal["post", "send", "recv", "queue"]
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,12 @@ class Load:
     value: Any
     holds: int = 1
     tasks: int = 1
+
+    def __post_init__(self) -> None:
+        """Refuse a load that sends nothing."""
+        if self.holds < 1 or self.tasks < 1:
+            got = f"{self.holds} and {self.tasks}"
+            raise ValueError(f"holds and tasks must be at least 1, got {got}")
 
 
 @dataclass(frozen=True)
@@ -121,7 +129,7 @@ class _Plan:
     """What both processes know of one stream: its way, the tasks that send or
     receive at once, the values of each in a round, and the samples after."""
 
-    way: str
+    way: Way
     tasks: int
     each: int
     samples: int
@@ -137,42 +145,45 @@ class _Plan:
         return self.tasks * self.each
 
 
-def link_rates(tasks: Runtime, load: Load, count: int) -> LinkRates:
-    """What *load* costs to send from here to a process task's child on
-    *tasks*, by each way in turn: some *count* values each, fewer if large."""
+def link_rates(rt: Runtime, load: Load, count: int) -> LinkRates:
+    """What *load* costs to send from here to a process task's child on *rt*,
+    by each way in turn. Its value is sent some *count* times, fewer if large,
+    but at least once by each of its tasks in each round."""
     check_count(count)
     size = len(pickle.dumps(load.value, pickle.HIGHEST_PROTOCOL))
     sends = max(2, min(count // ROUNDS, ROUND_BYTES // size))
     each = max(1, sends // load.tasks)
     samples = 0 if load.tasks > 1 else max(4, min(SAMPLES, sends))
 
-    def by(way: str) -> Stream:
-        return _stream(tasks, load, _Plan(way, load.tasks, each, samples))
+    def by(way: Way) -> Stream:
+        return _stream(rt, load, _Plan(way, load.tasks, each, samples))
 
-    return LinkRates(by("post"), by("send"), by("recv"), by("queue"))
+    return LinkRates(
+        post=by("post"), send=by("send"), recv=by("recv"), queue=by("queue")
+    )
 
 
 def take(
-    plan: _Plan, source: Any, handover: Chan[Chan[Any]], ended: Chan[float]
-) -> list[float]:
-    """In the child: say on *ended* that it runs, take each round's values and
-    say when the last came, then the samples; returns when each of those came.
-    Takes them from *source*, or if None, a Chan homed here and handed over."""
+    plan: _Plan, source: Any, handover: Chan[Chan[Any]], reached: Chan[float]
+) -> None:
+    """In the child: take each round's values, then the samples, from *source*,
+    or if None, from a Chan homed here and handed over. *reached* gets the
+    perf_counter() at which it runs, has each round's last value, and has each
+    sample, in this order."""
     if source is None:
         source = Chan(CAPACITY if plan.way == "send" else None)
         handover.send(source, timeout=DUE)
     queued = plan.way == "queue"
+    # No timeout for the queue: get() then polls first, and the rate at 200 B
+    # reads over a third lower
     get = source.get if queued else functools.partial(source.recv, timeout=DUE)
-    ended.send(0.0, timeout=DUE)
+    reached.send(time.perf_counter(), timeout=DUE)
     for _ in range(ROUNDS):
         _at_once(this_task(), get, plan.tasks, plan.each)
-        ended.send(time.perf_counter(), timeout=DUE)
-    came = []
+        reached.send(time.perf_counter(), timeout=DUE)
     for _ in range(plan.samples):
         get()
-        came.append(time.perf_counter())
-        ended.post(0.0)
-    return came
+        reached.post(time.perf_counter())
 
 
 def _at_once(on: Spawner, call: Callable[[], Any], tasks: int, each: int) -> None:
@@ -190,69 +201,81 @@ def _at_once(on: Spawner, call: Callable[[], Any], tasks: int, each: int) -> Non
         task.wait(timeout=DUE)
 
 
-def _stream(tasks: Runtime, load: Load, plan: _Plan) -> Stream:
-    """*load* sent to a child as *plan* says; on an error the child is killed."""
+def _stream(rt: Runtime, load: Load, plan: _Plan) -> Stream:
+    """*load* sent to a child as *plan* says; on an error the child is killed,
+    and its own error, if it had one, is raised."""
     source: Any = None  # homed in the child
     if plan.way == "queue":
-        source = tasks.process_context.Queue()
+        source = rt.process_context.Queue()
     elif plan.way == "recv":
         source = Chan(None)
     handover: Chan[Chan[Any]] = Chan(1)
-    ended: Chan[float] = Chan(None)
-    taking = tasks.spawn(take, plan, source, handover, ended, target=Target.ISOLATED)
+    reached: Chan[Any] = Chan(None)  # take()'s times, and how the child ended
+    taking = rt.spawn(
+        take, plan, source, handover, reached, done=reached, target=Target.ISOLATED
+    )
     try:
-        ended.recv(timeout=DUE)  # the child runs: its start is not measured
+        _next(reached)  # the child runs: its start is not measured
         there = handover.recv(timeout=DUE) if source is None else source
-        return _measure(
-            tasks, load, plan, _put(plan.way, there, load.value), taking, ended
-        )
+        put = _put(plan.way, there, load.value)
+        return _measure(rt, load, plan, put, taking, reached)
     except BaseException:
         if isinstance(source, Queue):
             # The values still on their way go nowhere: not waited for at exit
             source.cancel_join_thread()
         taking.kill()
-        taking.join(DUE)
+        cancel_all([taking])
         raise
 
 
-def _put(way: str, there: Any, value: Any) -> Callable[[], Any]:
+def _next(reached: Chan[Any]) -> float:
+    """The next time from the child, on a clock every process of the machine
+    shares; if the child ended instead, its error is raised."""
+    at = reached.recv(timeout=DUE)
+    if isinstance(at, TaskDone):
+        raise at.error or RuntimeError("the child ended early")
+    return float(at)
+
+
+def _put(way: Way, there: Any, value: Any) -> Callable[[], Any]:
     """What sends *value* to *there*, a Chan or a Queue, by *way*."""
-    if way == "queue":
-        return functools.partial(there.put, value)
-    if way == "send":
-        return functools.partial(there.send, value, DUE)
-    return functools.partial(there.post, value)
+    match way:
+        case "queue":
+            return functools.partial(there.put, value)
+        case "send":
+            return functools.partial(there.send, value, DUE)
+        case "post" | "recv":
+            return functools.partial(there.post, value)
 
 
 def _measure(
-    tasks: Runtime,
+    rt: Runtime,
     load: Load,
     plan: _Plan,
     put: Callable[[], Any],
     taking: Task,
-    ended: Chan[float],
+    reached: Chan[Any],
 ) -> Stream:
     """The rate and latency of the values *put* sends to the child *taking*."""
-    rates = [_rate(tasks, plan, put, ended) for _ in range(ROUNDS)]
-    sent = []
+    rates = [_rate(rt, plan, put, reached) for _ in range(ROUNDS)]
+    took = []
     for _ in range(plan.samples):
         time.sleep(_SETTLE)
-        sent.append(time.perf_counter())
+        sent = time.perf_counter()
         put()
-        ended.recv(timeout=DUE)
-    # On a clock every process of the machine shares
-    took = [came - at for came, at in zip(taking.wait(timeout=DUE), sent, strict=True)]
+        took.append(_next(reached) - sent)
+    taking.wait(timeout=DUE)
     latency = statistics.median(took) if took else None
     return Stream(statistics.median(rates) * load.holds, latency)
 
 
 def _rate(
-    tasks: Runtime, plan: _Plan, put: Callable[[], Any], ended: Chan[float]
+    rt: Runtime, plan: _Plan, put: Callable[[], Any], reached: Chan[Any]
 ) -> float:
     """One round: the calls of *put* per second, until the child has them all."""
     began = time.perf_counter()
-    _at_once(tasks, put, plan.senders, plan.sends // plan.senders)
-    return plan.sends / (ended.recv(timeout=DUE) - began)
+    _at_once(rt, put, plan.senders, plan.sends // plan.senders)
+    return plan.sends / (_next(reached) - began)
 
 
 def _context() -> ForkServerContext | SpawnContext:

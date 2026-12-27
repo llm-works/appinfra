@@ -168,6 +168,7 @@ _TABLES = {
     ],
 }
 _LINK = "link"  # the last topic, and the kind of its jobs
+_LEAST = "200 B"  # the load the least round trip is measured with
 
 
 # The item counts the command line sets: flag, name, default and help
@@ -399,7 +400,8 @@ _JOBS: dict[str, Job] = {
     "process rates": lambda lg, n, _: _pair(
         "start", "stop", _on_runtime(lg, process_rates, n)
     ),
-    **{f"{_LINK} {load}": functools.partial(_link, load) for load in LOADS},
+    # The largest load takes longest
+    **{f"{_LINK} {x}": functools.partial(_link, x) for x in reversed(LOADS)},
     "async latency": lambda lg, n, _: _service_latency(
         lg, Stamp, _on_runtime, Target.LOCAL
     ),
@@ -451,7 +453,9 @@ _JOBS: dict[str, Job] = {
     },
     "loop trips": lambda lg, _, t: {"trips": _on_runtime(lg, loop_round_trip_rate, t)},
     "async trips": lambda lg, _, t: _service_trips(lg, t, _on_runtime, Target.LOCAL),
-    f"{_LINK} least": lambda lg, _, t: {"trip": least_round_trip(t, os.urandom(200))},
+    f"{_LINK} least": lambda lg, _, t: {
+        "trip": least_round_trip(t, LOADS[_LEAST]().value)
+    },
 }
 
 
@@ -459,7 +463,7 @@ def _job(name: str, count: int, trips: int) -> JobResult:
     """In a process task's child: run the measurement *name*, logging through
     the task's logger, whose records the bench's handlers emit."""
     lg = this_task().lg
-    if name.startswith(("process", "link")):
+    if name.startswith(("process", _LINK)):
         # The fork server starts with this process's first process task: a
         # cost paid once, not by every task, so not in what is measured
         with Runtime(lg) as rt:
@@ -632,7 +636,7 @@ def _report_link(results: dict[str, JobResult], paint: _Paint) -> None:
     for label, note in _LINK_NOTES:
         print(paint(f"  {label:<16}{note}", _MUTED))
     least = _brief(_number(results[f"{_LINK} least"]["trip"]), _TIMES).replace(" ", "")
-    note = f"{least} for 200 B there and an answer back, over a plain socket pair"
+    note = f"{least} for {_LEAST} there and an answer back, over a plain socket pair"
     print(paint(f"  {'least':<16}{note}\n", _MUTED))
 
 

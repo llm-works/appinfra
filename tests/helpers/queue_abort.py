@@ -15,13 +15,13 @@ from appinfra.runtime import Chan, Runtime
 from appinfra.runtime.bench import link as link_module
 
 
-def stall(plan: Any, source: Any, handover: Any, ended: Chan[float]) -> None:
+def stall(plan: Any, source: Any, handover: Any, reached: Chan[float]) -> None:
     """In the child: say it runs, then read nothing until killed."""
-    ended.send(0.0)
+    reached.send(0.0)
     threading.Event().wait()
 
 
-def aborted(tasks: Any, plan: Any, put: Any, ended: Any) -> None:
+def aborted(rt: Any, plan: Any, put: Any, reached: Any) -> None:
     """Queue more values than a pipe holds, then abort."""
     for _ in range(20_000):
         put()
