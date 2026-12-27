@@ -218,8 +218,10 @@ def test_both_ends_of_a_child_s_link_are_the_wire_the_config_names(
         opened.callback(near.release)
         linked = dataclasses.replace(crossing.linked, end=far)
         child, _ = controls_module.open_child(linked)
-        assert controls_module._Child.io is not None  # open_child() started it
-        opened.callback(controls_module._Child.io.stop)
+        child_io = controls_module._Child.io
+        assert child_io is not None  # open_child() started it
+        opened.callback(child_io.stop)  # if an assertion fails before the last
         assert child.peer == MAIN
         for endpoint in (crossing.endpoint, child):
             assert isinstance(endpoint._wire, Other)  # Private
+        assert child_io.stop()
