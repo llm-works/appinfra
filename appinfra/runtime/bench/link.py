@@ -25,7 +25,7 @@ from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.queues import Queue
 from typing import Any, Literal, cast
 
-from ..chan import Chan
+from ..chan import Chan, ClosedError
 from ..core.runtime import Runtime, process_context
 from ..core.task import Spawner, Target, Task, TaskDone, this_task
 from .measure import cancel_all, check_count
@@ -158,8 +158,9 @@ def link_rates(rt: Runtime, load: Load, count: int) -> LinkRates:
     def by(way: Way) -> Stream:
         return _stream(rt, load, _Plan(way, load.tasks, each, samples))
 
+    # send() first: it raises why the child cannot unpickle a value, post() never
     return LinkRates(
-        post=by("post"), send=by("send"), recv=by("recv"), queue=by("queue")
+        send=by("send"), post=by("post"), recv=by("recv"), queue=by("queue")
     )
 
 
@@ -219,10 +220,13 @@ def _stream(rt: Runtime, load: Load, plan: _Plan) -> Stream:
         there = handover.recv(timeout=DUE) if source is None else source
         put = _put(plan.way, there, load.value)
         return _measure(rt, load, plan, put, taking, reached)
-    except BaseException:
+    except BaseException as e:
         if isinstance(source, Queue):
             # The values still on their way go nowhere: not waited for at exit
             source.cancel_join_thread()
+        if isinstance(e, ClosedError):
+            # The child is ending: killed now, it would count as stopped
+            taking.join(DUE)
         taking.kill()
         cancel_all([taking])
         raise

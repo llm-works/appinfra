@@ -7,6 +7,8 @@ when its child cannot start or does not answer."""
 from __future__ import annotations
 
 import multiprocessing
+import os
+import signal
 import socket
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from appinfra.runtime import Runtime
+from appinfra.runtime import ChanClosedError, ProcessExitError, Runtime
 from appinfra.runtime.bench import Load, link_rates
 from appinfra.runtime.bench import link as link_module
 from tests.helpers.lg import quiet_lg
@@ -104,6 +106,39 @@ def test_a_child_that_fails_raises_its_own_error(
         pytest.raises(ValueError, match="no values taken"),
     ):
         link_module._stream(rt, Load(b"x"), plan)
+
+
+class Unreadable:
+    """A value that can be pickled, but not unpickled."""
+
+    def __reduce__(self) -> Any:
+        """Unpickled by fail()."""
+        return fail, ()
+
+
+def test_a_value_the_child_cannot_unpickle_raises_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(link_module, "DUE", 10.0)  # the failure path: a timeout
+    with (
+        Runtime(quiet_lg()) as rt,
+        pytest.raises(ValueError, match="no values taken"),
+    ):
+        link_rates(rt, Load(Unreadable()), count=12)
+
+
+def test_a_killed_child_raises_how_it_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Though the sender sees the closed link before the runtime sees the exit."""
+
+    def killed(rt: Any, load: Any, plan: Any, put: Any, taking: Any, _: Any) -> None:
+        os.kill(taking.process.detail().pid, signal.SIGKILL)
+        raise ChanClosedError("link closed")
+
+    monkeypatch.setattr(link_module, "_measure", killed)
+    plan = link_module._Plan("send", tasks=1, each=1, samples=0)
+    with Runtime(quiet_lg()) as rt, pytest.raises(ProcessExitError) as raised:
+        link_module._stream(rt, Load(b"x"), plan)
+    assert raised.value.exitcode == -signal.SIGKILL
 
 
 @pytest.mark.parametrize("senders", [1, 2])
