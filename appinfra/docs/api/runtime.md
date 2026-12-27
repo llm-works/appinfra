@@ -1145,6 +1145,16 @@ still wait for good.
 
 A `Scheduler` makes no task wait for another to end: one past [its limits](#policy) fails instead.
 
+**Never spawn, cancel, kill or join in a finalizer**, be it on a task, a scope, a pool or the
+runtime. A finalizer is a `__del__`, a `weakref.finalize()` callback, or the cleanup of a generator
+dropped part-way. Python may run it in the middle of a spawn, where the call waits for good, and
+every later spawn with it. Two things follow:
+
+- a generator with a `with Scope(...)` block, which cancels and joins as it ends, is closed by
+  whoever iterates it: `with contextlib.closing(rows()) as it:`
+- a finalizer with a task to stop leaves that to a task: it puts it on a `queue.SimpleQueue`, whose
+  `put()` is safe there
+
 ## Channels
 
 `Chan[T](capacity)` is a one-way FIFO channel between tasks of either kind. A send waits while
