@@ -314,7 +314,7 @@ The task that handles the request answers through it, once.
 ```python
 from dataclasses import dataclass
 
-from appinfra.runtime import Chan, ChanReply
+from appinfra.runtime import Chan, ChanReply, this_task
 
 
 @dataclass
@@ -322,14 +322,15 @@ class Size:
     reply: ChanReply[int]
 
 
+def handle(requests: Chan[Size]) -> None:
+    while True:
+        request = requests.recv(stop=this_task().stop)
+        request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
+
+
 requests: Chan[Size] = Chan(None)
-
-# the caller
+rt.spawn(handle, requests)
 size = requests.call(Size, timeout=5.0)  # await requests.acall(Size), in a coroutine
-
-# the task that handles requests
-request = requests.recv()
-request.reply.answer(len(store))  # or request.reply.fail(KeyError("store"))
 ```
 
 - `call()` returns the answer, or raises the error the request was failed with. Its timeout
@@ -391,7 +392,8 @@ for key, request in inbox:  # until inbox.close()
 
 - `reply(key, value)` ends the request, `reply(key, value, final=False)` has more to come, and
   `fail(key, error)` ends it with an error, raised at the caller after the values before it. None
-  of them waits, and each returns `False` once the request has ended
+  of them waits, but for a `reply()` given a `timeout` (below), and each returns `False` once the
+  request has ended
 - a stream ends with a value or an error. One that may be empty, or whose last value is not known as
   it is sent, ends with a value both sides agree on, as the `None` above
 - `gone(key)` is a `StopSignal` set once the caller has left: it timed out, was stopped, closed its
@@ -401,9 +403,9 @@ for key, request in inbox:  # until inbox.close()
 - `max_unread` limits what one caller leaves unread, counted as each value's pickled size and 512
   bytes. A value with more to come that finds that much unread ends the request: the caller gets
   what was sent, then a `BacklogError`, and `reply()` returns `False`. A value that finds less is
-  sent, whatever its size. Given a `timeout`, `reply()` waits for room instead, and raises
-  `TimeoutError` as it ends the request. The last value always goes, so one answer may be of any
-  size. What is unread is held in the caller's process
+  sent, whatever its size. Given a `timeout`, `reply()` waits for room instead, in a coroutine
+  `await inbox.areply()`, and raises `TimeoutError` as it ends the request. The last value always
+  goes, so one answer may be of any size. What is unread is held in the caller's process
 - keys are numbers the `Inbox` issues, or what `Inbox(config, key=...)` reads from each request: its
   id, say. A request whose key another pending one has is refused, a `ValueError` at its caller.
   **An application's own keys must never repeat, however long it runs**: a late answer to a request

@@ -34,9 +34,10 @@ Tasks, and the runtime that runs them; channels between tasks, in one process or
 - **A scheduler**: a `Scheduler` runs tasks in worker processes, one core each, placed and scaled
   by a policy, the default one or a subclass of it
 - **No callbacks**: what happens (a task's end, a value, a stop) is waited for, never delivered to a
-  function of the caller's. A task waits, on its own thread or in its coroutine; see
-  [Threads](runtime/threads.md#threads) for which thread may wait, what happens where one may not,
-  and what else of the caller's code the runtime runs
+  function of the caller's, but for a `Scope`'s
+  [`on_cancel()`](runtime/scopes.md#when-each-task-is-told-to-stop). A task waits, on its own thread
+  or in its coroutine; see [Threads](runtime/threads.md#threads) for which thread may wait, what
+  happens where one may not, and what else of the caller's code the runtime runs
 
 What the package exports is the whole API: `Runtime` is final, a `Task` subclass other than
 `Scheduler` is a [`Scope`'s `task_type`](runtime/scopes.md#tasks-of-a-class-of-their-own), and the
@@ -90,8 +91,9 @@ with Runtime(lg) as rt:
    ([What a child spawns](runtime/processes.md#what-a-child-spawns)).
 6. **A task of a `Pool` never waits for another task of that pool**: with every slot held by a
    waiting task, none ends ([Deadlocks](runtime/threads.md#deadlocks)).
-7. **A pickle method or a log handler never blocks.** It may run on the I/O thread, which delivers
-   everything between processes ([The I/O thread](runtime/threads.md#the-io-thread)).
+7. **A pickle method, a log handler, an `on_cancel()` or a policy's method never blocks.** It may
+   run on the I/O thread, which delivers everything between processes
+   ([The I/O thread](runtime/threads.md#the-io-thread)).
 8. **A finalizer calls nothing of `appinfra.runtime`**: not a `__del__`, a `weakref.finalize()`
    callback, or the cleanup of a dropped generator. It can hang the program
    ([Deadlocks](runtime/threads.md#deadlocks)).

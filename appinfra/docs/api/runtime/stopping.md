@@ -28,10 +28,11 @@ the loss.
 ```python
 from appinfra.runtime import Flat
 
-# With the config's kill_timeout of 1 s: the server 10 s and 1 s; its connections 7 s in all,
-# 6.36 s and 0.64 s; theirs 4.45 s in all
+# One or the other, with the config's kill_timeout of 1 s.
+# The server 10 s and 1 s; its connections 7 s in all, 6.36 s and 0.64 s; theirs 4.45 s in all:
 server.cancel(10.0)
-server.cancel(Flat(10.0))  # 10 s and 1 s each
+# The server, its connections and theirs 10 s and 1 s each:
+server.cancel(Flat(10.0))
 ```
 
 A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so

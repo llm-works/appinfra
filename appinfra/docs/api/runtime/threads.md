@@ -14,15 +14,17 @@ never wait there. A call with nothing left to wait for may answer there instead,
 | the caller's threads, and one per sync task (`appinfra-rt-<id>`, `appinfra-rt-<id>-<name>` for one with a name) | the caller's code | allowed: `send()`, `recv()`, `select()`, `wait()` and `join()` wait here |
 | a process task's starting thread, in the parent (named as a task's) | the start of its child: the pickle methods of its function and arguments | a call that blocks delays the start |
 | the event loop's thread (`appinfra-rt-loop`) | every async task of the runtime | the runtime's blocking calls raise; each has a form to await, but for the runtime's `join()`, whose `ajoin()` is refused on the runtime's own loop. A call that blocks by other means holds every async task |
-| the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods | the runtime's blocking calls raise |
+| the I/O thread (`appinfra-rt-io`) | the runtime's own code; the caller's log handlers and pickle methods, and what decides on a cancel or a spawn from another process (see [The I/O thread](#the-io-thread)) | the runtime's blocking calls raise |
 | the log thread (`appinfra-rt-log`) | the logger's handlers, for the records of child processes | the runtime's blocking calls raise: a handler waiting on a child could wait for the child's own log call. A slow handler delays those records, the end of every process task whose records wait behind them, and, once a child's log socket is full, that child's log calls. A thread of this process that logs meanwhile waits for the handler's lock, the I/O thread included |
 
-The runtime has no callbacks: nothing that happens is delivered to a function of the caller's. A
-task's end is waited for (`wait()`, `join()`, `await`), or received on a `done=` channel, in a task;
-a stop is seen on `this_task().stop`; a value is received from a `Chan`. Besides its tasks, the
-runtime runs what the caller defined or configured for it: the methods of a `Scheduler`'s
-[policy](scheduler.md#policy), the pickle methods of a value that crosses between processes, and the
-logger's handlers, on whichever thread logs.
+The runtime has no callbacks: nothing that happens is delivered to a function of the caller's, but
+for a `Scope`'s [`on_cancel()`](scopes.md#when-each-task-is-told-to-stop), which says when each task
+is told of a cancel. A task's end is waited for (`wait()`, `join()`, `await`), or received on a
+`done=` channel, in a task; a stop is seen on `this_task().stop`; a value is received from a `Chan`.
+Besides its tasks and `on_cancel()`, the runtime runs what the caller defined or configured for it:
+the methods of a `Scheduler`'s [policy](scheduler.md#policy), the `give()` of a
+[`TimeoutPolicy`](stopping.md#a-cancels-timeout), the pickle methods of a value that crosses between
+processes, and the logger's handlers, on whichever thread logs.
 
 ## What runs
 
@@ -54,7 +56,7 @@ child. It delivers everything that crosses between processes:
 - the timers the runtime itself sets: a kill's `kill_timeout`, the timeout of a wait made from
   another process
 
-It is the runtime's own, but two kinds of the caller's code run on it:
+It is the runtime's own, but three kinds of the caller's code run on it:
 - **log handlers**: what the runtime itself logs on this thread, e.g. that a detached process task
   failed, goes to the logger's handlers there. A handler must not block, on any thread: `logging`
   holds its lock meanwhile, and a record logged on this thread waits for it
@@ -66,6 +68,10 @@ It is the runtime's own, but two kinds of the caller's code run on it:
   arguments pickled again, for the worker it goes to. A process task's own function and
   arguments are the exception: pickled on its starting thread, unpickled as its child starts,
   and its outcome pickled on the child's task thread, unpickled on the parent's I/O thread
+- **decisions**: a `Scope`'s [`on_cancel()`](scopes.md#when-each-task-is-told-to-stop) and a
+  `TimeoutPolicy`'s [`give()`](stopping.md#a-cancels-timeout), for a cancel that comes from another
+  process, and a `SchedulerPolicy`'s [`lane()`](scheduler.md#policy), for a task another process
+  asks for. Each answers at once, and waits for nothing
 
 A pickle method only builds and restores state. If it does more:
 - **it waits on the runtime** (`recv()`, the `wait()` or `join()` of a task still running,
