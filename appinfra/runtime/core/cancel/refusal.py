@@ -14,6 +14,9 @@ from .node import Branch, Member, was_reached
 
 E = TypeVar("E", StoppedError, NotRunningError)
 
+# An error's attributes, whatever its class makes of __dict__: runs none of its code
+_dict_of = BaseException.__dict__["__dict__"].__get__
+
 
 class RunsTasks(Protocol):
     """A runtime's Tree."""
@@ -43,7 +46,7 @@ def with_cancel(error: E, of: Cancelled | None) -> E:
 def cancel_of(error: BaseException) -> Cancelled | None:
     """What with_cancel() was given with *error*; None for any other error, a
     user's too, whose attribute of that name is its own."""
-    of = vars(error).get("_cancelled")  # runs no code of the user's
+    of = _dict_of(error).get("_cancelled")
     return of if isinstance(of, Cancelled) else None
 
 
