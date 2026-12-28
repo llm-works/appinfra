@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from typing import NamedTuple, Protocol
 
 from ..kind import TaskKind
-from .timeout import Reduced, TimeoutContext, TimeoutPolicy, policy_of
+from .timeout import ReducedTimeout, TimeoutContext, TimeoutPolicy, policy_of
 
 
 class Reachable(Protocol):
@@ -27,21 +27,23 @@ class Reach(NamedTuple):
     """A cancel as it reaches the tasks of one scope, or of the runtime."""
 
     policy: TimeoutPolicy
-    default: Reduced  # the config's, which the policy overrides
+    default: ReducedTimeout  # the config's, which the policy overrides
     owners: tuple[TimeoutContext, ...]  # those the tasks are a level below, if any
     level: int  # the tasks'
     began: float
     since: float  # from when the tasks' seconds count
 
     @classmethod
-    def of(cls, policy: TimeoutPolicy, default: Reduced) -> Reach:
+    def of(cls, policy: TimeoutPolicy, default: ReducedTimeout) -> Reach:
         """A cancel with *policy*, from now, at the tasks it is asked for;
         *default* is what one given nothing has."""
         now = time.monotonic()
         return cls(policy, default, (), 0, now, now)
 
     @classmethod
-    def asked(cls, timeout: float | TimeoutPolicy | None, default: Reduced) -> Reach:
+    def asked(
+        cls, timeout: float | TimeoutPolicy | None, default: ReducedTimeout
+    ) -> Reach:
         """of() for a cancel()'s argument; refused as checked() refuses one."""
         return cls.of(policy_of(timeout, default), default)
 

@@ -13,7 +13,13 @@ from decimal import Decimal
 
 import pytest
 
-from appinfra.runtime import Flat, Reduced, TaskKind, TimeoutContext, TimeoutPolicy
+from appinfra.runtime import (
+    FlatTimeout,
+    ReducedTimeout,
+    TaskKind,
+    TimeoutContext,
+    TimeoutPolicy,
+)
 from appinfra.runtime.core.cancel.reach import (
     Reach,
     due_at,
@@ -56,7 +62,7 @@ class FromItself(TimeoutPolicy):
 
 
 def test_a_context_says_whose_it_is_and_where() -> None:
-    policy = Flat(2.0)
+    policy = FlatTimeout(2.0)
     top = cancel_with(policy).context(Named("top", TaskKind.PROCESS))
     below = Reach.beneath(top).context(Named("below", TaskKind.LOOP))
     assert (top.name, top.kind, top.level, top.owners) == (
@@ -71,7 +77,7 @@ def test_a_context_says_whose_it_is_and_where() -> None:
 
 
 def test_a_height_counts_the_levels_beneath() -> None:
-    top = cancel_with(Flat(1.0)).context(Named())
+    top = cancel_with(FlatTimeout(1.0)).context(Named())
     short, long = (Reach.beneath(top).context(Named()) for _ in range(2))
     lowest = Reach.beneath(long).context(Named())
     set_heights([top, short, long, lowest])
@@ -81,7 +87,7 @@ def test_a_height_counts_the_levels_beneath() -> None:
 def test_what_has_elapsed_is_counted_from_the_cancel() -> None:
     package = "appinfra.runtime.core.cancel"
     with FakeClock(modules=[f"{package}.reach", f"{package}.timeout"]) as clock:
-        top = cancel_with(Flat(5.0)).context(Named())
+        top = cancel_with(FlatTimeout(5.0)).context(Named())
         clock.sleep(2.0)
         assert Reach.beneath(top).context(Named()).elapsed == pytest.approx(2.0)
 
@@ -140,7 +146,7 @@ def test_an_answer_that_is_no_time_is_a_failure(answer: object) -> None:
 
 
 def test_a_time_not_given_yet_is_no_number() -> None:
-    ctx = cancel_with(Flat(5.0)).context(Named())
+    ctx = cancel_with(FlatTimeout(5.0)).context(Named())
     assert all(map(math.isnan, (ctx.total, ctx.timeout, ctx.kill_timeout)))
 
 
@@ -156,7 +162,7 @@ def test_an_answer_of_another_number_type_is_its_seconds() -> None:
 
 
 def test_what_is_left_keeps_the_kill_timeout() -> None:
-    ctx = context(Reduced(9.0, kill_timeout=2.0))
+    ctx = context(ReducedTimeout(9.0, kill_timeout=2.0))
     assert seconds(left(ctx, 2.5)) == (2.5, 2.0)
     assert seconds(left(ctx, -1.0)) == (0.0, 2.0)
     assert ctx.total == 11.0 and left(ctx, 2.5).total == 4.5
@@ -165,7 +171,7 @@ def test_what_is_left_keeps_the_kill_timeout() -> None:
 def test_what_is_left_counts_from_when_it_is_sent() -> None:
     """Not from the cancel: the time that has passed would count twice."""
     with FakeClock(modules=["appinfra.runtime.core.cancel.reach"]) as clock:
-        ctx = context(Flat(5.0))
+        ctx = context(FlatTimeout(5.0))
         clock.sleep(2.0)
         sent = left(ctx, 3.0)
     assert sent.since - ctx.since == pytest.approx(2.0)
@@ -174,20 +180,20 @@ def test_what_is_left_counts_from_when_it_is_sent() -> None:
 
 
 def test_what_the_cancel_was_given_stays_as_time_runs_down() -> None:
-    ctx = left(context(Flat(10.0, kill_timeout=1.0)), 2.0)
+    ctx = left(context(FlatTimeout(10.0, kill_timeout=1.0)), 2.0)
     below = Reach.beneath(ctx).context(Named())
     assert ctx.requested == below.requested == 11.0 and below.limit == 2.0
 
 
 def test_flat_gives_a_level_down_what_is_left_exactly() -> None:
     """Not split anew: its owner's kill_timeout has not run down."""
-    ctx = left(context(Flat(9.0, kill_timeout=2.0)), 3.0)
+    ctx = left(context(FlatTimeout(9.0, kill_timeout=2.0)), 3.0)
     below = Reach.beneath(ctx).context(Named())
     assert give_times([below]) is None
     assert seconds(below) == (3.0, 2.0)
 
 
 def test_a_context_crosses_with_its_owners() -> None:
-    lowest = a_chain(Reduced(5.0, kill_timeout=1.0), 3)[-1]
+    lowest = a_chain(ReducedTimeout(5.0, kill_timeout=1.0), 3)[-1]
     crossed = pickle.loads(pickle.dumps(lowest))
     assert crossed == lowest and crossed.owners[0].owners[0].level == 0

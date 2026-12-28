@@ -33,7 +33,7 @@ from .cancel.node import Branch, was_reached
 from .cancel.reach import Reach
 from .cancel.refusal import Cancelled, with_cancel
 from .cancel.steps import Step, run_each
-from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
+from .cancel.timeout import FlatTimeout, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
 from .delivery import Delivery
 from .ending import Ending
@@ -129,7 +129,7 @@ class _Runtime:
         # for it; _closed, once a join() has closed the runtime
         self._end_asked, self._end_asked_at = StopSignal(), 0.0
         self._closed = threading.Event()
-        # What the runtime's first cancel gave its tasks, Flat(0) once killed:
+        # What the runtime's first cancel gave its tasks, FlatTimeout(0) once killed:
         # join() cancels with it a task no cancel reached (Tree.cancel_strays())
         self._end_policy: TimeoutPolicy | None = None
         # The thread of its own that died, and what it died of (_fail())
@@ -524,7 +524,7 @@ class _Runtime:
     def kill(self) -> Self:
         """Take no more tasks, and kill every task as Task.kill() does, the
         spawner and its workers too; returns at once."""
-        if self._begin_end(Flat(0.0), replace=True):
+        if self._begin_end(FlatTimeout(0.0), replace=True):
             try:
                 self._tree.kill_all(self._root.set)
             finally:
@@ -747,7 +747,9 @@ class _Runtime:
             return True
         end_by = time.monotonic() + timeout
         # Killed in time for that to end it within the stage
-        policy = Flat(timeout * (1 - KILL_SHARE), kill_timeout=timeout * KILL_SHARE)
+        policy = FlatTimeout(
+            timeout * (1 - KILL_SHARE), kill_timeout=timeout * KILL_SHARE
+        )
         self._tree.stop_last(policy)
         late = [t for t in system if not _joined(t, end_by, self._ends_within)]
         # Not give_up(): lost even if its call has not begun, as nothing waits

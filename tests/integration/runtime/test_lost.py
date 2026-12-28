@@ -20,10 +20,10 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
-    Flat,
+    FlatTimeout,
     Group,
     Pool,
-    Reduced,
+    ReducedTimeout,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -169,10 +169,10 @@ class TestAThreadTaskLost:
         cancel with a later one's deadline."""
         task = rt.spawn(deaf, name="deaf")
         assert deaf.entered.wait(DUE)
-        task.cancel(Flat(60.0))
-        task.cancel(Reduced(DUE))
+        task.cancel(FlatTimeout(60.0))
+        task.cancel(ReducedTimeout(DUE))
         sent = task._t.cancel_to_send()  # Private: what a crossing sends
-        assert sent is not None and isinstance(sent.policy, Reduced)
+        assert sent is not None and isinstance(sent.policy, ReducedTimeout)
         assert 0 < seconds(sent)[0] <= DUE
         assert task.cancel(0).join(DUE)
         assert (
@@ -598,7 +598,7 @@ def test_one_killed_has_its_cancels_kill_timeout_to_end(swallows: Swallows) -> N
     with Runtime(MagicMock(), local_config(kill_timeout=10 * DUE)) as rt:
         task = rt.spawn(swallows.run)
         assert swallows.entered.wait(DUE)
-        assert task.cancel(Flat(0.0, kill_timeout=0.0)).join(DUE)
+        assert task.cancel(FlatTimeout(0.0, kill_timeout=0.0)).join(DUE)
         assert task.lost
 
 

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime.core.cancel.timeout import Flat
+from appinfra.runtime.core.cancel.timeout import FlatTimeout
 from appinfra.runtime.core.cross import runner as runner_module
 from appinfra.runtime.core.cross.controls import LinkSide
 from appinfra.runtime.core.cross.frames import Receivers, TaskEnd, TaskFrame, TaskStop
@@ -50,7 +50,7 @@ def runner_on(side: Side, owned: bool = False) -> Runner:
 
 class TestAStopBeforeTheTaskIsFollowed:
     def test_waits_for_the_task_then_stops_it(self) -> None:
-        side, task, ctx = Side(), MagicMock(), context(Flat(2.0))
+        side, task, ctx = Side(), MagicMock(), context(FlatTimeout(2.0))
         runner = runner_on(side)
         with as_rt_io():
             runner.stop_at(CANCEL, ctx)
@@ -84,7 +84,7 @@ class TestAStopBeforeTheTaskIsFollowed:
 
 class TestAStopOnceTheTaskIsFollowed:
     def test_stops_it_at_once(self) -> None:
-        side, task, ctx = Side(), MagicMock(), context(Flat(2.0))
+        side, task, ctx = Side(), MagicMock(), context(FlatTimeout(2.0))
         runner = runner_on(side)
         runner.follow(task)
         with as_rt_io():

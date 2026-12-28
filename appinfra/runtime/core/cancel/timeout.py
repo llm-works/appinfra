@@ -71,7 +71,7 @@ class TimeoutContext:
     """
 
     policy: TimeoutPolicy
-    default: Reduced
+    default: ReducedTimeout
     name: str | None
     kind: TaskKind
     level: int = 0
@@ -134,7 +134,7 @@ class TimeoutPolicy(ABC):
 
 
 @dataclass(frozen=True)
-class Flat(TimeoutPolicy):
+class FlatTimeout(TimeoutPolicy):
     """Every level gets the same timeout."""
 
     def give(self, ctx: TimeoutContext) -> float:
@@ -143,7 +143,7 @@ class Flat(TimeoutPolicy):
 
 
 @dataclass(frozen=True)
-class Reduced(TimeoutPolicy):
+class ReducedTimeout(TimeoutPolicy):
     """Each level down gets *share* of its owner's timeout, for its timeout
     and its kill_timeout together: it is lost, at the latest, before its
     owner's timeout is up, and the owner keeps the rest for itself. The
@@ -184,7 +184,7 @@ def checked(
         except Exception as e:
             raise TypeError(f"timeout policy does not pickle: {timeout!r}") from e
     elif timeout is not None:
-        Reduced(timeout)  # validates
+        ReducedTimeout(timeout)  # validates
     return timeout
 
 

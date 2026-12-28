@@ -25,7 +25,7 @@ from .base import _Runtime
 from .callables import _check_has_result, _makes_coroutine
 from .cancel.node import Branch
 from .cancel.reach import Reach
-from .cancel.timeout import Reduced, TimeoutContext, TimeoutPolicy
+from .cancel.timeout import ReducedTimeout, TimeoutContext, TimeoutPolicy
 from .cancel.tree import stop_policy
 from .cross import (
     Added,
@@ -394,7 +394,7 @@ class _ChildRuntime:
         self._told: TimeoutContext | None = None
 
     @functools.cached_property
-    def _stop_policy(self) -> Reduced:
+    def _stop_policy(self) -> ReducedTimeout:
         """What a cancel() without a timeout is given, as Tree.default."""
         return stop_policy(self._config)
 

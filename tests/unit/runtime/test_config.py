@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.dot_dict import DotDict
-from appinfra.runtime import Config, ProcessConfig, Reduced, Runtime, Target
+from appinfra.runtime import Config, ProcessConfig, ReducedTimeout, Runtime, Target
 from appinfra.runtime.chan.wire import WIRES
 from tests.helpers.runtime import local_config
 
@@ -22,7 +22,7 @@ class TestConfig:
         config = Config()
         assert config.process.method == "forkserver"
         assert config.stop_timeout == 5.0
-        assert config.stop_share == Reduced.share == 0.7
+        assert config.stop_share == ReducedTimeout.share == 0.7
         assert config.kill_timeout == 1.0
         assert config.default_target is Target.LOCAL
 

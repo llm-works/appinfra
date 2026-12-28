@@ -35,7 +35,11 @@ from appinfra.runtime import (
     this_task,
     uninterrupted,
 )
-from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutPolicy
+from appinfra.runtime.core.cancel.timeout import (
+    FlatTimeout,
+    ReducedTimeout,
+    TimeoutPolicy,
+)
 from appinfra.runtime.core.delivery import Delivery
 from appinfra.runtime.core.loop import LoopHost, _LoopTask
 from appinfra.runtime.core.shutdown import STAGE_TIMEOUT
@@ -2323,7 +2327,7 @@ class TestTheRuntimesShutdown:
     def test_its_tasks_get_the_cancels_policy_itself(self, rt: Runtime) -> None:
         """The runtime is no level: a task spawned on it is its top."""
         t = rt.spawn(_waits_for_stop)
-        assert rt.cancel(Reduced(30.0)).join(5.0)
+        assert rt.cancel(ReducedTimeout(30.0)).join(5.0)
         kill = rt._config.kill_timeout  # Private
         assert seconds(t._t.cancelled) == (30.0, kill)  # Private
 
@@ -2502,7 +2506,7 @@ class TestTheRuntimesShutdown:
         """Before it reaches any task: none is cancelled, and the runtime
         still takes tasks."""
 
-        class Local(Flat):  # defined here: it does not pickle
+        class Local(FlatTimeout):  # defined here: it does not pickle
             """A policy of one's own that cannot cross processes."""
 
         task = rt.spawn(_waits_for_stop)

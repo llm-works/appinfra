@@ -578,7 +578,7 @@ class Task:
         """Set the task's stop and, on the loop, cancel it; returns at once.
 
         One still running *timeout* seconds later is killed: a policy, seconds
-        as Reduced, or None for the config's stop_timeout; math.inf never
+        as ReducedTimeout, or None for the config's stop_timeout; math.inf never
         kills. The tasks of the scopes it owns are cancelled too, each with
         the time the policy gives it, also once it has ended. A task on a
         thread sees its stop and returns; one pending for a slot ends without

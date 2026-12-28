@@ -60,11 +60,11 @@ For API stability guarantees and deprecation policy, see
   that closes it as the response ends, its client gone included.
 - `Task.cancel(timeout)` and `Scope.cancel(timeout)` kill what still runs once `timeout` has run
   out, and reach the tasks of the scopes a task owns, each level down given a share of it
-  (`Reduced`, by default 0.7) or the same (`Flat`), in other processes too; `Shutdown` is the
-  protocol of either, and of a `Runtime`.
-- A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `Reduced` gives a
-  level down its share for timeout and `kill_timeout` together: they fit within that share,
-  which leaves its owner the rest of its timeout.
+  (`ReducedTimeout`, by default 0.7) or the same (`FlatTimeout`), in other processes too;
+  `Shutdown` is the protocol of either, and of a `Runtime`.
+- A `TimeoutPolicy` carries a `kill_timeout` (the config's unless given), and `ReducedTimeout`
+  gives a level down its share for timeout and `kill_timeout` together: they fit within that
+  share, which leaves its owner the rest of its timeout.
 - `TimeoutPolicy.give(ctx)`, for a policy of one's own: the seconds one task has in all, from its
   `TimeoutContext`: its name, kind, level, what is beneath it, its owner's time, and the config's
   values the cancel overrides.
