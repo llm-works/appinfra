@@ -142,7 +142,8 @@ class ThreadWaiter(Waiter):
                 return False
 
 
-# Told how a send nobody waits on ended: None once sent, or why it was not
+# Told how a send nobody waits on ended: None once sent or taken back, or why it
+# could not be sent
 OnEnd = Callable[[BaseException | None], None]
 
 

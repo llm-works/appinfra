@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import make_dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -84,6 +85,10 @@ def own(base: type[Exception], cancelled: Any = False, **names: Any) -> Any:
     return type("Own", (base,), {"_cancelled": cancelled, **names})()
 
 
+# Raises as its __traceback__ is set
+FROZEN = make_dataclass("Own", [], bases=(ValueError,), frozen=True)()
+
+
 @pytest.mark.parametrize("stop", ["none", "coming", "set"])
 @pytest.mark.parametrize(
     ("error", "stops"),
@@ -95,10 +100,11 @@ def own(base: type[Exception], cancelled: Any = False, **names: Any) -> Any:
         (own(ValueError), False),
         (own(ValueError, RAISES), False),
         (own(ValueError, __dict__=RAISES), False),
+        (FROZEN, False),
         (own(StoppedError), True),
     ],
     ids=["stopped", "not running", "runtime failed", "other"]
-    + ["own", "own raises", "own dict raises", "own stopped"],
+    + ["own", "own raises", "own dict raises", "frozen", "own stopped"],
 )
 def test_only_a_stopped_error_ends_a_task_for_its_stop(
     error: Exception, stops: bool, stop: str
@@ -111,6 +117,16 @@ def test_only_a_stopped_error_ends_a_task_for_its_stop(
     _Task._raised(task, error)
     assert task.stopped is (stops and stop != "none")
     assert (task.exception is None) is task.stopped
+
+
+def test_an_errors_own_mark_that_raises_leaves_it_the_tasks_error() -> None:
+    """The mark raises as its type is asked for. No parameter: it would stay in
+    gc.get_objects(), and other tests ask the type of all those."""
+    error = ValueError()
+    vars(error)["_cancelled"] = type("Own", (), {"__class__": RAISES})()
+    task: Any = record()
+    _Task._raised(task, error)
+    assert task.exception is error
 
 
 class LostBetweenReads(SimpleNamespace):

@@ -172,6 +172,15 @@ class TestPost:
         assert len(ch) == 0
 
 
+def test_a_send_taken_back_has_ended_without_an_error():
+    """One that found no room, which nobody waits on; told once, close or not."""
+    ch, ended = Chan[int](0), []
+    take_back = ch._start_send(1, ended.append)  # Private
+    take_back()
+    ch.close()
+    assert ended == [None]
+
+
 class TestSelect:
     """select() over cases ready at once, or with nothing to wait for."""
 

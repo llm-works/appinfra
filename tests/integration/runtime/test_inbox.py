@@ -26,6 +26,7 @@ from appinfra.runtime import (
     Inbox,
     InboxClient,
     InboxConfig,
+    ProcessConfig,
     Runtime,
     StoppedError,
     StopSignal,
@@ -47,6 +48,14 @@ SMALL = InboxConfig(max_unread=50_000)
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     with Runtime(quiet_lg(), local_config()) as runtime:
+        yield runtime
+
+
+@pytest.fixture
+def child_rt() -> Iterator[Runtime]:
+    """One whose processes are children of this one, as _stopped() needs."""
+    config = local_config(process=ProcessConfig(method="spawn"))
+    with Runtime(quiet_lg(), config) as runtime:
         yield runtime
 
 
@@ -126,9 +135,10 @@ def _handler(rt: Runtime, max_pending: int) -> tuple[Task, InboxClient, int]:
 
 @contextlib.contextmanager
 def _stopped(pid: int) -> Iterator[None]:
-    """The process *pid* does not run for the block, and is alive."""
+    """The process *pid*, a child, does not run for the block, and is alive."""
     os.kill(pid, signal.SIGSTOP)
     try:
+        os.waitpid(pid, os.WUNTRACED)  # until then a thread of it may still run
         yield
     finally:
         with contextlib.suppress(ProcessLookupError):  # killed meanwhile
@@ -281,9 +291,9 @@ def test_each_later_value_of_stream_has_the_whole_timeout(
 
 
 def test_a_timeout_and_a_stop_hold_while_the_handlers_process_is_stopped(
-    rt: Runtime,
+    child_rt: Runtime,
 ) -> None:
-    _, client, pid = _handler(rt, max_pending=100)
+    _, client, pid = _handler(child_rt, max_pending=100)
     stop = StopSignal()
     stop.set()
     limits = {TimeoutError: {"timeout": 0.1}, StoppedError: {"stop": stop}}
@@ -309,10 +319,10 @@ async def _cancels_one(client: InboxClient) -> None:
 
 
 def test_requests_left_to_a_stopped_process_count_until_it_runs_or_ends(
-    rt: Runtime,
+    child_rt: Runtime,
 ) -> None:
     """One whose time was up, and one whose coroutine was cancelled."""
-    handler, client, pid = _handler(rt, max_pending=2)
+    handler, client, pid = _handler(child_rt, max_pending=2)
     with ThreadPoolExecutor(1) as thread:  # waited for with a limit: no hang
         with _stopped(pid):
             asyncio.run(_cancels_one(client))

@@ -1053,22 +1053,25 @@ class _Task(Member, ABC):
         """Record how the call ended on *e*: a stop if it is a stop signal and
         the task's stop is set, or about to be, or the refusal of a spawn for a
         cancel that is to reach the task; a failure otherwise."""
-        cancelled = cancel_of(e)
-        if cancelled is not None and is_to_reach(cancelled, self):
-            self.stopped = self.ended_cancelled = True
-            self.refused_for = cancelled
-        elif isinstance(e, self.stop_signals) and (
-            self.stop.is_set() or was_reached(self)
-        ):
-            self.stopped = True
-        elif isinstance(e, StopIteration):
-            _past_own_frames(e, self)
-            error = RuntimeError(f"task {self.id} raised StopIteration")
-            error.__cause__ = e
-            self.exception = error
-        else:
+        try:
+            cancelled = cancel_of(e)
+            if cancelled is not None and is_to_reach(cancelled, self):
+                self.stopped = self.ended_cancelled = True
+                self.refused_for = cancelled
+            elif isinstance(e, self.stop_signals) and (
+                self.stop.is_set() or was_reached(self)
+            ):
+                self.stopped = True
+            elif isinstance(e, StopIteration):
+                _past_own_frames(e, self)
+                error = RuntimeError(f"task {self.id} raised StopIteration")
+                error.__cause__ = e
+                self.exception = error
+            else:
+                self.exception = e
+                self.exception_tb = _past_own_frames(e, self)
+        except Exception:  # code of *e*'s class raised: the task ends all the same
             self.exception = e
-            self.exception_tb = _past_own_frames(e, self)
 
     def accept(self) -> None:
         """The task is placed where it runs; from any thread, and never waits."""

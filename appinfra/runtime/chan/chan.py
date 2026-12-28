@@ -463,8 +463,8 @@ def _result(waiter: Waiter) -> Any:
 
 
 def _why_unsent(waiter: Waiter) -> BaseException | None:
-    """Why the value of a sender's *waiter* was not sent; None if it was."""
-    return None if waiter.outcome is Outcome.DONE else ClosedError("channel closed")
+    """Why a sender's *waiter* could not send; None if it did, or was taken back."""
+    return ClosedError("channel closed") if waiter.outcome is Outcome.CLOSED else None
 
 
 def _not_sent(error: BaseException) -> tuple[None, RuntimeError]:
