@@ -267,13 +267,14 @@ def test_each_later_value_of_stream_has_the_whole_timeout(
     monkeypatch.setattr(deadline_module, "time", clock)
     inbox, stop = Inbox(InboxConfig()), StopSignal()
     values = inbox.client().stream("s", DUE, stop=stop)
-    with ThreadPoolExecutor(1) as thread:
-        thread.submit(_first, inbox)
-        assert next(values) == "first"
-    now[0] += DUE
-    stop.set()
-    with pytest.raises(StoppedError):
-        next(values)
+    # No wait here on the main thread: those go by the clock, which stands still
+    with ThreadPoolExecutor(2) as threads:
+        first = threads.submit(next, values)
+        threads.submit(_first, inbox).result(DUE)
+        assert first.result(DUE) == "first"
+        now[0] += DUE
+        stop.set()
+        assert type(threads.submit(next, values).exception(DUE)) is StoppedError
 
 
 # -- a handler's process that is stopped --------------------------------------

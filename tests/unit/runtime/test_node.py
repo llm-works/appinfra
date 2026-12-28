@@ -140,6 +140,17 @@ def test_a_spawn_refused_for_an_owners_cancel_is_for_what_it_owns() -> None:
     assert not is_to_reach(by_owner, beneath)
 
 
+def test_a_refusal_by_another_runtime_is_for_no_task_here() -> None:
+    """Nor for one cancelled itself; one by its own is, once it is told."""
+    t, own, other = _T(1), _tree(), _tree()
+    t.held_by = _Tells()
+    own.add(t, None, last=False)
+    assert not is_to_reach(Cancelled(own, killed=False), t)
+    t.cancelled = cancel_with(Flat(1.0)).context(t)
+    assert is_to_reach(Cancelled(own, killed=False), t)
+    assert not is_to_reach(Cancelled(other, killed=False), t)
+
+
 @pytest.mark.parametrize("error", [StoppedError("why"), NotRunningError("why")])
 def test_a_refusal_crosses_to_another_process_without_what_was_cancelled(
     error: Any,
@@ -149,6 +160,11 @@ def test_a_refusal_crosses_to_another_process_without_what_was_cancelled(
     assert cancel_of(with_cancel(error, of)) is of
     copy = pickle.loads(pickle.dumps(error))
     assert copy.args == ("why",) and cancel_of(copy) is None
+
+
+def test_a_users_error_may_be_a_refusal_and_any_other_error() -> None:
+    bases = (StoppedError, NotRunningError, TimeoutError)
+    assert isinstance(type("Expired", bases, {})("why"), bases)
 
 
 def test_dropping_a_task_leaves_another_of_its_id() -> None:

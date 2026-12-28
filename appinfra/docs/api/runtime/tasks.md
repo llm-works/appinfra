@@ -158,9 +158,10 @@ becomes a `RuntimeError` caused by it, as in a coroutine.
 `t.state` says where the task is without waiting: `TaskState.PENDING` until it is placed (see
 below), `RUNNING`, `STOPPING` once its stop is set and until it has ended (told to stop, or ending:
 a task's stop is set as its function ends), then how it ended: `SUCCEEDED`, `FAILED`, `STOPPED` or
-`LOST`. `STOPPED` is a task its own stop ended, or the refusal of a spawn, its own or that of a task
-it waited for, for a cancel or kill that is about to stop it too. Any other error is `FAILED`, the
-`StoppedError` a `Scheduler` fails a task no worker has with as it ends included, unless a cancel
+`LOST`. `STOPPED` is a task its own stop ended, or the refusal of a spawn by a scope or the runtime,
+its own spawn or that of a task it waited for, for a cancel or kill that is about to stop it too.
+Any other error is `FAILED`. So is a stopped `Scheduler`'s refusal of a spawn, also when one cancel
+stops both, and the `StoppedError` it fails a task no worker has with as it ends, unless a cancel
 has reached that task. A process task whose spawn the main process refuses before the cancel has
 reached its child can still read `FAILED`. A function that sees its stop and returns has succeeded.
 A kill reads as a cancel does, `STOPPING`, until the task ends or is lost. Each process reads its

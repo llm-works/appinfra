@@ -711,10 +711,12 @@ async def process_handler(request: Request):
 ```
 
 `submit()` raises `TimeoutError` when no reply comes within the timeout, which covers sending the
-request too, and `RuntimeError` when `max_pending` requests are already in flight. A request the
-main process failed (`inbox.fail(key, error)`) raises that error, from `submit()` and from
-`stream()`. Both raise `StoppedError` once the server is being stopped, unless their next value has
-come already: what was replied before a stop still reaches its client, within the
+request too, and `RuntimeError` when `max_pending` requests are already in flight. A request given
+up still counts until the main process has confirmed or dropped it: with the main process stuck,
+`RuntimeError` follows once `max_pending` have timed out. A request the main process failed
+(`inbox.fail(key, error)`) raises that error, from `submit()` and from `stream()`. Both raise
+`StoppedError` once the server is being stopped, unless their next value has come already: what was
+replied before a stop still reaches its client, within the
 [time open requests have](#subprocess-shutdown).
 
 `submit()` takes one reply, the first. One that gives up, timed out or cancelled, ends its request:

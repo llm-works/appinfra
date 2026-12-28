@@ -76,6 +76,11 @@ def test_the_state_is_read_from_the_record(
     assert Task._of(MagicMock(), record(**fields)).state is state
 
 
+def own(base: type[Exception], cancelled: Any) -> Any:
+    """An error of a user's class, whose _cancelled is not the runtime's."""
+    return type("Own", (base,), {"_cancelled": cancelled})()
+
+
 @pytest.mark.parametrize("stop", ["none", "coming", "set"])
 @pytest.mark.parametrize(
     ("error", "stops"),
@@ -84,8 +89,12 @@ def test_the_state_is_read_from_the_record(
         (NotRunningError(), False),
         (RuntimeFailedError("appinfra-rt-io"), False),
         (ValueError(), False),
+        (own(ValueError, False), False),
+        (own(ValueError, property(lambda _: 1 / 0)), False),
+        (own(StoppedError, False), True),
     ],
-    ids=["stopped", "not running", "runtime failed", "other"],
+    ids=["stopped", "not running", "runtime failed", "other"]
+    + ["own", "own raises", "own stopped"],
 )
 def test_only_a_stopped_error_ends_a_task_for_its_stop(
     error: Exception, stops: bool, stop: str

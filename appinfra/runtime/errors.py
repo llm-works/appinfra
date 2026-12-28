@@ -8,16 +8,11 @@ raise it too, for a task its stop ended before it returned; a task that ends
 with it once a cancel has reached the task, or with the refusal of a spawn for
 a cancel that is to reach it, is stopped, not failed."""
 
-from typing import Any
-
 from .chan.errors import StoppedError as StoppedError
 
 
 class NotRunningError(RuntimeError):
     """spawn() on a runtime not started yet, shutting down, or shut down."""
-
-    __slots__ = ("_cancelled",)  # as StoppedError's
-    _cancelled: Any
 
 
 class RuntimeFailedError(NotRunningError):

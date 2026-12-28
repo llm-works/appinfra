@@ -29,27 +29,32 @@ class Cancelled(NamedTuple):
     what: Branch[Any] | Member | RunsTasks
     killed: bool
 
+    def __reduce__(self) -> tuple[type[None], tuple[()]]:
+        """As None: an error crosses to another process without it."""
+        return type(None), ()
+
 
 def with_cancel(error: E, of: Cancelled | None) -> E:
     """*error*, for a spawn refused as *of* was cancelled; None: for no cancel."""
-    error._cancelled = of
+    vars(error)["_cancelled"] = of
     return error
 
 
 def cancel_of(error: BaseException) -> Cancelled | None:
-    """What with_cancel() was given with *error*; None for any other error."""
-    return getattr(error, "_cancelled", None)
+    """What with_cancel() was given with *error*; None for any other error, a
+    user's too, whose attribute of that name is its own."""
+    of = vars(error).get("_cancelled")  # runs no code of the user's
+    return of if isinstance(of, Cancelled) else None
 
 
 def is_to_reach(cancelled: Cancelled, t: Member) -> bool:
-    """Whether the cancel of *cancelled* is to reach *t*, or one has: not while
-    an on_cancel() has still to tell *t* of it. Without the lock, as *t*'s call
+    """Whether the cancel of *cancelled* is to reach *t*, or has: not while an
+    on_cancel() has still to tell *t* of it. Without the lock, as *t*'s call
     ends: *t* is where it was spawned until it has ended."""
-    if was_reached(t):
-        return True
     what, scope = cancelled.what, t.held_by
+    held_up = not cancelled.killed and not was_reached(t)
     while scope is not None:
-        if scope._passes_on() and not cancelled.killed:
+        if held_up and scope._passes_on():
             return False
         if what is scope or what is scope._owner_task():
             return True
