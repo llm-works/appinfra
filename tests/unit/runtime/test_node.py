@@ -2,20 +2,23 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """The tree of a runtime's tasks: which node holds a scope, when it is let
-go, and what a walk reaches."""
+go, what a walk reaches, and which tasks a refused spawn's cancel is to."""
 
 from __future__ import annotations
 
+import pickle
 import threading
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Config, Flat, TaskKind
+from appinfra.runtime import Config, Flat, NotRunningError, StoppedError, TaskKind
 from appinfra.runtime.chan.stop import StopSignal
 from appinfra.runtime.core.cancel.node import (
     Branch,
+    Found,
     Member,
     Node,
     add,
@@ -27,6 +30,12 @@ from appinfra.runtime.core.cancel.node import (
     remove,
 )
 from appinfra.runtime.core.cancel.reach import Reach
+from appinfra.runtime.core.cancel.refusal import (
+    Cancelled,
+    cancel_of,
+    is_to_reach,
+    with_cancel,
+)
 from appinfra.runtime.core.cancel.tree import Tree
 from tests.helpers.reach import cancel_with
 
@@ -98,11 +107,54 @@ def test_a_scope_in_one_that_tells_is_untold_until_its_owner_is_told(
     assert not Tree.untold(tree, scope)
 
 
+def _tree() -> Tree:
+    """A runtime's, with nothing in it."""
+    lg, ending, call_at = MagicMock(), MagicMock(), MagicMock()
+    return Tree(lg, threading.Lock(), Config(), ending, call_at, _never)
+
+
+def test_a_cancel_marks_each_task_before_a_scope_can_refuse_it() -> None:
+    """A scope reads its mark without the lock: the owner too, which may wait
+    for the task refused, is to know of the cancel by then."""
+    t, node, cancel = _T(1), _S()._node, cancel_with(Flat(1.0))
+    t.ended, marked = False, []
+
+    def scopes() -> Iterator[Any]:
+        marked.append(t.cancelled is not None)
+        yield node, cancel
+
+    found: Any = Found([(t, cancel.context(t))], scopes())  # type: ignore[arg-type]
+    assert Tree._mark(_tree(), found) == [t]
+    assert marked == [True] and node.cancelled is cancel
+
+
+def test_a_spawn_refused_for_an_owners_cancel_is_for_what_it_owns() -> None:
+    """At any depth, in any of its scopes; not for what is around the owner."""
+    owner, beneath, beside = _T(1), _T(2), _T(3)
+    around = _S()
+    beside.held_by, owner.held_by = around, around
+    beneath.held_by = _S(outer=_S(owner, around))
+    by_owner = Cancelled(owner, killed=False)
+    assert is_to_reach(by_owner, beneath) and not is_to_reach(by_owner, beside)
+    beneath.held_by = _S(outer=_Tells(owner, around))
+    assert not is_to_reach(by_owner, beneath)
+
+
+@pytest.mark.parametrize("error", [StoppedError("why"), NotRunningError("why")])
+def test_a_refusal_crosses_to_another_process_without_what_was_cancelled(
+    error: Any,
+) -> None:
+    """That is a scope, a task or a runtime, which do not pickle."""
+    of = Cancelled(_tree(), killed=False)
+    assert cancel_of(with_cancel(error, of)) is of
+    copy = pickle.loads(pickle.dumps(error))
+    assert copy.args == ("why",) and cancel_of(copy) is None
+
+
 def test_dropping_a_task_leaves_another_of_its_id() -> None:
     """As in the child of an async function: its call, and the task on the
     loop that runs it, which may outlast it."""
-    lg, ending, call_at = MagicMock(), MagicMock(), MagicMock()
-    tree = Tree(lg, threading.Lock(), Config(), ending, call_at, _never)
+    tree = _tree()
     call, running = _T(1), _T(1)
     tree.add(running, None, last=False)
     assert not tree.drop(call) and tree.runs(running)

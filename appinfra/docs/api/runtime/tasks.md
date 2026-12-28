@@ -158,14 +158,16 @@ becomes a `RuntimeError` caused by it, as in a coroutine.
 `t.state` says where the task is without waiting: `TaskState.PENDING` until it is placed (see
 below), `RUNNING`, `STOPPING` once its stop is set and until it has ended (told to stop, or ending:
 a task's stop is set as its function ends), then how it ended: `SUCCEEDED`, `FAILED`, `STOPPED` or
-`LOST`. `STOPPED` is a task its own stop ended; any other error is `FAILED`, the `StoppedError` a
-`Scheduler` fails a task no worker has with as it ends included. A function that sees its stop and
-returns has succeeded. A kill reads as a cancel does, `STOPPING`, until the task ends or is lost.
-Each process reads its own handle: a stop set through another process's handle of the task, such as
-the main process cancelling a task a process task's child asked for, shows on this one only as the
-task's end, its `TaskDone` then `cancelled`. A handle that is not told the outcome, a `Scheduler`
-worker's own task in a scope of the main process (see [Scope](scopes.md#scope)), reads `ENDED`, or
-`STOPPED`.
+`LOST`. `STOPPED` is a task its own stop ended, or the refusal of a spawn, its own or that of a task
+it waited for, for a cancel or kill that is about to stop it too. Any other error is `FAILED`, the
+`StoppedError` a `Scheduler` fails a task no worker has with as it ends included, unless a cancel
+has reached that task. A process task whose spawn the main process refuses before the cancel has
+reached its child can still read `FAILED`. A function that sees its stop and returns has succeeded.
+A kill reads as a cancel does, `STOPPING`, until the task ends or is lost. Each process reads its
+own handle: a stop set through another process's handle of the task, such as the main process
+cancelling a task a process task's child asked for, shows on this one only as the task's end, its
+`TaskDone` then `cancelled`. A handle that is not told the outcome, a `Scheduler` worker's own task
+in a scope of the main process (see [Scope](scopes.md#scope)), reads `ENDED`, or `STOPPED`.
 
 ### When a task is placed
 

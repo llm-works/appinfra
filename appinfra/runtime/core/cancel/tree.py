@@ -514,13 +514,15 @@ class Tree:
     def _mark(self, found: Found[_Task]) -> list[_Task]:
         """Under the lock: mark what a cancel *found*, its time given; returns
         the tasks that still run."""
+        # The tasks first: a scope reads its mark without the lock, and refuses
+        # a spawn for it, which a task here may end with or wait for
+        for task, ctx in found.tasks:
+            task.cancelled = task.cancelled or ctx
         # The first kept: a task that joins a reached scope later is
         # cancelled with it
         for node, at in found.nodes:
             if node.cancelled is None:
                 node.cancelled = at
-        for task, ctx in found.tasks:
-            task.cancelled = task.cancelled or ctx
         return [task for task, _ in found.tasks if not task.ended]
 
     def _set_deadlines(

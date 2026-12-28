@@ -3,10 +3,17 @@
 
 """Errors of channels."""
 
+from typing import Any
+
 
 class StoppedError(Exception):
     """A wait ended because the stop it was given was set: raised by a
     channel wait given ``stop=``, and by whoever else waits with a stop."""
+
+    # What was cancelled, for a spawn refused (core/cancel/refusal.py). A slot,
+    # as it does not pickle: the error crosses to another process without it
+    __slots__ = ("_cancelled",)
+    _cancelled: Any
 
 
 class ClosedError(Exception):

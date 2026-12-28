@@ -17,6 +17,7 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import copied
 from ..chan.link import describe
 from ..errors import StoppedError, TaskLostError
+from .cancel.refusal import with_cancel
 from .task import TaskDone, _Task
 
 
@@ -121,7 +122,8 @@ def _call_error(t: _Task) -> BaseException | None:
     if t.exception is not None:
         return t.exception
     if t.stopped:
-        return StoppedError(f"task {t.id} was stopped")
+        # With what ended it: one that waits for it may be about to stop too
+        return with_cancel(StoppedError(f"task {t.id} was stopped"), t.refused_for)
     return None
 
 

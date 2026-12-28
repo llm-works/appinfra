@@ -25,9 +25,13 @@ from appinfra.runtime import (
     Reduced,
     Runtime,
     Scope,
+    ScopeCancel,
     StoppedError,
+    Target,
     Task,
+    TaskDone,
     TaskKind,
+    TaskState,
     TimeoutContext,
     TimeoutPolicy,
     this_task,
@@ -221,6 +225,153 @@ def test_a_runtimes_cancel_refuses_a_spawn_once_it_has_reached_the_owner(
         scope.spawn(nest, Chan(None), 1)
     assert all(ended_on_its_stop(task) for task in [*tasks, *late])
     assert given_time(late[0]) == (1, (5.0, KILL))
+
+
+class Pauses(Scope[Any]):
+    """Calls *pause* as a cancel has come to it, and has told no task yet."""
+
+    pause: Callable[[ScopeCancel], object] = staticmethod(lambda _: None)
+
+    def on_cancel(self, cancel: ScopeCancel) -> None:
+        self.pause(cancel)
+
+
+class Refused:
+    """The call of a task that spawns another as a cancel is under way."""
+
+    def __init__(self) -> None:
+        self.owns: Chan[Pauses] = Chan(None)
+        self.go = threading.Event()
+        self.ended = False
+
+    def __call__(self, on: Runtime | Scope | None, own: bool = False) -> None:
+        """Spawn through *on*, else into a scope of the task's own if *own*,
+        else beside the task."""
+        me = this_task()
+        scope = Pauses(me)
+        scope.spawn(nest, Chan(None), 1)  # its on_cancel() is called for a task
+        self.owns.send(scope)
+        assert self.go.wait(DUE) and not me.stop.is_set()
+        (scope if own else on or me).spawn(nest, Chan(None), 1)
+
+    def meanwhile(self, task: Task) -> None:
+        """Have it spawn, and *task*, itself or one that waits for it, end."""
+        self.go.set()
+        self.ended = task.join(DUE)
+
+
+def waits_for(refused: Refused) -> None:
+    this_task().spawn(refused, None).wait(DUE)
+
+
+@pytest.mark.parametrize(
+    ("cancels", "waits"),
+    [("task", False), ("scope", False), ("scope", True)]
+    + [("runtime", False), ("runtime", True)],
+)
+def test_one_refused_a_spawn_before_its_stop_is_set_is_stopped(
+    rt: Runtime, asked: type[Asked], cancels: str, waits: bool
+) -> None:
+    """And cancelled, for its TaskDone. So is one that waits for it, by what
+    cancels them both."""
+    scope, refused, done = Scope(rt), Refused(), Chan[TaskDone](1)
+    call = (waits_for, refused) if waits else (refused, None, cancels == "task")
+    task = scope.spawn(*call, done=done)
+    own = refused.owns.recv(DUE)
+    if cancels == "task":  # its scope is open until the policy has answered
+        own.pause = lambda _: refused.meanwhile(task)
+    else:
+        asked.first.append(lambda: refused.meanwhile(task))
+    {"task": task, "scope": scope, "runtime": rt}[cancels].cancel(asked(5.0))
+    assert refused.ended and task.state is TaskState.STOPPED
+    assert done.recv(DUE).cancelled
+
+
+def owns_two(scopes: Chan[Scope]) -> bool:
+    me = this_task()
+    for _ in range(2):
+        scopes.send(Scope(me))
+    return me.stop.wait(DUE)
+
+
+@pytest.mark.parametrize("cancels", ["owner", "runtime"])
+def test_so_is_one_that_came_once_the_cancel_had_begun(
+    rt: Runtime, asked: type[Asked], cancels: str
+) -> None:
+    """Refused by the runtime, before its cancel has reached the owner of the
+    task's scope, or by another scope of that owner, which has been reached."""
+    scopes: Chan[Scope] = Chan(None)
+    refused, late = Refused(), list[Task]()
+    owner = rt.spawn(owns_two, scopes)
+    scope, other = scopes.recv(DUE), scopes.recv(DUE)
+    scope.spawn(nest, Chan(None), 1)
+
+    def comes() -> None:
+        late.append(scope.spawn(refused, rt if cancels == "runtime" else other))
+        refused.owns.recv(DUE)
+        if cancels == "runtime":
+            refused.meanwhile(late[0])
+
+    # Asked for the owner and its task, the last first here, then for this one
+    asked.first[:] = [lambda: None, comes]
+    if cancels == "owner":
+        asked.first.insert(0, lambda: refused.meanwhile(late[0]))
+    {"owner": owner, "runtime": rt}[cancels].cancel(asked(5.0))
+    assert refused.ended and late[0].state is TaskState.STOPPED
+
+
+def cancels_around() -> tuple[bool, TaskState]:
+    """Cancel a scope that holds a task in a nested scope alone."""
+    scope, refused = Scope(this_task()), Refused()
+    task = Scope(scope).spawn(refused, None, target=Target.LOCAL)
+    refused.owns.recv(DUE)
+    Asked.lock = threading.Lock()  # in this child alone
+    Asked.first.append(lambda: refused.meanwhile(task))
+    scope.cancel(Asked(5.0))
+    return refused.ended, task.state
+
+
+def test_so_is_one_in_a_nested_scope_of_a_child(rt: Runtime) -> None:
+    ended = rt.spawn(cancels_around, target=Target.ISOLATED).wait(DUE)
+    assert ended == (True, TaskState.STOPPED)
+
+
+@pytest.mark.parametrize("kills", ["scope", "runtime"])
+def test_so_is_one_a_kill_is_to_reach_that_no_on_cancel_holds_up(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch, kills: str
+) -> None:
+    scope, refused, marked = Pauses(rt), Refused(), Tree._killed
+    task = scope.spawn(refused, None)
+    refused.owns.recv(DUE)
+
+    def killed(tree: Tree, walk: Any) -> Any:
+        if not refused.ended:
+            refused.meanwhile(task)
+        return marked(tree, walk)
+
+    monkeypatch.setattr(Tree, "_killed", killed)
+    {"scope": scope, "runtime": rt}[kills].kill()
+    assert refused.ended and task.state is TaskState.STOPPED
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["elsewhere", "held"])
+def test_one_no_stop_comes_to_fails_when_refused_a_spawn(
+    rt: Runtime, held: bool
+) -> None:
+    """By another runtime, cancelled, or by a scope whose cancel it is held from."""
+    if held:
+        scope, refused = Pauses(rt), Refused()
+        task = scope.spawn(refused, None)
+        refused.owns.recv(DUE)
+        scope.pause = lambda cancel: (cancel.hold(task), refused.meanwhile(task))
+        scope.cancel(5.0)
+        assert refused.ended
+    else:
+        with Runtime(rt.lg, local_config()) as other:
+            other.cancel()
+            task = rt.spawn(other.spawn, nest, Chan(None), 1)
+            assert task.join(DUE)
+    assert task.state is TaskState.FAILED
 
 
 def test_an_owner_is_asked_once_whatever_joins_it_meanwhile(

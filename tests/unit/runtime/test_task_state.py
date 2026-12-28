@@ -11,7 +11,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Task, TaskState
+from appinfra.runtime import (
+    Flat,
+    NotRunningError,
+    RuntimeFailedError,
+    StoppedError,
+    Task,
+    TaskState,
+)
+from appinfra.runtime.core.task import _Task
+from tests.helpers.reach import cancel_with
 
 
 def record(**fields: Any) -> SimpleNamespace:
@@ -65,6 +74,30 @@ def test_the_state_is_read_from_the_record(
     fields: dict[str, Any], state: TaskState
 ) -> None:
     assert Task._of(MagicMock(), record(**fields)).state is state
+
+
+@pytest.mark.parametrize("stop", ["none", "coming", "set"])
+@pytest.mark.parametrize(
+    ("error", "stops"),
+    [
+        (StoppedError(), True),
+        (NotRunningError(), False),
+        (RuntimeFailedError("appinfra-rt-io"), False),
+        (ValueError(), False),
+    ],
+    ids=["stopped", "not running", "runtime failed", "other"],
+)
+def test_only_a_stopped_error_ends_a_task_for_its_stop(
+    error: Exception, stops: bool, stop: str
+) -> None:
+    """Its stop is coming once a cancel has reached it. A NotRunningError no
+    cancel is named on may be another's failure: a Scheduler raises one."""
+    reached = cancel_with(Flat(1.0)) if stop == "coming" else None
+    task: Any = record(stop=stop == "set", cancelled=reached, held_by=None)
+    task.stop_signals = _Task.stop_signals
+    _Task._raised(task, error)
+    assert task.stopped is (stops and stop != "none")
+    assert (task.exception is None) is task.stopped
 
 
 class LostBetweenReads(SimpleNamespace):

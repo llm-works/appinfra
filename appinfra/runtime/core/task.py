@@ -43,6 +43,7 @@ from ..errors import StoppedError
 from . import calls
 from .cancel.node import Branch, Member, was_reached
 from .cancel.reach import Reach
+from .cancel.refusal import Cancelled, cancel_of, is_to_reach
 from .cancel.timeout import TimeoutContext, TimeoutPolicy
 from .kind import TaskKind
 
@@ -778,9 +779,9 @@ def _label(task_id: int, name: str | None) -> str:
 
 class _Task(Member, ABC):
     """One call of a function, run once, in a copy of the spawner's contextvars.
-    Its stop is set when the call ends. A call ended by one of *stop_signals*
-    while its stop is set is a stop, not a failure. Where it is held, and what
-    has cancelled it, is Member's."""
+    Its stop is set when the call ends. Which errors end the call as a stop, not
+    a failure, _raised() says. Where it is held, and what has cancelled it, is
+    Member's."""
 
     # Slots, not an instance dict: a runtime holds one of these per task
     __slots__ = (
@@ -796,6 +797,7 @@ class _Task(Member, ABC):
         "exception",
         "exception_tb",
         "stopped",
+        "refused_for",
         "ended_cancelled",
         "ended",
         "lost",
@@ -838,8 +840,11 @@ class _Task(Member, ABC):
     on_accepted: list[Callable[[BaseException | None], None]] | None
 
     # TaskDone.cancelled: settled as it is marked ended, or True before, as it
-    # is lost or the process it runs in told so
+    # is lost, a cancel still to reach it ended its call, or the process it
+    # runs in told so
     ended_cancelled: bool
+    # What was cancelled, if a spawn refused for that ended its call
+    refused_for: Cancelled | None
 
     # When it was lost, in monotonic seconds; set only then
     lost_at: float
@@ -873,7 +878,7 @@ class _Task(Member, ABC):
         self.exception: BaseException | None = None
         # The exception's own traceback: each wait raises it from there
         self.exception_tb: TracebackType | None = None
-        self.stopped = self.ended_cancelled = False
+        self.stopped, self.ended_cancelled, self.refused_for = False, False, None
         # The runtime's
         self.ended = False  # the task has ended: its call has, or it is lost
         self.lost = self.late_due = False  # past its hard stop; see Ending._send_late()
@@ -1046,8 +1051,15 @@ class _Task(Member, ABC):
 
     def _raised(self, e: BaseException) -> None:
         """Record how the call ended on *e*: a stop if it is a stop signal and
-        the task's stop is set, a failure otherwise."""
-        if isinstance(e, self.stop_signals) and self.stop.is_set():
+        the task's stop is set, or about to be, or the refusal of a spawn for a
+        cancel that is to reach the task; a failure otherwise."""
+        cancelled = cancel_of(e)
+        if cancelled is not None and is_to_reach(cancelled, self):
+            self.stopped = self.ended_cancelled = True
+            self.refused_for = cancelled
+        elif isinstance(e, self.stop_signals) and (
+            self.stop.is_set() or was_reached(self)
+        ):
             self.stopped = True
         elif isinstance(e, StopIteration):
             _past_own_frames(e, self)

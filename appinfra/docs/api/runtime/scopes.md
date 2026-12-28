@@ -111,7 +111,8 @@ class Counted:
   worker or a process task's child, the main process's answer (below), so a spawn racing a cancel,
   or its owner's end, is either refused or its task is cancelled with it, and waited for by a
   `join()`. In one of its tasks, `this_task().spawn()` is refused the same way, which ends that
-  task, cancelled, as stopped
+  task, cancelled, as stopped, or as failed if an `on_cancel()` has
+  [not told it yet](#when-each-task-is-told-to-stop)
 - `name` is the name of each task spawned without one, also by the scope's tasks
 - in whichever process a task of the scope runs, what it spawns is in the scope, with any target. A
   task in a `Scheduler` worker or a process task's child that spawns `LOCAL` has the main process
