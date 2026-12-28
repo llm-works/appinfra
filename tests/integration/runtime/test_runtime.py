@@ -15,6 +15,7 @@ import time
 import traceback
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import make_dataclass
 from typing import Any
 from unittest.mock import ANY, MagicMock, call
 
@@ -30,6 +31,7 @@ from appinfra.runtime import (
     Task,
     TaskDone,
     TaskLostError,
+    TaskState,
     this_task,
     uninterrupted,
 )
@@ -752,6 +754,21 @@ class TestOutcomes:
                 t.wait(timeout=5.0)
             depths.append(len(traceback.extract_tb(caught.value.__traceback__)))
         assert depths[0] == depths[1] == depths[2]
+
+    @pytest.mark.parametrize("base", [ValueError, asyncio.CancelledError])
+    def test_an_error_that_refuses_a_traceback_is_raised_with_its_own(self, rt, base):
+        """As a frozen dataclass does. A CancelledError of the call's own is
+        recorded apart from every other error."""
+        error = make_dataclass("Frozen", [], bases=(base,), frozen=True)()
+
+        async def fails():
+            raise error
+
+        t = rt.spawn(fails)
+        assert t.join(5.0) and t.state is TaskState.FAILED
+        with pytest.raises(base) as caught:
+            t.wait(timeout=0)
+        assert traceback.extract_tb(caught.value.__traceback__)[-1].name == "fails"
 
     @pytest.mark.parametrize("on_loop", [True, False], ids=["loop", "thread"])
     def test_a_failed_task_leaves_its_arguments_in_no_cycle(self, rt, on_loop):

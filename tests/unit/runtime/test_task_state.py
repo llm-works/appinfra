@@ -124,9 +124,13 @@ def test_an_errors_own_mark_that_raises_leaves_it_the_tasks_error() -> None:
     gc.get_objects(), and other tests ask the type of all those."""
     error = ValueError()
     vars(error)["_cancelled"] = type("Own", (), {"__class__": RAISES})()
-    task: Any = record()
-    _Task._raised(task, error)
+    task: Any = record(exception_tb=None)
+    try:
+        raise error
+    except ValueError:
+        _Task._raised(task, error)
     assert task.exception is error
+    assert task.exception_tb is error.__traceback__ is not None
 
 
 class LostBetweenReads(SimpleNamespace):

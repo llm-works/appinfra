@@ -299,15 +299,19 @@ def _in_task(t: _Task) -> bool:
     return running is not None and running.task() is t
 
 
+# Read and set past the error's class: a frozen dataclass refuses to have it set
+_traceback = BaseException.__dict__["__traceback__"]
+
+
 def _past_own_frames(e: BaseException, task: _Task) -> TracebackType | None:
     """*e*'s traceback past *task*'s own frames, which are cleared; set on *e* too."""
     own = _own_codes(type(task))
-    tb = e.__traceback__
+    tb: TracebackType | None = _traceback.__get__(e)
     while tb is not None and tb.tb_frame.f_code in own:
         with contextlib.suppress(RuntimeError):  # still running: _run()
             tb.tb_frame.clear()
         tb = tb.tb_next
-    e.__traceback__ = tb
+    _traceback.__set__(e, tb)
     return tb
 
 
@@ -1071,7 +1075,7 @@ class _Task(Member, ABC):
                 self.exception = e
                 self.exception_tb = _past_own_frames(e, self)
         except Exception:  # code of *e*'s class raised: the task ends all the same
-            self.exception = e
+            self.exception, self.exception_tb = e, _past_own_frames(e, self)
 
     def accept(self) -> None:
         """The task is placed where it runs; from any thread, and never waits."""
