@@ -17,6 +17,7 @@ from ..chan import Chan, ClosedError
 from ..chan.chan import copied
 from ..chan.link import describe
 from ..errors import StoppedError, TaskLostError
+from .cancel.refusal import with_cancel
 from .task import TaskDone, _Task
 
 
@@ -44,14 +45,14 @@ def in_process_of(task_id: int) -> str:
 
 def add_trace(
     error: BaseException, where: str, trace: str
-) -> tuple[str, TypeError | None]:
+) -> tuple[str, Exception | None]:
     """Add *trace*, of *error* as raised in *where*, to *error* as a note: it
-    crosses to another process without its traceback. The note, and the
-    TypeError add_note() raised if *error* took none, its __notes__ no list."""
+    crosses to another process without its traceback. The note, and what
+    add_note() raised if *error* took none: its __notes__ no list, or refused."""
     note = f"Traceback in {where}:\n{trace}"
     try:
         error.add_note(note)
-    except TypeError as e:
+    except Exception as e:
         return note, e
     return note, None
 
@@ -68,7 +69,7 @@ def note_trace(
 
 
 def log_unnoted(
-    lg: Logger, refused: TypeError, task_id: int, where: str, note: str
+    lg: Logger, refused: Exception, task_id: int, where: str, note: str
 ) -> None:
     """Log that task *task_id*'s error took no traceback note, as *refused*,
     with the *note* it did not take."""
@@ -121,7 +122,8 @@ def _call_error(t: _Task) -> BaseException | None:
     if t.exception is not None:
         return t.exception
     if t.stopped:
-        return StoppedError(f"task {t.id} was stopped")
+        # With what ended it: one that waits for it may be about to stop too
+        return with_cancel(StoppedError(f"task {t.id} was stopped"), t.refused_for)
     return None
 
 

@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+import os
+import signal
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import appinfra.runtime.chan.deadline as deadline_module
 from appinfra.runtime import (
     BacklogError,
     Chan,
@@ -20,7 +26,10 @@ from appinfra.runtime import (
     Inbox,
     InboxClient,
     InboxConfig,
+    ProcessConfig,
     Runtime,
+    StoppedError,
+    StopSignal,
     Target,
     Task,
     this_task,
@@ -39,6 +48,14 @@ SMALL = InboxConfig(max_unread=50_000)
 @pytest.fixture
 def rt() -> Iterator[Runtime]:
     with Runtime(quiet_lg(), local_config()) as runtime:
+        yield runtime
+
+
+@pytest.fixture
+def child_rt() -> Iterator[Runtime]:
+    """One whose processes are children of this one, as _stopped() needs."""
+    config = local_config(process=ProcessConfig(method="spawn"))
+    with Runtime(quiet_lg(), config) as runtime:
         yield runtime
 
 
@@ -80,6 +97,7 @@ def gives_up(client: InboxClient, times: int, done: Chan[None]) -> str:
     for _ in range(times):
         with contextlib.suppress(TimeoutError):
             client.submit("left", timeout=0)
+        assert wait_until(lambda: client.pending_count == 0)  # else over max_pending
     done.send(None, DUE)
     return client.submit("stays", DUE)
 
@@ -93,11 +111,51 @@ def handles_one(clients: Chan[InboxClient]) -> None:
         inbox.close()
 
 
+def handles(clients: Chan[tuple[InboxClient, int]], max_pending: int) -> None:
+    """Has the Inbox here; answers each request with itself, until stopped."""
+    inbox = Inbox(InboxConfig(max_pending=max_pending))
+    clients.send((inbox.client(), os.getpid()), DUE)
+    while True:
+        inbox.reply(*inbox.recv(stop=this_task().stop))
+
+
 # -----------------------------------------------------------------------------
 
 
 def _isolated(rt: Runtime, fn: Any, *args: Any) -> Task:
     return rt.spawn(fn, *args, target=Target.ISOLATED)
+
+
+def _handler(rt: Runtime, max_pending: int) -> tuple[Task, InboxClient, int]:
+    """A task of handles(), a client of its Inbox, and its process's id."""
+    clients: Chan[tuple[InboxClient, int]] = Chan(1)
+    task = _isolated(rt, handles, clients, max_pending)
+    return task, *clients.recv(DUE)
+
+
+@contextlib.contextmanager
+def _stopped(pid: int) -> Iterator[None]:
+    """The process *pid*, a child, does not run for the block, and is alive."""
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        os.waitpid(pid, os.WUNTRACED)  # until then a thread of it may still run
+        yield
+    finally:
+        with contextlib.suppress(ProcessLookupError):  # killed meanwhile
+            os.kill(pid, signal.SIGCONT)
+
+
+async def _first_of(values: AsyncIterator[Any]) -> Any:
+    return await anext(values)
+
+
+# Each way to make a request, to its answer or first value
+ASKS: list[Callable[..., Any]] = [
+    lambda client, **limit: client.submit("left", **limit),
+    lambda client, **limit: next(client.stream("left", **limit)),
+    lambda client, **limit: asyncio.run(client.asubmit("left", **limit)),
+    lambda client, **limit: asyncio.run(_first_of(client.astream("left", **limit))),
+]
 
 
 def _count_up(inbox: Inbox, key: Any) -> None:
@@ -207,3 +265,98 @@ def test_requests_to_an_inbox_whose_process_ended_are_refused(rt: Runtime) -> No
     handler.wait(DUE)
     with pytest.raises(ChanClosedError):
         client.submit("anyone?", DUE)
+
+
+def test_each_later_value_of_stream_has_the_whole_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop that is set ends a wait; one with no time left does not start, and
+    raises a TimeoutError."""
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(deadline_module, "time", clock)
+    inbox, stop = Inbox(InboxConfig()), StopSignal()
+    values = inbox.client().stream("s", DUE, stop=stop)
+    # No wait here on the main thread: those go by the clock, which stands still
+    with ThreadPoolExecutor(2) as threads:
+        first = threads.submit(next, values)
+        threads.submit(_first, inbox).result(DUE)
+        assert first.result(DUE) == "first"
+        now[0] += DUE
+        stop.set()
+        assert type(threads.submit(next, values).exception(DUE)) is StoppedError
+
+
+# -- a handler's process that is stopped --------------------------------------
+
+
+def test_a_timeout_and_a_stop_hold_while_the_handlers_process_is_stopped(
+    child_rt: Runtime,
+) -> None:
+    _, client, pid = _handler(child_rt, max_pending=100)
+    stop = StopSignal()
+    stop.set()
+    limits = {TimeoutError: {"timeout": 0.1}, StoppedError: {"stop": stop}}
+    # The threads end last: one still waiting needs the process to run again
+    with ThreadPoolExecutor(len(ASKS) * len(limits)) as threads, _stopped(pid):
+        asked = {
+            threads.submit(ask, client, **limit): error
+            for ask in ASKS
+            for error, limit in limits.items()
+        }
+        ended, waiting = futures.wait(asked, DUE)
+    assert not waiting
+    assert all(type(ask.exception()) is asked[ask] for ask in ended)
+    assert client.submit("runs again", DUE) == "runs again"
+
+
+async def _cancels_one(client: InboxClient) -> None:
+    asked = asyncio.ensure_future(client.asubmit("left", DUE))
+    await asyncio.sleep(0)  # its first step sends the request
+    asked.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asked
+
+
+def test_requests_left_to_a_stopped_process_count_until_it_runs_or_ends(
+    child_rt: Runtime,
+) -> None:
+    """One whose time was up, and one whose coroutine was cancelled."""
+    handler, client, pid = _handler(child_rt, max_pending=2)
+    with ThreadPoolExecutor(1) as thread:  # waited for with a limit: no hang
+        with _stopped(pid):
+            asyncio.run(_cancels_one(client))
+            timed_out = thread.submit(client.submit, "left", 0)
+            assert type(timed_out.exception(DUE)) is TimeoutError
+            with pytest.raises(RuntimeError, match="max pending requests exceeded"):
+                client.submit("one more", timeout=0)
+            assert client.pending_count == 2
+        assert wait_until(lambda: client.pending_count == 0)
+        with _stopped(pid):
+            asyncio.run(_cancels_one(client))
+            assert client.pending_count == 1
+            handler.kill()
+            assert wait_until(lambda: client.pending_count == 0)
+
+
+# -- a request that cannot be sent --------------------------------------------
+
+
+def _broken() -> None:
+    raise ValueError("bad state")
+
+
+class Unloadable:
+    """One that pickles, and whose copy cannot be made."""
+
+    def __reduce__(self) -> tuple[Callable[[], None], tuple[()]]:
+        return _broken, ()
+
+
+def test_a_request_that_cannot_be_sent_fails_with_why(rt: Runtime) -> None:
+    _, client, _ = _handler(rt, max_pending=1)
+    with pytest.raises(TypeError, match="pickle"):
+        client.submit(threading.Lock(), DUE)
+    with pytest.raises(ValueError, match="bad state"):  # as it arrives there
+        client.submit(Unloadable(), DUE)
+    assert client.submit("fine", DUE) == "fine"  # neither counts any more

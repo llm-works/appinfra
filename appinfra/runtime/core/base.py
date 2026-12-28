@@ -31,6 +31,7 @@ from .args import _lg_suffix, _task_name, _task_target
 from .callables import _check_has_result, _makes_coroutine
 from .cancel.node import Branch, was_reached
 from .cancel.reach import Reach
+from .cancel.refusal import Cancelled, with_cancel
 from .cancel.steps import Step, run_each
 from .cancel.timeout import Flat, TimeoutContext, TimeoutPolicy, policy_of
 from .cancel.tree import Tree
@@ -861,7 +862,10 @@ class _Runtime:
     def _not_running(self) -> NotRunningError:
         """What spawn() raises on a runtime not running; under the lock."""
         if self._failure is None:
-            return NotRunningError("runtime is not running")
+            error = NotRunningError("runtime is not running")
+            if not self._closing:  # not started
+                return error
+            return with_cancel(error, Cancelled(self._tree, self._closing_system))
         thread, cause = self._failure
         error = RuntimeFailedError(thread)
         error.__cause__ = cause

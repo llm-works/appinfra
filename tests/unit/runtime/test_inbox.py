@@ -17,7 +17,6 @@ import pytest
 import appinfra.runtime.chan.deadline as deadline_module
 from appinfra.runtime import (
     BacklogError,
-    Chan,
     ChanClosedError,
     Inbox,
     InboxClient,
@@ -25,7 +24,7 @@ from appinfra.runtime import (
     StoppedError,
     StopSignal,
 )
-from tests.helpers.loop_clock import settled
+from tests.helpers.loop_clock import hold_clock, settled
 
 pytestmark = pytest.mark.asyncio
 
@@ -336,14 +335,22 @@ def pass_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
     return lambda seconds: now.append(now.pop() + seconds)
 
 
-async def test_a_wait_to_be_sent_is_part_of_the_first_values(pass_time) -> None:
-    inbox = Inbox(InboxConfig(max_pending=1))
-    with pytest.raises(TimeoutError):  # its request fills the queue
+async def _full(inbox: Inbox) -> None:
+    """Fill the queue of *inbox*, its max_pending 1: the next request waits."""
+    with pytest.raises(TimeoutError):
         await inbox.client().asubmit("left", timeout=0)
+
+
+async def test_a_wait_to_be_sent_is_part_of_the_first_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inbox, advance = Inbox(InboxConfig(max_pending=1)), hold_clock(monkeypatch)
+    await _full(inbox)
     value = asyncio.ensure_future(anext(inbox.client().astream("waits", DUE)))
-    await asyncio.sleep(0)  # to its wait for room
-    pass_time(DUE)
-    assert (await inbox.arecv(DUE))[1] == "waits"
+    await asyncio.sleep(0)  # to its wait
+    advance(DUE / 2)
+    assert (await inbox.arecv(DUE))[1] == "waits"  # sent once there was room
+    advance(DUE / 2)
     with pytest.raises(TimeoutError):
         await settled(value)
 
@@ -358,26 +365,46 @@ async def test_each_later_value_has_the_whole_timeout(pass_time) -> None:
         assert await value == "last"
 
 
-async def test_stream_counts_its_timeout_as_astream_does(pass_time) -> None:
-    """On a loop, a recv() that may wait raises a RuntimeError."""
-    inbox = Inbox(InboxConfig())
+# -- a request that waits to be sent ------------------------------------------
 
-    class Slow(Chan[Any]):
-        """Has room once the whole timeout has passed; the answer starts then."""
 
-        def send(self, value: Any, timeout: Any = None, *, stop: Any = None) -> None:
-            pass_time(timeout)
-            super().send(value, 0)
-            assert inbox.reply(inbox.recv(0)[0], "first", final=False)
+async def test_one_whose_caller_leaves_is_taken_back() -> None:
+    inbox = Inbox(InboxConfig(max_pending=1))
+    await _full(inbox)
+    client = inbox.client()
+    waits = asyncio.ensure_future(client.asubmit("waits", DUE))
+    await asyncio.sleep(0)  # to its wait
+    waits.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waits
+    assert client.pending_count == 0
+    submit, _ = await _taken(inbox, client, "next")  # not "waits"
+    submit.cancel()
 
-    inbox._requests = Slow(1)  # Private
-    values = inbox.client().stream("s", DUE)
-    assert next(values) == "first"  # with no time left to wait
-    with pytest.raises(RuntimeError, match="may block"):  # the whole timeout
-        next(values)
+
+async def test_one_is_refused_as_the_inbox_closes() -> None:
+    inbox = Inbox(InboxConfig(max_pending=1))
+    await _full(inbox)
+    client = inbox.client()
+    waits = asyncio.ensure_future(client.asubmit("waits", DUE))
+    await asyncio.sleep(0)  # to its wait
+    inbox.close()
+    with pytest.raises(ChanClosedError):
+        await waits
+    assert client.pending_count == 0
 
 
 # -- the client, and the end --------------------------------------------------
+
+
+async def test_a_blocking_request_on_a_loop_is_refused_unsent() -> None:
+    inbox = Inbox(InboxConfig())
+    client = inbox.client()
+    with pytest.raises(RuntimeError, match="await asubmit"):
+        client.submit("a", DUE)
+    with pytest.raises(RuntimeError, match="await astream"):
+        next(client.stream("a", DUE))
+    assert client.pending_count == 0 and len(inbox._requests) == 0
 
 
 async def test_requests_over_max_pending_are_refused() -> None:

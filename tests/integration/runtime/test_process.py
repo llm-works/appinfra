@@ -21,6 +21,7 @@ import time
 import types
 import weakref
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from multiprocessing.context import SpawnProcess
 from typing import Any
 from unittest.mock import MagicMock
@@ -68,6 +69,15 @@ def double(n: int) -> int:
 
 def fails(message: str) -> None:
     raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class FrozenError(Exception):
+    """Refuses to have any attribute set, __notes__ too."""
+
+
+def fails_frozen() -> None:
+    raise FrozenError
 
 
 def returns_unpicklable() -> Any:
@@ -246,6 +256,12 @@ class TestOutcome:
         with pytest.raises(ValueError, match="no") as caught:
             t.wait(timeout=30.0)
         assert any("in fails" in note for note in caught.value.__notes__)
+
+    def test_an_exception_that_takes_no_note_comes_back_without(
+        self, rt: Runtime
+    ) -> None:
+        with pytest.raises(FrozenError):
+            rt.spawn(fails_frozen, target=Target.ISOLATED).wait(timeout=30.0)
 
     def test_the_childs_traceback_reaches_a_done_chan(self, rt: Runtime) -> None:
         """The outcome comes back from the child pickled: the traceback, a

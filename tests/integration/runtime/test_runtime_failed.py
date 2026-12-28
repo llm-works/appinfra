@@ -24,6 +24,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime.core.base import FAIL_THREAD
+from appinfra.runtime.core.cancel.refusal import cancel_of
 from appinfra.runtime.core.cross.controls import child_io
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
@@ -105,6 +106,7 @@ def _assert_failed(rt: Runtime, thread: str, cause: type[BaseException]) -> None
     with pytest.raises(RuntimeFailedError, match=thread) as spawned:
         rt.spawn(nothing)
     assert isinstance(spawned.value.__cause__, cause)
+    assert cancel_of(spawned.value) is None  # a task it ends has failed too
     with pytest.raises(RuntimeFailedError, match=thread) as shut:
         rt.cancel(DUE).join()
     assert isinstance(shut.value.__cause__, cause)

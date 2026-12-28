@@ -27,6 +27,7 @@ from .chan.waiter import check_off_io, on_rt_io
 from .core.base import _Runtime
 from .core.cancel.node import Branch, Node
 from .core.cancel.reach import Reach
+from .core.cancel.refusal import Cancelled, with_cancel
 from .core.cancel.scope_cancel import ScopeCancel
 from .core.cancel.steps import Step, run_each
 from .core.cancel.timeout import TimeoutPolicy
@@ -318,11 +319,14 @@ class Scope(Branch[T], Generic[T]):
         """Refuse a spawn once a cancel has reached the scope, or its owner
         has ended and keeps it no more."""
         if self._cancelled or self._node.cancelled is not None:
-            raise StoppedError("the scope was cancelled: it takes no more tasks")
-        if self._owners_cancel() is not None:
-            raise StoppedError(
+            error = StoppedError("the scope was cancelled: it takes no more tasks")
+            raise with_cancel(error, Cancelled(self, self._killed))
+        owner = self._owner_task()
+        if owner is not None and owner.cancelled is not None:
+            error = StoppedError(
                 "the scope's owner was cancelled: it takes no more tasks"
             )
+            raise with_cancel(error, Cancelled(owner, killed=False))
         if self._owner_left():
             raise StoppedError("the scope's owner has ended: it takes no more tasks")
 

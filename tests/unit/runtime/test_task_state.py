@@ -5,13 +5,24 @@
 
 from __future__ import annotations
 
+import sys
+from dataclasses import make_dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Task, TaskState
+from appinfra.runtime import (
+    Flat,
+    NotRunningError,
+    RuntimeFailedError,
+    StoppedError,
+    Task,
+    TaskState,
+)
+from appinfra.runtime.core.task import _Task
+from tests.helpers.reach import cancel_with
 
 
 def record(**fields: Any) -> SimpleNamespace:
@@ -65,6 +76,71 @@ def test_the_state_is_read_from_the_record(
     fields: dict[str, Any], state: TaskState
 ) -> None:
     assert Task._of(MagicMock(), record(**fields)).state is state
+
+
+RAISES = property(lambda _: sys.exit())
+
+
+def own(base: type[Exception], **names: Any) -> Any:
+    """An error of a user's class, whose _cancelled is not the runtime's."""
+    return type("Own", (base,), {"_cancelled": False, **names})()
+
+
+# Raises as its __traceback__ is set
+FROZEN = make_dataclass("Own", [], bases=(ValueError,), frozen=True)()
+
+
+@pytest.mark.parametrize("stop", ["none", "coming", "set"])
+@pytest.mark.parametrize(
+    ("error", "stops"),
+    [
+        (StoppedError(), True),
+        (NotRunningError(), False),
+        (RuntimeFailedError("appinfra-rt-io"), False),
+        (ValueError(), False),
+        (own(ValueError), False),
+        (FROZEN, False),
+        (own(StoppedError), True),
+    ],
+    ids=["stopped", "not running", "runtime failed", "other"]
+    + ["own", "frozen", "own stopped"],
+)
+def test_only_a_stopped_error_ends_a_task_for_its_stop(
+    error: Exception, stops: bool, stop: str
+) -> None:
+    """Its stop is coming once a cancel has reached it. A NotRunningError no
+    cancel is named on may be another's failure: a Scheduler raises one."""
+    reached = cancel_with(Flat(1.0)) if stop == "coming" else None
+    task: Any = record(stop=stop == "set", cancelled=reached, held_by=None)
+    task.stop_signals = _Task.stop_signals
+    _Task._raised(task, error)
+    assert task.stopped is (stops and stop != "none")
+    assert (task.exception is None) is task.stopped
+
+
+class NotCompared(type):
+    """Of a class that raises as it is compared."""
+
+    __hash__ = type.__hash__
+
+    def __eq__(cls, _: object) -> bool:
+        sys.exit()
+
+
+@pytest.mark.parametrize("name", ["__class__", "__dict__"])
+@pytest.mark.parametrize("base", [ValueError, StopIteration])
+def test_an_error_is_recorded_without_running_code_of_its_class(
+    base: type[Exception], name: str
+) -> None:
+    """It may raise. No error with such a __class__ is a parameter: it would stay
+    in gc.get_objects(), and other tests ask the class of all those."""
+    error: Any = NotCompared("Own", (base,), {name: RAISES})()
+    error._cancelled = own(ValueError, __class__=RAISES)
+    task: Any = record(id=7)
+    task.stop_signals = _Task.stop_signals
+    _Task._raised(task, error)
+    recorded = task.exception if base is ValueError else task.exception.__cause__
+    assert recorded is error
 
 
 class LostBetweenReads(SimpleNamespace):

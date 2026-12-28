@@ -5,7 +5,8 @@
 
 StoppedError is the channels' (chan/errors.py). Task.wait() and ``await task``
 raise it too, for a task its stop ended before it returned; a task that ends
-with it while its own stop is set is stopped, not failed."""
+with it once a cancel has reached the task, or with the refusal of a spawn for
+a cancel that is to reach it, is stopped, not failed."""
 
 from .chan.errors import StoppedError as StoppedError
 
