@@ -9,30 +9,30 @@ killed, as `kill()` does. `None` is the config's `stop_timeout`, and `math.inf` 
 cancel reaches the tasks of the scopes the task owns (see [Scope](scopes.md#scope)), a level down
 per owner, and each level gets what a `TimeoutPolicy` gives it:
 
-- `Reduced(timeout, share=0.7)`, what plain seconds and `None` give, with the config's
+- `ReducedTimeout(timeout, share=0.7)`, what plain seconds and `None` give, with the config's
   `stop_share` as their share: each level down gets `share` of the timeout above for its timeout
   and its `kill_timeout` together, so an owner keeps the rest for itself once what it owns has
-  ended. A `Reduced` given to a cancel keeps its own share, 0.7 unless given
-- `Flat(timeout)`: every level gets the same
+  ended. A `ReducedTimeout` given to a cancel keeps its own share, 0.7 unless given
+- `FlatTimeout(timeout)`: every level gets the same
 
-A policy carries the kill grace too: `Reduced(10.0, kill_timeout=2.0)`; one given none, plain
+A policy carries the kill grace too: `ReducedTimeout(10.0, kill_timeout=2.0)`; one given none, plain
 seconds and `None` take the config's `kill_timeout`. Plain seconds and `None` take the config's
 `stop_share` as their share too. A task killed at its deadline has its
 policy's `kill_timeout` to end before it is lost. A level down has its time split between the two
-as the cancel's own is, so under `Reduced` a task's timeout and `kill_timeout` together fit within
-`share` of its owner's timeout, whatever the two numbers are. The owner keeps the rest,
+as the cancel's own is, so under `ReducedTimeout` a task's timeout and `kill_timeout` together fit
+within `share` of its owner's timeout, whatever the two numbers are. The owner keeps the rest,
 `(1 - share)` of it, to end after the task is due to be lost; at `share` 1 it keeps none. The loss
 is a timer, which can fire late: the allocation is what the policy guarantees, not the moment of
 the loss.
 
 ```python
-from appinfra.runtime import Flat
+from appinfra.runtime import FlatTimeout
 
 # One or the other, with the config's kill_timeout of 1 s.
 # The server 10 s and 1 s; its connections 7 s in all, 6.36 s and 0.64 s; theirs 4.45 s in all:
 server.cancel(10.0)
 # The server, its connections and theirs 10 s and 1 s each:
-server.cancel(Flat(10.0))
+server.cancel(FlatTimeout(10.0))
 ```
 
 A policy of one's own subclasses `TimeoutPolicy` as a frozen dataclass, defined at module level so
@@ -51,7 +51,7 @@ logged. Fields beyond `timeout` are kept as a cancel crosses processes.
 | Field | Meaning |
 |-------|---------|
 | `policy` | the cancel's policy |
-| `default` | the policy of a cancel given nothing, a `Reduced` of the config's `stop_timeout`, `stop_share` and `kill_timeout`: what the cancel's own overrides |
+| `default` | the policy of a cancel given nothing, a `ReducedTimeout` of the config's `stop_timeout`, `stop_share` and `kill_timeout`: what the cancel's own overrides |
 | `name`, `kind` | the task's name, and the `TaskKind` it runs as |
 | `level` | how far beneath the task or scope cancelled: 0 for that itself. A task a scope's `on_cancel()` holds `below=` others is a level beneath them |
 | `height` | the levels from the task down, its own included: 1 with nothing beneath it. What runs in another process is not counted, nor, for the owner of a scope with an `on_cancel()`, the levels that adds with `below=` |
@@ -69,7 +69,7 @@ from appinfra.runtime import TimeoutContext, TimeoutPolicy
 
 
 @dataclass(frozen=True)
-class Halved(TimeoutPolicy):
+class HalvedTimeout(TimeoutPolicy):
     """Each level down has half the timeout of its owner."""
 
     def give(self, ctx: TimeoutContext) -> float:
@@ -77,7 +77,7 @@ class Halved(TimeoutPolicy):
 
 
 # The server 8 s, its connections 4 s in all, theirs 2 s
-server.cancel(Halved(8.0, kill_timeout=0.0))
+server.cancel(HalvedTimeout(8.0, kill_timeout=0.0))
 ```
 
 A scope is no level: the tasks of a scope a task owns are one level down from it. A task given
@@ -94,8 +94,8 @@ policy that answers `requested` there gives a task more than its process has lef
 
 Only the timeout runs down on the way, not the `kill_timeout`, so the two are no longer in the
 policy's own proportion. A task given the same total as its owner has the owner's own two parts, as
-under `Flat`; any other total is split in the policy's proportion, and its timeout can then be
-longer than the owner's: `limit` tells how long that is.
+under `FlatTimeout`; any other total is split in the policy's proportion, and its timeout can then
+be longer than the owner's: `limit` tells how long that is.
 
 Only a task's first cancel crosses: a later one with an earlier deadline bounds it through the kill
 at that deadline, and the tasks of the other process end with it.

@@ -13,7 +13,7 @@ from typing import Any
 
 from ..time.delta import delta_to_secs
 from .chan.wire import WIRES
-from .core.cancel.timeout import Reduced, check_kill_timeout
+from .core.cancel.timeout import ReducedTimeout, check_kill_timeout
 from .core.task import Target
 
 # The start methods a process task's child may use. Not fork: a running
@@ -85,7 +85,7 @@ class Config:
             timeout, before it is killed: a Task's, a Scope's or the
             runtime's.
         stop_share: What a cancel given seconds, or none, gives each level
-            down of its timeout, in (0, 1]: Reduced's share.
+            down of its timeout, in (0, 1]: ReducedTimeout's share.
         kill_timeout: Seconds a task has to end after its hard stop, before
             it is lost, unless its cancel's policy gives its own; a task on a
             thread is lost at once.
@@ -95,7 +95,7 @@ class Config:
 
     process: ProcessConfig = field(default_factory=ProcessConfig)
     stop_timeout: float = 5.0
-    stop_share: float = Reduced.share
+    stop_share: float = ReducedTimeout.share
     kill_timeout: float = 1.0
     default_target: Target = Target.LOCAL
 

@@ -19,7 +19,7 @@ import pytest
 from appinfra.runtime import StoppedError, StopSignal, TaskDone, TaskLostError
 from appinfra.runtime.chan.chan import pickled
 from appinfra.runtime.core.callables import _async_callable
-from appinfra.runtime.core.cancel.timeout import Flat
+from appinfra.runtime.core.cancel.timeout import FlatTimeout
 from appinfra.runtime.scheduler import worker
 from appinfra.runtime.scheduler.worker import (
     CANCEL,
@@ -262,7 +262,7 @@ class TestControl:
         """The control loop cancels each job it is told to, and the worker's
         stop ends it: the jobs running then stop with the worker,
         not through the control loop."""
-        ctx = context(Flat(2.0))
+        ctx = context(FlatTimeout(2.0))
         running, _ = controlled((CANCEL, (7, ctx)))
         assert running.mock_calls == [call.cancel(7, ctx)]
 

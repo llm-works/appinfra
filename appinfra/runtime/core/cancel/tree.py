@@ -35,7 +35,7 @@ from .node import add as add_under
 from .node import remove as remove_under
 from .reach import Reach, due_at, give_times, set_heights
 from .steps import Marked, Step, run_each
-from .timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
+from .timeout import FlatTimeout, ReducedTimeout, TimeoutContext, TimeoutPolicy
 
 # rt-io's call_at(): None before the runtime has an rt-io; once that has
 # ended, a Timer that never fires
@@ -46,10 +46,10 @@ CallAt = Callable[[float, Callable[[], None]], Timer | None]
 Rest = Callable[[Set[int]], Iterable[Step]]
 
 
-def stop_policy(config: Config) -> Reduced:
-    """*config*'s stop_timeout, stop_share and kill_timeout, as Reduced: what
+def stop_policy(config: Config) -> ReducedTimeout:
+    """*config*'s stop_timeout, stop_share and kill_timeout, as ReducedTimeout: what
     a cancel() without a timeout is given."""
-    return Reduced(
+    return ReducedTimeout(
         config.stop_timeout, share=config.stop_share, kill_timeout=config.kill_timeout
     )
 
@@ -409,14 +409,14 @@ class Tree:
 
     def _kill_reach(self) -> Reach:
         """A kill, as it marks what it reaches: a cancel with no time left."""
-        return Reach.of(Flat(0.0, kill_timeout=self._kill_timeout), self.default)
+        return Reach.of(FlatTimeout(0.0, kill_timeout=self._kill_timeout), self.default)
 
     def _killed(self, walk: Callable[[], Found[_Task]]) -> Marked:
         """The tasks *walk*, called under the lock, finds, for the caller to
         kill: each marked, as a cancel marks it."""
         with self._lock:
             found = walk()
-            # The kill's own Flat: no one's code
+            # The kill's own FlatTimeout: no one's code
             interrupt = self._give_times(found.contexts)
             return Marked(self._mark(found), interrupt)
 

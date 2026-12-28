@@ -8,7 +8,11 @@ from __future__ import annotations
 import pytest
 
 from appinfra.runtime import StopSignal
-from appinfra.runtime.core.cancel.timeout import Flat, Reduced, TimeoutContext
+from appinfra.runtime.core.cancel.timeout import (
+    FlatTimeout,
+    ReducedTimeout,
+    TimeoutContext,
+)
 from appinfra.runtime.core.cross.controls import Added, Stop, _ChildControls
 from appinfra.runtime.core.cross.frames import (
     Receivers,
@@ -63,7 +67,10 @@ class TestChildControls:
         what cancels its tasks: that gets it then, its time counted from
         when it was sent."""
         stop, got = StopSignal(), []
-        controls, ctx = _ChildControls(stop), context(Reduced(10.0, kill_timeout=1.0))
+        controls, ctx = (
+            _ChildControls(stop),
+            context(ReducedTimeout(10.0, kill_timeout=1.0)),
+        )
         controls.control(Stop(ctx))
         controls.at_stop(got.append)
         assert stop.is_set() and len(got) == 1 and got[0] is ctx
@@ -77,7 +84,7 @@ class TestChildControls:
 
     def test_a_stop_after_the_handler_reaches_it_once(self) -> None:
         got: list[TimeoutContext | None] = []
-        controls, ctx = _ChildControls(StopSignal()), context(Flat(3.0))
+        controls, ctx = _ChildControls(StopSignal()), context(FlatTimeout(3.0))
         controls.at_stop(got.append)
         controls.control(Stop(ctx))
         assert got == [ctx]

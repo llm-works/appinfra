@@ -19,7 +19,7 @@ from ..runtime import (
     ChanRecv,
     ChanReply,
     Promise,
-    Reduced,
+    ReducedTimeout,
     Runtime,
     Scope,
     Spawner,
@@ -146,7 +146,7 @@ class Services(Task):
         Task.cancel(*timeout*) does, and never restarted. The run, to join,
         or None."""
         if timeout is not None:
-            Reduced(timeout)  # ValueError here, not in the manager
+            ReducedTimeout(timeout)  # ValueError here, not in the manager
         return self._ask(name, lambda r: Remove(name, timeout, r), None, None)
 
     def current(

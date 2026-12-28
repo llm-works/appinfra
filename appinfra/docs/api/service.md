@@ -257,11 +257,11 @@ services, 0.3 s in one of five and 0.02 s in one of ten. Two settings give them 
 - **A longer timeout**, which gives every level more: `services.cancel(30.0)`, `rt.cancel(30.0)` or
   `stop_timeout` in the runtime's config. Of 30 s, `web` above has 9.3 s.
 - **A larger share**, for a deep graph: `stop_share` in the runtime's config, or
-  `rt.cancel(Reduced(5.0, share=0.9))`. With 0.9, the first of ten has 0.28 s of 5 s. The services
-  they depend on have less left after them.
+  `rt.cancel(ReducedTimeout(5.0, share=0.9))`. With 0.9, the first of ten has 0.28 s of 5 s. The
+  services they depend on have less left after them.
 
-`Flat` gives each level the whole time, and so none a time of its own: one that hangs uses up that
-of the services it depends on.
+`FlatTimeout` gives each level the whole time, and so none a time of its own: one that hangs uses up
+that of the services it depends on.
 
 Ctrl-C in a terminal is such a stop: it leaves the `with Runtime(lg) as rt:` block, whose cancel
 ends the services in this order, `ISOLATED` and Scheduler ones included, since a child process

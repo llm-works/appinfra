@@ -23,9 +23,9 @@ import pytest
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
-    Flat,
+    FlatTimeout,
     NotRunningError,
-    Reduced,
+    ReducedTimeout,
     Runtime,
     RuntimeFailedError,
     Scheduler,
@@ -320,7 +320,7 @@ def test_one_is_a_level_below_those_it_is_held_with(rt: Runtime) -> None:
     with owned(rt, LOCAL, LOCAL, LOCAL) as (scope, _):
         base, side, top = scope.order
         scope.order[top] = [base, side]
-        rt.cancel(Reduced(5.0))
+        rt.cancel(ReducedTimeout(5.0))
         cancel = scope.cancels.recv(DUE)
         assert not any(task._t.stop.is_set() for task in scope.order)
         for task in (top, side, base):
@@ -330,7 +330,7 @@ def test_one_is_a_level_below_those_it_is_held_with(rt: Runtime) -> None:
     assert [ctx.level for ctx in given] == [1, 1, 2]
     assert [ctx.height for ctx in given] == [2, 2, 1]
     assert given[2].owners == (given[0], given[1])
-    chain = a_chain(Reduced(5.0, kill_timeout=KILL), 3)
+    chain = a_chain(ReducedTimeout(5.0, kill_timeout=KILL), 3)
     for ctx, like in zip(given, (chain[1], chain[1], chain[2])):
         assert seconds(ctx) == pytest.approx(seconds(like))
 
@@ -434,7 +434,7 @@ def test_one_never_told_is_killed_at_its_deadline(rt: Runtime, target: Target) -
         scope.order = {task: []}
         take(said, 1)
         # Not the owner, whose own end would tell it
-        scope.cancel(Flat(0.01, kill_timeout=0.01))
+        scope.cancel(FlatTimeout(0.01, kill_timeout=0.01))
         assert scope.join(DUE)
         assert task._t.stop.is_set() and len(scope.cancels) == 1
         release.send(None, timeout=DUE)  # a thread runs on, lost
@@ -692,7 +692,7 @@ def test_a_join_waiting_for_one_held_ends_if_rt_io_dies(
         return wait(t, timeout)
 
     monkeypatch.setattr(rt, "_ends_within", dies_meanwhile)
-    monkeypatch.setattr(rt, "_end_policy", Flat(0.0, kill_timeout=0.0))
+    monkeypatch.setattr(rt, "_end_policy", FlatTimeout(0.0, kill_timeout=0.0))
     try:
         with pytest.raises(RuntimeFailedError):
             rt.join(DUE)
@@ -918,6 +918,6 @@ def test_what_a_task_owns_is_a_level_below_it_in_any_process(
     asks.send("owned", timeout=DUE)
     assert take(said, 2) == ["owned runs", "server runs"]
     server, owned = scope.tasks
-    scope.cancel(Reduced(5.0))
+    scope.cancel(ReducedTimeout(5.0))
     assert scope.join(DUE)
     assert [t._t.cancelled.level for t in (server, owned)] == [0, 1]

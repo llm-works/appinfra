@@ -19,10 +19,10 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
-    Flat,
+    FlatTimeout,
     NotRunningError,
     Pool,
-    Reduced,
+    ReducedTimeout,
     Runtime,
     Scope,
     ScopeCancel,
@@ -94,7 +94,7 @@ def ended_on_its_stop(task: Task) -> bool:
 
 def test_each_level_down_gets_its_share(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
-    tasks[0].cancel(Reduced(10.0))
+    tasks[0].cancel(ReducedTimeout(10.0))
     assert all(ended_on_its_stop(task) for task in tasks)
     given = [seconds(task._t.cancelled) for task in tasks]  # Private
     # A level's timeout and kill_timeout together are 0.7 of its owner's
@@ -110,7 +110,7 @@ def test_each_level_down_gets_its_share(rt: Runtime) -> None:
 
 def test_a_flat_policy_gives_every_level_the_same(rt: Runtime) -> None:
     tasks = a_chain(rt, 3)
-    tasks[0].cancel(Flat(2.0))
+    tasks[0].cancel(FlatTimeout(2.0))
     assert all(ended_on_its_stop(task) for task in tasks)
     given = [seconds(task._t.cancelled) for task in tasks]  # Private
     assert given == [(2.0, KILL)] * 3
@@ -389,7 +389,7 @@ def test_an_owner_is_asked_once_whatever_joins_it_meanwhile(
 def test_a_scopes_cancel_began_once_for_a_task_that_joins_later(rt: Runtime) -> None:
     scope: Scope = Scope(rt)
     first = scope.spawn(nest, Chan(None), 1)
-    scope.cancel(Flat(5.0))
+    scope.cancel(FlatTimeout(5.0))
     late = joins(rt, first)
     assert ended_on_its_stop(first) and ended_on_its_stop(late)
     assert late._t.cancelled.began == first._t.cancelled.began  # Private
@@ -403,7 +403,7 @@ def test_a_task_that_joins_late_is_due_with_its_owner(
     owner, first = a_chain(rt, 2)
     if emptied:
         assert first.cancel().join(DUE)
-    owner.cancel(Flat(100.0))
+    owner.cancel(FlatTimeout(100.0))
     late = joins(rt, first)
     assert ended_on_its_stop(owner) and ended_on_its_stop(late)
     assert late._t.deadline == owner._t.deadline  # Private
@@ -412,7 +412,7 @@ def test_a_task_that_joins_late_is_due_with_its_owner(
 def test_a_task_that_joins_late_is_due_with_its_scope(rt: Runtime) -> None:
     scope: Scope = Scope(rt)
     first = scope.spawn(nest, Chan(None), 1)
-    scope.cancel(Flat(100.0))
+    scope.cancel(FlatTimeout(100.0))
     late = joins(rt, first)
     assert ended_on_its_stop(first) and ended_on_its_stop(late)
     assert late._t.deadline == first._t.deadline  # Private
@@ -422,7 +422,7 @@ def test_a_task_that_joins_past_the_deadline_is_due_at_once(rt: Runtime) -> None
     """Not before: a join would count its kill_timeout from then."""
     scope: Scope = Scope(rt)
     first = scope.spawn(nest, Chan(None), 1)
-    scope.cancel(Flat(0.0))
+    scope.cancel(FlatTimeout(0.0))
     assert first.join(DUE)
     joined = time.monotonic()
     late = joins(rt, first)
@@ -561,19 +561,19 @@ def test_seconds_and_none_are_reduced(rt: Runtime) -> None:
     given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
     given.cancel(2.0)
     default.cancel()
-    assert given_by(given) == Reduced(2.0, kill_timeout=KILL)
+    assert given_by(given) == ReducedTimeout(2.0, kill_timeout=KILL)
     # The config's stop_timeout; either way with its kill_timeout
-    assert given_by(default) == Reduced(3.0, kill_timeout=KILL)
+    assert given_by(default) == ReducedTimeout(3.0, kill_timeout=KILL)
 
 
 def test_a_context_tells_what_the_cancel_overrides(rt: Runtime) -> None:
     """The policy of a cancel() given nothing, next to the cancel's own."""
     tasks = a_chain(rt, 2)
-    tasks[0].cancel(Flat(10.0))
+    tasks[0].cancel(FlatTimeout(10.0))
     for task in tasks:
         ctx = task._t.cancelled  # Private
-        assert ctx is not None and ctx.policy == Flat(10.0, kill_timeout=KILL)
-        assert ctx.default == Reduced(3.0, kill_timeout=KILL)
+        assert ctx is not None and ctx.policy == FlatTimeout(10.0, kill_timeout=KILL)
+        assert ctx.default == ReducedTimeout(3.0, kill_timeout=KILL)
 
 
 def test_seconds_and_none_take_the_configs_share() -> None:
@@ -582,8 +582,8 @@ def test_seconds_and_none_take_the_configs_share() -> None:
         given, default = a_chain(rt, 1)[0], a_chain(rt, 1)[0]
         given.cancel(2.0)
         default.cancel()
-        assert given_by(given) == Reduced(2.0, 0.5, kill_timeout=KILL)
-        assert given_by(default) == Reduced(3.0, 0.5, kill_timeout=KILL)
+        assert given_by(given) == ReducedTimeout(2.0, 0.5, kill_timeout=KILL)
+        assert given_by(default) == ReducedTimeout(3.0, 0.5, kill_timeout=KILL)
 
 
 def test_one_still_running_at_its_deadline_is_killed(rt: Runtime) -> None:
@@ -618,7 +618,7 @@ def test_the_earliest_deadline_holds(rt: Runtime) -> None:
         task.cancel(1000.0)
         assert task._t.deadline == first
         # The first kept
-        assert given_by(task) == Reduced(100.0, kill_timeout=KILL)
+        assert given_by(task) == ReducedTimeout(100.0, kill_timeout=KILL)
         task.cancel(0)
         assert task.join(DUE) and task.lost
     finally:
@@ -823,8 +823,8 @@ def test_a_scopes_cancel_gives_its_tasks_the_timeout_itself(rt: Runtime) -> None
     first = rt.spawn(nest, spawned, 2, scope=scope)
     owned = spawned.recv(DUE)
     assert scope.alive()
-    assert scope.cancel(Reduced(10.0)).join(DUE)
-    assert given_by(first) == Reduced(10.0, kill_timeout=KILL)
+    assert scope.cancel(ReducedTimeout(10.0)).join(DUE)
+    assert given_by(first) == ReducedTimeout(10.0, kill_timeout=KILL)
     below = owned._t.cancelled  # Private
     assert below is not None and below.level == 1
     assert sum(seconds(below)) == pytest.approx(7.0)
@@ -833,14 +833,14 @@ def test_a_scopes_cancel_gives_its_tasks_the_timeout_itself(rt: Runtime) -> None
 
 def test_a_task_held_after_a_scopes_cancel_gets_its_timeout(rt: Runtime) -> None:
     scope = Scope(rt)
-    scope.cancel(Flat(2.0))
+    scope.cancel(FlatTimeout(2.0))
 
     def running(name: str | None) -> Task:
         return rt.spawn(nest, Chan(None), 1, name=name)
 
     late = scope._hold(running, None, spawned=True)  # Private: runs already
     assert ended_on_its_stop(late)
-    assert given_by(late) == Flat(2.0, kill_timeout=KILL)
+    assert given_by(late) == FlatTimeout(2.0, kill_timeout=KILL)
 
 
 def test_leaving_the_block_keeps_a_cancel_given_in_it(
@@ -853,7 +853,7 @@ def test_leaving_the_block_keeps_a_cancel_given_in_it(
         with Scope(rt) as scope:
             task = rt.spawn(stubborn, entered, release, scope=scope)
             assert entered.wait(DUE)
-            scope.cancel(Flat(100.0))
+            scope.cancel(FlatTimeout(100.0))
             given = task._t.deadline  # Private
         assert task._t.deadline == given
     finally:
@@ -881,7 +881,7 @@ def test_leaving_the_block_keeps_the_owners_cancel(
         task = spawned.recv(DUE)
         assert entered.wait(DUE)
         before = time.monotonic()
-        owning.cancel(Flat(100.0))
+        owning.cancel(FlatTimeout(100.0))
         assert owning.wait(DUE) >= before + 100.0
     finally:
         release.set()

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from appinfra.runtime import (
-    Flat,
+    FlatTimeout,
     NotRunningError,
     RuntimeFailedError,
     StoppedError,
@@ -110,7 +110,7 @@ def test_only_a_stopped_error_ends_a_task_for_its_stop(
 ) -> None:
     """Its stop is coming once a cancel has reached it. A NotRunningError no
     cancel is named on may be another's failure: a Scheduler raises one."""
-    reached = cancel_with(Flat(1.0)) if stop == "coming" else None
+    reached = cancel_with(FlatTimeout(1.0)) if stop == "coming" else None
     task: Any = record(stop=stop == "set", cancelled=reached, held_by=None)
     task.stop_signals = _Task.stop_signals
     _Task._raised(task, error)

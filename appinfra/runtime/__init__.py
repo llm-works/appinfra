@@ -74,7 +74,12 @@ from .chan.stop import StopSignal
 from .config import Config, ProcessConfig
 from .core.calls import loop_closing
 from .core.cancel.scope_cancel import ScopeCancel
-from .core.cancel.timeout import Flat, Reduced, TimeoutContext, TimeoutPolicy
+from .core.cancel.timeout import (
+    FlatTimeout,
+    ReducedTimeout,
+    TimeoutContext,
+    TimeoutPolicy,
+)
 from .core.kind import TaskKind
 from .core.runtime import Runtime, process_context
 from .core.task import (
@@ -123,7 +128,7 @@ __all__ = [
     "Config",
     "Correlator",
     "Factory",
-    "Flat",
+    "FlatTimeout",
     "Group",
     "Inbox",
     "InboxClient",
@@ -134,7 +139,7 @@ __all__ = [
     "Promise",
     "ProcessConfig",
     "ProcessDetail",
-    "Reduced",
+    "ReducedTimeout",
     "Runtime",
     "Scheduler",
     "SchedulerConfig",

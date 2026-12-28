@@ -19,9 +19,9 @@ import pytest
 
 from appinfra.runtime import (
     Chan,
-    Flat,
+    FlatTimeout,
     Pool,
-    Reduced,
+    ReducedTimeout,
     Runtime,
     Scheduler,
     SchedulerPolicy,
@@ -71,7 +71,7 @@ def refused_by_a_cancelled_scope() -> str:
     """Cancel a scope before anything is spawned in this process, then have it
     refuse a task: with what."""
     with Scope(this_task()) as scope:
-        scope.cancel(Flat(GIVEN))
+        scope.cancel(FlatTimeout(GIVEN))
         try:
             scope.spawn(parked, target=Target.LOCAL)
         except StoppedError as e:
@@ -158,7 +158,7 @@ def a_late_tasks_cancel(up: Chan[None], early: bool) -> TimeoutContext | None:
 
 
 @dataclasses.dataclass(frozen=True)
-class Halved(TimeoutPolicy):
+class HalvedTimeout(TimeoutPolicy):
     """A policy of one's own: half the owner's time a level down, and a field
     of its own, which a crossing keeps."""
 
@@ -175,13 +175,15 @@ def a_level_down(got: object, policy: TimeoutPolicy) -> bool:
         return False
     if got.level != 1 or [owner.level for owner in got.owners] != [0]:
         return False
-    policy = policy_of(policy, Reduced(0.0, kill_timeout=KILL))
+    policy = policy_of(policy, ReducedTimeout(0.0, kill_timeout=KILL))
     most, has = seconds(a_chain(policy, 2)[1])[0], seconds(got)[0]
     return has == most if math.isinf(most) else most - SLACK < has <= most
 
 
 @pytest.mark.parametrize(
-    "policy", [Flat(GIVEN), Reduced(GIVEN), Reduced(math.inf)], ids=str
+    "policy",
+    [FlatTimeout(GIVEN), ReducedTimeout(GIVEN), ReducedTimeout(math.inf)],
+    ids=str,
 )
 @pytest.mark.parametrize(
     ("target", "fn"),
@@ -207,10 +209,12 @@ def test_the_far_side_gets_the_cancels_policy(
 def test_a_cancel_of_a_task_the_child_asked_for_carries_its_policy(
     rt: Runtime,
 ) -> None:
-    """Child -> main through the handle, then main -> worker: Flat still."""
+    """Child -> main through the handle, then main -> worker: FlatTimeout still."""
     up: Chan[None] = Chan(None)
-    task = rt.spawn(cancels_one_it_asked_for, up, Flat(GIVEN), target=Target.ISOLATED)
-    assert a_level_down(task.wait(DUE), Flat(GIVEN))
+    task = rt.spawn(
+        cancels_one_it_asked_for, up, FlatTimeout(GIVEN), target=Target.ISOLATED
+    )
+    assert a_level_down(task.wait(DUE), FlatTimeout(GIVEN))
 
 
 @pytest.mark.parametrize(
@@ -236,7 +240,7 @@ def test_a_policy_of_ones_own_crosses_with_its_fields(rt: Runtime) -> None:
     up: Chan[None] = Chan(None)
     task = rt.spawn(an_owned_tasks_cancel, up, target=Target.ISOLATED)
     up.recv(DUE)
-    policy = Halved(GIVEN, label="kept")
+    policy = HalvedTimeout(GIVEN, label="kept")
     got = task.cancel(policy).wait(DUE)
     assert a_level_down(got, policy) and got.policy.label == "kept"
 
@@ -266,7 +270,7 @@ def test_what_a_cancel_overrides_crosses_with_it(rt: Runtime) -> None:
     got = task.cancel(GIVEN).wait(DUE)
     config = local_config()
     assert got.policy.timeout == GIVEN and got.requested == GIVEN + KILL
-    assert got.default == Reduced(config.stop_timeout, kill_timeout=KILL)
+    assert got.default == ReducedTimeout(config.stop_timeout, kill_timeout=KILL)
 
 
 @pytest.mark.parametrize("early", [False, True], ids=["no-runtime-yet", "runtime"])
@@ -278,8 +282,8 @@ def test_a_task_spawned_after_the_stop_gets_the_cancels_policy(
     up: Chan[None] = Chan(None)
     task = rt.spawn(a_late_tasks_cancel, up, early, target=Target.ISOLATED)
     up.recv(DUE)
-    got = task.cancel(Reduced(GIVEN)).wait(DUE)
-    assert a_level_down(got, Reduced(GIVEN))
+    got = task.cancel(ReducedTimeout(GIVEN)).wait(DUE)
+    assert a_level_down(got, ReducedTimeout(GIVEN))
     assert got.since == got.owners[0].since
 
 

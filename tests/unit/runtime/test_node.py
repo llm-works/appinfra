@@ -14,7 +14,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from appinfra.runtime import Config, Flat, NotRunningError, StoppedError, TaskKind
+from appinfra.runtime import (
+    Config,
+    FlatTimeout,
+    NotRunningError,
+    StoppedError,
+    TaskKind,
+)
 from appinfra.runtime.chan.stop import StopSignal
 from appinfra.runtime.core.cancel.node import (
     Branch,
@@ -101,7 +107,7 @@ def test_a_scope_in_one_that_tells_is_untold_until_its_owner_is_told(
     scope = _S(owner, _Tells())
     assert Tree.untold(tree, scope)
     if reached:
-        owner.cancelled = cancel_with(Flat(1.0)).context(owner)
+        owner.cancelled = cancel_with(FlatTimeout(1.0)).context(owner)
     else:
         owner.stop.set()
     assert not Tree.untold(tree, scope)
@@ -116,7 +122,7 @@ def _tree() -> Tree:
 def test_a_cancel_marks_each_task_before_a_scope_can_refuse_it() -> None:
     """A scope reads its mark without the lock: the owner too, which may wait
     for the task refused, is to know of the cancel by then."""
-    t, node, cancel = _T(1), _S()._node, cancel_with(Flat(1.0))
+    t, node, cancel = _T(1), _S()._node, cancel_with(FlatTimeout(1.0))
     t.ended, marked = False, []
 
     def scopes() -> Iterator[Any]:
@@ -146,7 +152,7 @@ def test_a_refusal_by_another_runtime_is_for_no_task_here() -> None:
     t.held_by = _Tells()
     own.add(t, None, last=False)
     assert not is_to_reach(Cancelled(own, killed=False), t)
-    t.cancelled = cancel_with(Flat(1.0)).context(t)
+    t.cancelled = cancel_with(FlatTimeout(1.0)).context(t)
     assert is_to_reach(Cancelled(own, killed=False), t)
     assert not is_to_reach(Cancelled(other, killed=False), t)
 
@@ -340,7 +346,7 @@ def test_a_level_is_a_task_a_scope_none() -> None:
     deep = _S(owner=b)
     d = _T(4)
     add(root, d, deep, _always)
-    top = cancel_with(Flat(1.0)).context(a)
+    top = cancel_with(FlatTimeout(1.0)).context(a)
     found = find(owned(a), Reach.beneath(top))
     contexts = {t.id: ctx for t, ctx in found.tasks}
     assert {i: ctx.level for i, ctx in contexts.items()} == {2: 1, 3: 1, 4: 2}
@@ -356,7 +362,7 @@ def test_a_cancel_reaches_the_latest_task_first() -> None:
     root = _root()
     for i in (1, 2, 3):
         add(root, _T(i), None, _always)
-    found = find([root], cancel_with(Flat(1.0)))
+    found = find([root], cancel_with(FlatTimeout(1.0)))
     assert [t.id for t, _ in found.tasks] == [3, 2, 1]
 
 
@@ -367,7 +373,7 @@ def test_what_joins_a_found_tree_is_found_by_a_second_look() -> None:
     add(root, a, None, _always)
     scope = _S(owner=a)
     add(root, b, scope, _always)
-    found = find([root], cancel_with(Flat(1.0)))
+    found = find([root], cancel_with(FlatTimeout(1.0)))
     assert find_joined(found) == ([], [])
     add(root, _T(3), scope, _always)
     add(root, _T(4), _S(outer=scope), _always)
@@ -389,6 +395,6 @@ def test_an_ended_owner_is_a_level_still() -> None:
     deep = _S(owner=b)
     add(root, c, deep, _always)
     remove(root, b, scope)  # b ends; c, in the scope it owns, runs on
-    found = find([root], cancel_with(Flat(1.0)))
+    found = find([root], cancel_with(FlatTimeout(1.0)))
     assert [(t.id, ctx.level) for t, ctx in found.tasks] == [(1, 0), (2, 1), (3, 2)]
     assert found.contexts[2].owners == (found.contexts[1],)
