@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import make_dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -77,12 +78,12 @@ def test_the_state_is_read_from_the_record(
     assert Task._of(MagicMock(), record(**fields)).state is state
 
 
-RAISES = property(lambda _: 1 / 0)
+RAISES = property(lambda _: sys.exit())
 
 
-def own(base: type[Exception], cancelled: Any = False, **names: Any) -> Any:
+def own(base: type[Exception], **names: Any) -> Any:
     """An error of a user's class, whose _cancelled is not the runtime's."""
-    return type("Own", (base,), {"_cancelled": cancelled, **names})()
+    return type("Own", (base,), {"_cancelled": False, **names})()
 
 
 # Raises as its __traceback__ is set
@@ -98,13 +99,11 @@ FROZEN = make_dataclass("Own", [], bases=(ValueError,), frozen=True)()
         (RuntimeFailedError("appinfra-rt-io"), False),
         (ValueError(), False),
         (own(ValueError), False),
-        (own(ValueError, RAISES), False),
-        (own(ValueError, __dict__=RAISES), False),
         (FROZEN, False),
         (own(StoppedError), True),
     ],
     ids=["stopped", "not running", "runtime failed", "other"]
-    + ["own", "own raises", "own dict raises", "frozen", "own stopped"],
+    + ["own", "frozen", "own stopped"],
 )
 def test_only_a_stopped_error_ends_a_task_for_its_stop(
     error: Exception, stops: bool, stop: str
@@ -119,18 +118,29 @@ def test_only_a_stopped_error_ends_a_task_for_its_stop(
     assert (task.exception is None) is task.stopped
 
 
-def test_an_errors_own_mark_that_raises_leaves_it_the_tasks_error() -> None:
-    """The mark raises as its type is asked for. No parameter: it would stay in
-    gc.get_objects(), and other tests ask the type of all those."""
-    error = ValueError()
-    vars(error)["_cancelled"] = type("Own", (), {"__class__": RAISES})()
-    task: Any = record(exception_tb=None)
-    try:
-        raise error
-    except ValueError:
-        _Task._raised(task, error)
-    assert task.exception is error
-    assert task.exception_tb is error.__traceback__ is not None
+class NotCompared(type):
+    """Of a class that raises as it is compared."""
+
+    __hash__ = type.__hash__
+
+    def __eq__(cls, _: object) -> bool:
+        sys.exit()
+
+
+@pytest.mark.parametrize("name", ["__class__", "__dict__"])
+@pytest.mark.parametrize("base", [ValueError, StopIteration])
+def test_an_error_is_recorded_without_running_code_of_its_class(
+    base: type[Exception], name: str
+) -> None:
+    """It may raise. No error with such a __class__ is a parameter: it would stay
+    in gc.get_objects(), and other tests ask the class of all those."""
+    error: Any = NotCompared("Own", (base,), {name: RAISES})()
+    error._cancelled = own(ValueError, __class__=RAISES)
+    task: Any = record(id=7)
+    task.stop_signals = _Task.stop_signals
+    _Task._raised(task, error)
+    recorded = task.exception if base is ValueError else task.exception.__cause__
+    assert recorded is error
 
 
 class LostBetweenReads(SimpleNamespace):

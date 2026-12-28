@@ -42,10 +42,12 @@ def with_cancel(error: E, of: Cancelled | None) -> E:
 
 def cancel_of(error: BaseException) -> Cancelled | None:
     """What with_cancel() was given with *error*; None for any other error, a
-    user's too, whose attribute of that name is its own. Raises what code of
-    the error's class does."""
+    user's too, whose attribute of that name is its own."""
+    kind = type(error)
+    if kind is not StoppedError and kind is not NotRunningError:
+        return None  # a user's class: none of its code is run, no == either
     of = vars(error).get("_cancelled")
-    return of if isinstance(of, Cancelled) else None
+    return of if type(of) is Cancelled else None
 
 
 def is_to_reach(cancelled: Cancelled, t: Member) -> bool:
