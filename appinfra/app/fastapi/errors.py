@@ -9,12 +9,12 @@ class CallbackError(RuntimeError):
 
 
 class StartError(RuntimeError):
-    """A server's subprocess did not come up: it ended, was stopped, or did
-    not serve in time."""
+    """A server did not come up: it ended or was stopped before it served, or
+    did not serve in time."""
 
 
 class StartTimeoutError(StartError, TimeoutError):
-    """A server's subprocess did not serve in time."""
+    """A server did not serve in time."""
 
 
 class ConfigError(Exception):

@@ -26,7 +26,9 @@ pytest.importorskip("fastapi")
 
 from fastapi import Request  # noqa: E402  # after the skip
 
-from appinfra.app.fastapi import ServerBuilder  # noqa: E402
+from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
 
 NAME = "test-service"
 # Seconds a run may take to start or end; reached only on a failure
@@ -187,7 +189,7 @@ def test_one_that_cannot_serve_leaves_the_others_running(
     with socket.create_server(("127.0.0.1", builder._api.port)):
         run = services.spawn(builder.build_service())
 
-        with pytest.raises(RuntimeError, match="uvicorn exited"):
+        with pytest.raises(StartError, match="uvicorn did not start"):
             run.wait(DUE)
 
     assert beside.alive()

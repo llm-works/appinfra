@@ -410,6 +410,9 @@ async def lifespan(app):
 server = ServerBuilder(lg, "myapi").with_lifespan(lifespan).build()
 ```
 
+A lifespan yields nothing, or a mapping, which becomes `request.state`. Any other value fails the
+startup.
+
 #### Request/Response Callbacks
 
 Run callbacks on every request:
@@ -484,12 +487,12 @@ or other values injected by your middleware.
 #### Error Handling
 
 A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
-failure as its cause. An exception or sent callback that fails after the app failed leaves the
-app's error to propagate, with its failure added as a note, and the others still run. Startup and
-shutdown callbacks combine with `with_lifespan()`: startup callbacks run inside the lifespan
-(`after_lifespan=False`: before it), shutdown callbacks after it, even when a startup callback
-inside it failed. One registered with `after_lifespan=False` that fails ends the startup before
-the lifespan enters: no shutdown callback runs.
+failure as its cause. An exception or sent callback that fails after the app failed, or a shutdown
+callback after the startup failed, leaves the first error to propagate, with its failure added as a
+note, and the others still run. Startup and shutdown callbacks combine with `with_lifespan()`:
+startup callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks
+after it, even when a startup callback inside it failed. One registered with `after_lifespan=False`
+that fails ends the startup before the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 
@@ -619,7 +622,7 @@ Access via `.uvicorn`:
 ```python
 server = (
     ServerBuilder(lg, "myapi")
-    .uvicorn.with_workers(1)  # required in a subprocess or as a service
+    .uvicorn.with_workers(1)  # must be 1
     .with_log_level("info")
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
@@ -635,8 +638,7 @@ server = (
 )
 ```
 
-Subprocess mode and `build_service()` require `workers=1`: uvicorn runs multiple workers only from
-an import string, and is passed the built app there. Other values make `start_subprocess()` or
+`workers` must be 1: a server runs one uvicorn. Other values make `start()`, `start_subprocess()` or
 `build_service()` raise `ConfigError` before anything starts.
 
 ## Server
@@ -649,7 +651,7 @@ server = ServerBuilder(lg, "myapi").build()
 # Properties
 server.name  # Server name
 server.config  # ApiConfig
-server.app  # FastAPI instance (built on first access)
+server.app  # An app to test against, built on first access; each start serves its own
 server.is_subprocess_mode  # True if IPC is configured
 server.inbox  # A runtime Inbox: requests by key, answered from any thread (subprocess mode)
 server.port  # Port served on; in subprocess mode, the current run's (its first socket's)
@@ -662,6 +664,13 @@ server.start()  # Blocking; subprocess mode: until it ends for good, raising its
 server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
 server.stop()  # Stop subprocess
 ```
+
+`start()` in the caller's process raises `StartError` if the server does not come up: its port is
+taken, say, or a startup callback fails. Its cause is the error behind it: the bind's `OSError`, or
+what the app's startup raised. "server started" is logged once it listens, with the port it bound.
+It can run on a thread, but `stop()` does not end it there, and nothing starts it again after a
+failure: for a server beside a program's other work, use
+[`build_service()`](#the-server-as-a-service).
 
 ### Subprocess Shutdown
 
@@ -991,7 +1000,7 @@ Uvicorn server settings:
 from appinfra.app.fastapi import UvicornConfig
 
 config = UvicornConfig(
-    workers=4,  # Worker processes
+    workers=1,  # Worker processes; must be 1
     timeout_keep_alive=5,  # Keep-alive timeout
     timeout_graceful_shutdown=2,  # Seconds open requests have at shutdown; None = no limit
     limit_concurrency=None,  # Max concurrent connections

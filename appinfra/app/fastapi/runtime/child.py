@@ -20,7 +20,7 @@ from ....runtime import (
 )
 from ....service import RestartPolicy, Service
 from ..config.api import ApiConfig
-from ..errors import ConfigError
+from ..errors import ConfigError, StartError
 from .app import Child, Step, build_app, check_telemetry
 from .ipc import IPCChannel
 from .logging import add_uvicorn_handlers, setup_subprocess_logging
@@ -78,7 +78,7 @@ class Uvicorn(Service):
         self._lg = this_task().lg
 
     def run(self) -> None:
-        """Serve until stopped; RuntimeError if uvicorn exits or did not start,
+        """Serve until stopped; StartError if uvicorn does not start,
         StartTimeoutError if it is not serving within start_timeout."""
         from .watched_server import WatchedServer
 
@@ -89,16 +89,9 @@ class Uvicorn(Service):
         )
         try:
             server.run()
-        except KeyboardInterrupt:
-            # uvicorn shuts down on SIGINT, then raises it again: an interrupt
-            # asked the server to end, it did not crash
-            return
-        except SystemExit as e:  # uvicorn's exit on a failed startup, a bind say
-            raise RuntimeError(
-                f"{self._name}: uvicorn exited with status {e.code}"
-            ) from None
-        if not server.started and not self.stopping.is_set():
-            raise RuntimeError(f"{self._name}: uvicorn did not start")
+        except SystemExit as e:  # it would end the program waiting for the run
+            error = RuntimeError if server.started else StartError
+            raise error(f"{self._name}: exited with status {e.code}") from e
 
     def _uvicorn_config(self) -> Any:
         """The uvicorn.Config of a run, its app built here."""
@@ -168,17 +161,19 @@ def _restart_policy(config: ApiConfig) -> RestartPolicy | None:
 
 
 def check_config(config: ApiConfig) -> None:
-    """Raise ConfigError for a config a service cannot run: a port outside
-    0-65535, no host, more than one worker (uvicorn takes an app object only
-    with one), a telemetry the installed FastAPI cannot take, or a
-    start_timeout of 0 or less."""
+    """Raise ConfigError for a config a server cannot run: a port outside
+    0-65535, no host, workers other than 1, a telemetry the installed FastAPI
+    cannot take, or a start_timeout of 0 or less."""
     check_telemetry(config)
     if config.port < 0 or config.port > 65535:
         raise ConfigError(f"Invalid port: {config.port}")
     if not config.host:
         raise ConfigError("Host is required")
     if config.uvicorn.workers != 1:
-        raise ConfigError("uvicorn workers must be 1 in subprocess mode or a service")
+        raise ConfigError(
+            f"uvicorn workers must be 1, not {config.uvicorn.workers}: "
+            "a server runs one uvicorn"
+        )
     if not config.start_timeout > 0:  # NaN too
         raise ConfigError(
             f"start_timeout must be more than 0, not {config.start_timeout}"

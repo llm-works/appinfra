@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
@@ -264,16 +264,49 @@ class TestSubprocessMode:
 
 class TestLifespan:
     @pytest.mark.asyncio
-    async def test_a_lifespan_alone_is_given_to_fastapi_as_is(self):
+    @pytest.mark.parametrize("callbacks", [0, 1])
+    async def test_what_a_lifespan_yields_is_passed_on(self, callbacks: int):
+        """It becomes request.state, with callbacks around the lifespan or not."""
+
         @asynccontextmanager
         async def lifespan(app: Any):
-            yield
+            yield {"db": "conn"}
 
         builder = _builder().with_lifespan(lifespan)
-        with patch("appinfra.app.fastapi.runtime.app.FastAPI") as fastapi:
-            _built(builder)
+        for _ in range(callbacks):
+            builder.with_on_startup(AsyncMock())
+        app = _built(builder)
 
-        assert fastapi.call_args.kwargs["lifespan"] is lifespan
+        async with app.router.lifespan_context(app) as state:
+            assert state == {"db": "conn"}
+
+    @pytest.mark.asyncio
+    async def test_a_lifespan_that_yields_no_mapping_fails_the_startup(self):
+        """An empty value too, which FastAPI takes for nothing."""
+
+        @asynccontextmanager
+        async def lifespan(app: Any):
+            yield []
+
+        app = _built(_builder().with_lifespan(lifespan))
+
+        with pytest.raises(TypeError, match="a mapping or nothing, not list"):
+            async with app.router.lifespan_context(app):
+                pass
+
+    @pytest.mark.asyncio
+    async def test_a_routers_own_hooks_run_once(self):
+        """FastAPI runs them twice in an app without a lifespan of its own."""
+        ran: list[str] = []
+        router = APIRouter(
+            on_startup=[lambda: ran.append("up")],
+            on_shutdown=[lambda: ran.append("down")],
+        )
+        app = _built(_builder().routes.with_router(router).done())
+
+        async with app.router.lifespan_context(app):
+            assert ran == ["up"]
+        assert ran == ["up", "down"]
 
     @pytest.mark.asyncio
     async def test_the_callbacks_run_around_the_lifespan_in_order(self):
@@ -308,6 +341,7 @@ class TestLifespan:
 
     @pytest.mark.asyncio
     async def test_a_failed_startup_names_its_callback_and_still_shuts_down(self):
+        """With every shutdown callback, one that fails too noted on its error."""
         down: list[bool] = []
 
         async def fails(app: Any) -> None:
@@ -316,14 +350,15 @@ class TestLifespan:
         async def shutdown(app: Any) -> None:
             down.append(True)
 
-        builder = (
-            _builder().with_on_startup(fails, name="db").with_on_shutdown(shutdown)
-        )
+        builder = _builder().with_on_startup(fails, name="db")
+        builder.with_on_shutdown(fails, name="close").with_on_shutdown(shutdown)
         app = _built(builder)
 
-        with pytest.raises(CallbackError, match="Startup callback 'db' failed"):
+        with pytest.raises(CallbackError, match="Startup callback 'db'") as raised:
             async with app.router.lifespan_context(app):
                 pass
+        note = "Shutdown callback 'close' failed: OSError('no db')"
+        assert raised.value.__notes__ == [note]
         assert down == [True]
 
     @pytest.mark.asyncio

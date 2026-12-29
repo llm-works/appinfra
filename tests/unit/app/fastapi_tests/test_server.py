@@ -5,7 +5,7 @@
 
 import asyncio
 import logging
-import sys
+from typing import Any
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
@@ -25,6 +25,8 @@ from appinfra.runtime import (
     TaskState,
 )
 from appinfra.service import NotReadyError
+
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
 
 
 def _not_ready_by(cause: BaseException) -> NotReadyError:
@@ -63,15 +65,6 @@ class TestServer:
         assert server.name == "test-server"
         assert server.config is config
         assert server.inbox is None
-
-    def test_the_port_0_error_names_in_process_mode(self, mock_dependencies, mock_lg):
-        """The refusal says in-process mode never reports the port the OS picked."""
-        from appinfra.app.fastapi.runtime.server import Server
-
-        server = Server(mock_lg, name="test", config=ApiConfig(port=0), steps=[])
-
-        with pytest.raises(RuntimeError, match="in-process"):
-            server.is_own_address("localhost", 8123)
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without an inbox."""
@@ -707,28 +700,27 @@ def _configure_as_a_service(config: ApiConfig) -> None:
     service._uvicorn_config()
 
 
-def _configure_in_start(config: ApiConfig) -> None:
-    """Configure uvicorn as start() does in the calling thread."""
+def _start_direct(run: Any, config: ApiConfig, steps: list[Step]) -> None:
+    """start() in the calling thread, *run* in place of uvicorn's Server.run()."""
     from appinfra.app.fastapi.runtime.server import Server
 
-    with patch("uvicorn.run", uvicorn.Config):
-        Server(MagicMock(), "test", config, []).start()
+    with patch("uvicorn.Server.run", run):
+        Server(MagicMock(), "test", config, steps).start()
+
+
+def _serve(server: uvicorn.Server, sockets: Any = None) -> None:
+    """uvicorn's run of a server that came up, and ended."""
+    server.started = True
+
+
+def _configure_in_start(config: ApiConfig) -> None:
+    """Configure uvicorn as start() does in the calling thread."""
+    _start_direct(_serve, config, [])
 
 
 @pytest.mark.parametrize("configure", [_configure_as_a_service, _configure_in_start])
 class TestInProcessLogging:
     """uvicorn in the program's own process, whose logging is set up already."""
-
-    @pytest.fixture(autouse=True)
-    def uvicorn_loggers(self):
-        """uvicorn's loggers with no handlers yet; put back after the test."""
-        loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
-        before = [(lg.handlers, lg.propagate) for lg in loggers]
-        for lg in loggers:
-            lg.handlers, lg.propagate = [], True
-        yield
-        for lg, (handlers, propagate) in zip(loggers, before, strict=True):
-            lg.handlers, lg.propagate = handlers, propagate
 
     def test_the_programs_handlers_stay_open(self, configure):
         handler = logging.StreamHandler()
@@ -811,41 +803,62 @@ class TestServerStart:
             mock_run.assert_called_once()
 
     def test_run_direct(self, runtime_deps):
-        """Test _run_direct runs uvicorn."""
-        from appinfra.app.fastapi.runtime.server import Server
+        """uvicorn serves the app its steps make, where it is configured to."""
+        config, steps = ApiConfig(host="127.0.0.1", port=9000), [Step("add_api_route")]
+        served = []
 
-        steps = [Step("add_api_route")]
-        server = Server(
-            MagicMock(),
-            name="test",
-            config=ApiConfig(host="127.0.0.1", port=9000),
-            steps=steps,
-        )
+        def run(server: uvicorn.Server, sockets: Any) -> None:
+            _serve(server)
+            served.append((server.config.app, server.config.host, server.config.port))
 
-        # uvicorn is lazily imported, so mock it in sys.modules
-        mock_uvicorn = MagicMock()
+        with patch("appinfra.app.fastapi.runtime.server.build_app") as build:
+            _start_direct(run, config, steps)
+
+        build.assert_called_once_with(config, steps)
+        assert served == [(build.return_value, "127.0.0.1", 9000)]
+
+    def test_an_interrupt_ends_start(self, runtime_deps):
+        def run(server: uvicorn.Server, sockets: Any) -> None:
+            _serve(server)
+            raise KeyboardInterrupt
+
+        _start_direct(run, ApiConfig(), [])
+
+    def test_start_checks_the_config_in_direct_mode(self, runtime_deps):
+        with pytest.raises(ConfigError, match="port"):
+            _start_direct(_serve, ApiConfig(port=70000), [])
+
+
+class TestServiceRun:
+    @pytest.mark.parametrize(
+        ("started", "error"), [(True, RuntimeError), (False, StartError)]
+    )
+    def test_an_exit_fails_the_run(self, started: bool, error: type[Exception]):
+        """Raised as it is, it would end the program waiting for the service."""
+        from appinfra.app.fastapi.runtime.child import Uvicorn
+
+        def run(server: uvicorn.Server, sockets: Any) -> None:
+            server.started = started
+            raise SystemExit(4)
+
+        service = Uvicorn("test", [], ApiConfig(), None, ())
+        service._lg = service.stopping = MagicMock()
+
         with (
-            patch.dict(sys.modules, {"uvicorn": mock_uvicorn}),
-            patch("appinfra.app.fastapi.runtime.server.build_app") as build,
+            patch("uvicorn.Server.run", run),
+            pytest.raises(error, match="test: exited with status 4") as raised,
         ):
-            server._run_direct()
+            service.run()
 
-            # Its steps, then the startup callback logging that it listens
-            built = build.call_args.args[1]
-            assert built[:1] == steps
-            assert [s.call for s in built[1:]] == ["startup"]
-            mock_uvicorn.run.assert_called_once()
-            call_args = mock_uvicorn.run.call_args
-            assert call_args[0][0] is build.return_value
-            assert call_args[1]["host"] == "127.0.0.1"
-            assert call_args[1]["port"] == 9000
+        assert type(raised.value) is error
+        assert isinstance(raised.value.__cause__, SystemExit)
 
 
 class TestCheckConfig:
     """The configuration is checked in the parent, before a run starts."""
 
     def test_rejects_multiple_workers(self):
-        """workers != 1 is refused: the subprocess passes uvicorn an app object."""
+        """workers != 1 is refused: a server runs one uvicorn."""
         from appinfra.app.fastapi.config.uvicorn import UvicornConfig
         from appinfra.app.fastapi.runtime.child import check_config
 

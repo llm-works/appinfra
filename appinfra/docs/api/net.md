@@ -206,8 +206,7 @@ pass `dual_stack=True`. asyncio, and so uvicorn, binds `::` IPv6-only. A connect
 The FastAPI `Server` applies it to each address and port its run bound, as its sockets report them
 (on port 0, a host that resolves to several addresses gets a port for each):
 `server.is_own_address(host, port)`. With port 0 configured, it raises `RuntimeError` while no
-run has reported the port the OS picked: before a run serves, between a crash and its restart, and
-always in in-process mode (`start()` without IPC), where `is_own_address` does not support port 0.
+run has reported the port the OS picked: before a run serves, and between a crash and its restart.
 Both block on name resolution; in a coroutine, `Server.is_own_address` is refused (use
 `asyncio.to_thread`). A host that does not resolve reaches nothing.
 
