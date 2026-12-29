@@ -39,6 +39,7 @@ if not _fastapi_available():
 
 from appinfra.app.fastapi.errors import StartError  # noqa: E402  # after the skip
 from tests.helpers.runtime import local_config
+from tests.helpers.server import pids_of
 
 NAME = "test-server-runtime"
 # Seconds a child process may take to start or end; reached only on a failure
@@ -100,10 +101,9 @@ def _wait_ready(server: Any) -> None:
 
 def _crash_and_wait(server: Any) -> None:
     """Kill the server's child; return once the server sees its run ended."""
-    process = server.process
-    assert process is not None
+    [process] = server.processes
     crash(process)
-    assert wait_until(lambda: server.process is None, DUE), "the crash went unseen"
+    assert wait_until(lambda: not server.processes, DUE), "the crash went unseen"
 
 
 class TestSupervision:
@@ -112,15 +112,12 @@ class TestSupervision:
         server = _build_server(rt, restart_delay=0.1).build()
         server.start_subprocess()
         try:
-            first = server.pid
-            process = server.process
-            assert process is not None
+            first = pids_of(server)
+            [process] = server.processes
 
             crash(process)
 
-            assert wait_until(
-                lambda: server.pid not in (None, first) and server.port != 0, DUE
-            )
+            assert wait_until(lambda: pids_of(server) - first and server.port != 0, DUE)
             _wait_ready(server)
         finally:
             server.stop(timeout=5.0)
@@ -145,7 +142,7 @@ class TestSupervision:
         server = _build_server(rt, restart_delay=60.0).build()
         server.start_subprocess()
         try:
-            first = server.pid
+            first = pids_of(server)
             _crash_and_wait(server)
 
             with pytest.raises(RuntimeError, match="already running"):
@@ -153,7 +150,7 @@ class TestSupervision:
 
             server.stop(timeout=5.0)  # ends the delay
             server.start_subprocess()
-            assert server.pid not in (None, first)
+            assert pids_of(server) - first
         finally:
             server.stop(timeout=5.0)
 
@@ -163,12 +160,11 @@ class TestSupervision:
         server = _build_server(rt).build()
         server.start_subprocess()
         try:
-            process = server.process
-            assert process is not None and server.pid is not None
+            [process] = server.processes
 
-            os.kill(server.pid, signal.SIGINT)
+            os.kill(process.detail().pid, signal.SIGINT)
 
-            assert wait_until(lambda: server.process is None, DUE)
+            assert wait_until(lambda: not server.processes, DUE)
             assert process.detail().exitcode == 0
             # Private: the follower, which ends just after the run's end is seen
             follower = server._follower
@@ -188,8 +184,7 @@ class TestStop:
             _build_server(rt).with_on_shutdown(_never_shuts_down, name="hang").build()
         )
         server.start_subprocess()
-        process = server.process
-        assert process is not None
+        [process] = server.processes
         _wait_ready(server)
 
         server.stop(timeout=0.2)
@@ -205,8 +200,7 @@ class TestStop:
         try:
             server = _build_server(rt).build()
             server.start_subprocess()
-            process = server.process
-            assert process is not None
+            [process] = server.processes
 
             server.stop(timeout=DUE)
 
@@ -222,7 +216,7 @@ class TestStop:
         server = _build_server(rt, restart_delay=30.0).build()
         starter = threading.Thread(target=server.start, daemon=True)
         starter.start()
-        assert wait_until(lambda: server.process is not None and server.port != 0, DUE)
+        assert wait_until(lambda: server.processes and server.port != 0, DUE)
         # Its port is reported before it is ready: a crash then fails the start
         assert wait_until(lambda: server._follower is not None, DUE)  # Private
         _crash_and_wait(server)
@@ -240,7 +234,7 @@ class TestStop:
 
         assert starter.cancel().join(DUE), "start() still blocks"
         assert not server.is_running
-        assert server.process is None
+        assert server.processes == []
 
     def test_a_stop_as_the_blocking_start_hands_off_ends_it_cleanly(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -259,7 +253,7 @@ class TestStop:
         server.start()  # returns: the timeout of the suite is the failure path
 
         assert not server.is_running
-        assert server.process is None
+        assert server.processes == []
 
     def test_a_stop_during_start_leaves_no_child(
         self, rt: Runtime, monkeypatch: pytest.MonkeyPatch
@@ -286,7 +280,7 @@ class TestStop:
 
         assert not stopper.is_alive(), "stop() still blocks"
         assert not server.is_running
-        assert server.process is None
+        assert server.processes == []
 
     def test_a_stop_during_the_childs_startup_fails_the_start(
         self, rt: Runtime
@@ -337,7 +331,7 @@ class TestFailedStart:
         name = f"uvicorn-{NAME}"
         assert name in str(raised.value)
         assert not server.is_running
-        assert server.process is None
+        assert server.processes == []
         tasks = rt._tree._tasks.values()
         live = [t for t in tasks if t.name == name and not t.ended]
         assert live == []  # Private: a run of it still in the runtime

@@ -377,6 +377,7 @@ task = services.wait_ready("api", 10.0)  # the run that is ready, through restar
 services.current("api", timeout=1.0)  # the run holding the name, once one does
 services.current("api", after=task, timeout=1.0)  # the run after that one
 services.remove("api")  # ended for good: not restarted
+services.tasks  # the runs still running, of all the services and those nested in them
 ```
 
 The task `spawn()` returns is the first run's: its `wait_ready()` raises once that run ends.

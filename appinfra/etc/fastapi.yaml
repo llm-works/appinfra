@@ -34,7 +34,7 @@ api:
 # ================
 # Configuration passed to uvicorn ASGI server
 uvicorn:
-  workers: 1                   # Worker processes (must be 1)
+  workers: 1                   # uvicorn workers on the port; 2 or more run in processes
   log_level: "warning"         # Uvicorn log level: debug, info, warning, error, critical
   access_log: false            # Enable HTTP access logging (increases verbosity)
   timeout_keep_alive: 5        # Keep-alive timeout in seconds

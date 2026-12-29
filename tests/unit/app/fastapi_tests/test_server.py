@@ -546,24 +546,21 @@ class TestServerRun:
         server._run, server._starts = MagicMock(id=7), 1  # Private
         return server
 
-    def test_process_is_the_current_runs(self, server):
-        assert server.process is server._run.process
+    def test_its_one_process_is_the_current_runs(self, server):
+        assert server.processes == [server._run.process]
 
     @pytest.mark.parametrize("run", [None, MagicMock(**{"alive.return_value": False})])
     def test_no_live_run_no_process(self, server, run):
         """Between a crash and its restart, or before the first: no subprocess."""
         server._run = run
 
-        assert server.process is None
-        assert server.pid is None
+        assert server.processes == []
         assert server.is_running is False
 
     @pytest.mark.parametrize("alive", [True, False])
-    def test_pid_and_is_running_read_the_current_detail(self, server, alive):
-        detail = server._run.process.detail.return_value
-        detail.pid, detail.alive = 4321, alive
+    def test_is_running_reads_the_current_detail(self, server, alive):
+        server._run.process.detail.return_value.alive = alive
 
-        assert server.pid == 4321
         assert server.is_running is alive
 
     @pytest.mark.parametrize(
@@ -857,13 +854,13 @@ class TestServiceRun:
 class TestCheckConfig:
     """The configuration is checked in the parent, before a run starts."""
 
-    def test_rejects_multiple_workers(self):
-        """workers != 1 is refused: a server runs one uvicorn."""
+    @pytest.mark.parametrize("workers", [0, -1, True, 1.5, "4"])
+    def test_rejects_workers_that_are_no_count(self, workers: Any):
         from appinfra.app.fastapi.config.uvicorn import UvicornConfig
         from appinfra.app.fastapi.runtime.child import check_config
 
         with pytest.raises(ConfigError, match="workers"):
-            check_config(ApiConfig(uvicorn=UvicornConfig(workers=4)))
+            check_config(ApiConfig(uvicorn=UvicornConfig(workers=workers)))
 
     @pytest.mark.parametrize("port", [-1, 65536])
     def test_rejects_a_port_out_of_range(self, port: int):

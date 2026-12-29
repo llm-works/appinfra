@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 from dataclasses import replace
 
-from ....runtime import Inbox, Lazy, Runtime
+from ....runtime import Inbox, Lazy, Runtime, Target
 from ....runtime.chan.inbox import KeyOf
 from ..config.api import ApiConfig
 from ..config.ipc import IPCConfig
@@ -29,6 +29,7 @@ from ..ratelimit.middleware import RateLimitMiddleware
 from ..runtime.app import RATE_LIMIT, SentResponse, Step
 from ..runtime.child import Uvicorn, check_config
 from ..runtime.server import Server
+from ..runtime.workers import Workers
 from .route import RouteConfigurer
 from .subprocess import SubprocessConfigurer
 from .uvicorn import UvicornConfigurer
@@ -69,6 +70,8 @@ class ServerBuilder:
         self._reply_key: KeyOf | None = None
         # The Runtime the server's subprocess runs on; None: one of its own
         self._runtime: Runtime | None = None
+        # Where several workers run; set by uvicorn.with_workers()
+        self._workers_target = Target.ISOLATED
         # The calls the app is built by, replayed where it runs
         self._steps: list[Step] = []
 
@@ -271,8 +274,8 @@ class ServerBuilder:
         """Build the Server; the builder's later calls do not reach it.
 
         Raises:
-            ConfigError: If a reply key is set without IPC, or an IPC limit is
-                not a positive number.
+            ConfigError: If a reply key is set without IPC, worker threads with
+                it, or an IPC limit is not a positive number.
         """
         config = self._build_config()
         return Server(
@@ -282,14 +285,16 @@ class ServerBuilder:
             steps=list(self._steps),
             inbox=self._build_inbox(config),
             runtime=self._runtime,
+            workers_target=self._workers_target,
         )
 
-    def build_service(self, *, depends_on: tuple[str, ...] = ()) -> Uvicorn:
+    def build_service(self, *, depends_on: tuple[str, ...] = ()) -> Uvicorn | Workers:
         """Build the server as a service, for an App's runtime().with_service()
         or a Services: on a thread of this process, or with IPC in a subprocess,
-        its requests taken by the service's inbox. Each call makes a new inbox:
-        with IPC, not for a function given to with_service(), which is called
-        again for each restart. *depends_on* names the services its routes need.
+        its requests taken by the service's inbox; of several workers, one that
+        runs them. Each call makes a new inbox: with IPC, not for a function
+        given to with_service(), which is called again for each restart.
+        *depends_on* names the services its routes need.
 
         Raises:
             ConfigError: As build() does, for a config it cannot serve by, or
@@ -300,7 +305,10 @@ class ServerBuilder:
         config = self._build_config()
         check_config(config)
         inbox = self._build_inbox(config)
-        return Uvicorn(self._name, list(self._steps), config, inbox, depends_on)
+        server = (self._name, list(self._steps), config, inbox, depends_on)
+        if config.uvicorn.workers > 1:
+            return Workers(*server, self._workers_target)
+        return Uvicorn(*server)
 
     def _build_inbox(self, config: ApiConfig) -> Inbox | None:
         """The inbox of the server's requests, with the limits of *config*;
@@ -309,6 +317,8 @@ class ServerBuilder:
             if self._reply_key is not None:
                 raise ConfigError("with_reply_key() needs with_ipc()")
             return None
+        if config.uvicorn.workers != 1 and self._workers_target is Target.LOCAL:
+            raise ConfigError("workers with IPC run in processes of their own")
         config.ipc = config.ipc or IPCConfig()
         try:
             return Inbox(config.ipc.inbox_config(), self._reply_key)

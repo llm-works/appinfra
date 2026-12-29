@@ -66,6 +66,7 @@ Advanced topics and utilities:
 ### 7. FastAPI → [07_fastapi/](07_fastapi/)
 HTTP server framework with FastAPI:
 - `fastapi_server.py` - Direct, subprocess, and CLI modes
+- `fastapi_workers.py` - Several uvicorn workers: processes, threads, or handing work to the program
 
 ### 8. Decorators → [08_decorators/](08_decorators/)
 Decorator-based tool definitions:

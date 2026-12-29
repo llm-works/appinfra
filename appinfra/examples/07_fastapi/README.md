@@ -26,6 +26,25 @@ Demonstrates two modes of the FastAPI server framework.
 - `Server.start()` - Direct mode (blocking)
 - `Server.start_subprocess()` - Subprocess mode (non-blocking)
 
+### fastapi_workers.py
+Runs four uvicorn workers on one port, sends them requests and prints who answered.
+
+**What you'll learn:**
+- Workers in processes, for routes that compute
+- Workers on threads, for routes that share the program's objects
+- Workers that hand the heavy work to the main process, through one inbox
+
+**Run:**
+```bash
+~/.venv/bin/python examples/07_fastapi/fastapi_workers.py processes
+~/.venv/bin/python examples/07_fastapi/fastapi_workers.py threads
+~/.venv/bin/python examples/07_fastapi/fastapi_workers.py inbox
+```
+
+**Key concepts:**
+- `.uvicorn.with_workers(4)` - Each worker in a process of its own
+- `.uvicorn.with_workers(4, target=Target.LOCAL)` - Each on a thread of the program
+
 ---
 
 ## Server Modes

@@ -162,6 +162,12 @@ class Services(Task):
         after_id = None if after is None else after.id
         return self._ask(name, lambda r: Current(name, after_id, r), timeout, stop)
 
+    @property
+    def tasks(self) -> tuple[ServiceTask, ...]:
+        """The services' runs still running, in spawn order; also those of a
+        Services started in one of them."""
+        return tuple(t for t in self._services.tasks if isinstance(t, ServiceTask))
+
     def wait_ready(
         self, name: str, timeout: float | None = None, *, stop: StopSignal | None = None
     ) -> ServiceTask:

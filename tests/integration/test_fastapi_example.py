@@ -18,6 +18,7 @@ import requests
 
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.server import pids_of
 
 
 def _fastapi_available() -> bool:
@@ -70,10 +71,10 @@ def test_the_example_answers_across_a_restart(example: ModuleType) -> None:
         url = f"http://127.0.0.1:{server.port}"
         assert requests.get(f"{url}/work/hi", timeout=DUE).json() == {"result": "HI"}
 
-        crashed = server.pid
-        crash(server.process)
+        crashed = pids_of(server)
+        crash(server.processes[0])
         # The new run's port reads 0 until it has bound
-        assert _until(lambda: server.pid not in (None, crashed) and server.port)
+        assert _until(lambda: pids_of(server) - crashed and server.port)
         url = f"http://127.0.0.1:{server.port}"
         wait_ready(f"{url}/health", deadline_secs=DUE)
 

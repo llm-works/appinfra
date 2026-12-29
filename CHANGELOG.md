@@ -54,6 +54,10 @@ For API stability guarantees and deprecation policy, see
   slow one leaves unread. `Factory.inbox()` reads its limits from a runtime section.
 - `ServerBuilder.build_service()`: a FastAPI server as a service, for an App's
   `runtime().with_service()` or a `Services`, on a thread or, with IPC, in a subprocess.
+- A FastAPI server runs the `workers` configured, on one port: `.uvicorn.with_workers(4)` in
+  processes, `target=Target.LOCAL` on threads. Each is restarted on its own while the others serve.
+  Before, more than one was ignored, or refused in subprocess mode.
+- `Services.tasks`: the services' runs still running.
 - `IPCConfig.max_unread` (`with_max_unread()`, 16 MB): the bytes of one answer a FastAPI client may
   leave unread before its request is ended; `None` for no limit.
 - `IPCStreamingResponse` (in `appinfra.app.fastapi`): a `StreamingResponse` for an `ipc.stream()`
@@ -214,7 +218,7 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** the FastAPI server's subprocess is a process task of an `appinfra.runtime.Runtime`
   (its own, or `.subprocess.with_runtime()`'s); `UvicornService` is removed. `start_subprocess()`
   returns `None` and raises `StartError` if the run does not serve (`StartTimeoutError`, also a
-  `TimeoutError`, if not in time); `server.process`, `pid` and `is_running` give the current run.
+  `TimeoutError`, if not in time); `server.processes` and `is_running` give what runs now.
 - **Breaking:** the FastAPI server's IPC runs on a runtime `Inbox`: `server.inbox` yields each
   `(key, request)`, answered with `inbox.reply(key, value)` (`final=False` to stream) or
   `inbox.fail(key, error)` from any thread or event loop, never waiting for a client,

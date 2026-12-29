@@ -18,6 +18,7 @@ from appinfra.log import Logger
 from appinfra.runtime import Inbox, Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.server import pids_of
 from tests.helpers.wait import wait_until
 
 
@@ -283,14 +284,10 @@ class TestRuns:
         server = _start(rt, restart_delay=0.1)
         serving = _Serving(server.inbox, _echo)
         try:
-            first = server.pid
-            process = server.process
-            assert process is not None
-            crash(process)
+            first = pids_of(server)
+            crash(server.processes[0])
             # A restart is a new child, its port known once it serves
-            assert wait_until(
-                lambda: server.pid not in (None, first) and server.port != 0, DUE
-            )
+            assert wait_until(lambda: pids_of(server) - first and server.port != 0, DUE)
             wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
             assert _get(server, "/echo/again").json() == {"result": "processed:again"}
         finally:
@@ -418,15 +415,11 @@ class TestInbox:
             asker.start()
         try:
             lost = [inbox.recv(timeout=DUE)[0] for _ in asking]
-            first = server.pid
-            process = server.process
-            assert process is not None
-            crash(process)
+            first = pids_of(server)
+            crash(server.processes[0])
             assert wait_until(lambda: inbox.pending_count == 0, DUE)
             assert not any(inbox.reply(key, "late") for key in lost)
-            assert wait_until(
-                lambda: server.pid not in (None, first) and server.port != 0, DUE
-            )
+            assert wait_until(lambda: pids_of(server) - first and server.port != 0, DUE)
             wait_ready(f"http://127.0.0.1:{server.port}/ping", deadline_secs=DUE)
             serving = threading.Thread(target=_answer_one, args=(inbox,))
             serving.start()

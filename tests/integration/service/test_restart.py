@@ -94,6 +94,7 @@ def test_a_run_that_dies_runs_again_under_its_name(
     go.send("die")
     second = services.current("api", after=first, timeout=DUE)
     assert second is not None and second is not first
+    assert services.tasks == (second,)
     assert steps.recv(timeout=DUE) not in (pid, os.getpid())
     go.send("ready")
     assert services.wait_ready("api", DUE) is second
