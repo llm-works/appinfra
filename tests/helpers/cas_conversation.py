@@ -119,6 +119,9 @@ class Recorder:
     message ids are hashed only for messages not seen before, and only new messages are
     stored. ``Vector.assign`` turns the list into a version that shares every unchanged
     chunk with the last one.
+
+    A committed message must not be changed in place: its old content would be stored
+    again. Replace it with a new dict, as compaction does.
     """
 
     def __init__(self, repo: Repo, ref: str, vector: Vector | None = None) -> None:
