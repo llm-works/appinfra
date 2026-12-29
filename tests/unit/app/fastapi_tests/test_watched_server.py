@@ -96,8 +96,8 @@ async def _exiting(server: BoundServer, sockets: Any = None) -> None:
 
 async def _exiting_on_an_error(server: BoundServer, sockets: Any = None) -> None:
     try:
-        raise LookupError("in a signal handler")
-    except LookupError:
+        raise OSError("in a signal handler")
+    except OSError:
         raise SystemExit(7)
 
 
@@ -109,7 +109,7 @@ async def test_the_programs_exit_in_uvicorns_startup_passes_through(
     """From a signal handler, say; not taken for a failed bind because of an
     error the program handles meanwhile."""
     server = BoundServer(_config(), AsyncMock())
-    server.lifespan = MagicMock(startup_failed=False)
+    server.lifespan = MagicMock(startup_failed=False, shutdown_event=asyncio.Event())
 
     with (
         patch.object(uvicorn.Server, "startup", new=startup),

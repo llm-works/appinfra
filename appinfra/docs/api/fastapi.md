@@ -487,12 +487,12 @@ or other values injected by your middleware.
 #### Error Handling
 
 A callback that fails raises `CallbackError`, a `RuntimeError` naming the callback, with the
-failure as its cause. An exception or sent callback that fails after the app failed leaves the
-app's error to propagate, with its failure added as a note, and the others still run. Startup and
-shutdown callbacks combine with `with_lifespan()`: startup callbacks run inside the lifespan
-(`after_lifespan=False`: before it), shutdown callbacks after it, even when a startup callback
-inside it failed. One registered with `after_lifespan=False` that fails ends the startup before
-the lifespan enters: no shutdown callback runs.
+failure as its cause. An exception or sent callback that fails after the app failed, or a shutdown
+callback after the startup failed, leaves the first error to propagate, with its failure added as a
+note, and the others still run. Startup and shutdown callbacks combine with `with_lifespan()`:
+startup callbacks run inside the lifespan (`after_lifespan=False`: before it), shutdown callbacks
+after it, even when a startup callback inside it failed. One registered with `after_lifespan=False`
+that fails ends the startup before the lifespan enters: no shutdown callback runs.
 
 ### Logger Access in Subprocess Mode
 

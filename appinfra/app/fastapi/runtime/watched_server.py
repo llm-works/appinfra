@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import logging
 import socket
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -81,7 +80,6 @@ class BoundServer(uvicorn.Server):
 
     async def _start(self, sockets: list[socket.socket] | None) -> None:
         """Run uvicorn's own startup."""
-        handled = sys.exception()  # by the program, as it calls start()
         app = self.config.loaded_app
         errors: list[BaseException] = []  # the app's: uvicorn only logs them
         self.config.loaded_app = _noting(app, errors)
@@ -89,9 +87,10 @@ class BoundServer(uvicorn.Server):
             await super().startup(sockets=sockets)
         except SystemExit as e:
             if not self.lifespan.startup_failed:
-                cause = e.__context__  # uvicorn exits in handling the bind's error
-                if cause is handled or not isinstance(cause, OSError):
+                # After a failed bind, uvicorn shuts the app down before it exits
+                if not self.lifespan.shutdown_event.is_set():
                     raise  # the program's own exit, from a signal handler say
+                cause = e.__context__  # uvicorn exits in handling the bind's error
                 raise self._not_started(repr(cause)) from cause
         finally:
             self.config.loaded_app = app

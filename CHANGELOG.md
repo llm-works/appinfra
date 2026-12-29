@@ -347,6 +347,8 @@ For API stability guarantees and deprecation policy, see
 - A FastAPI server runs the startup and shutdown hooks of a router given to `with_router()` once,
   not twice where no callback or lifespan was registered, and what a lifespan yields reaches
   `request.state` with callbacks registered too.
+- A FastAPI shutdown callback that fails after a failed startup no longer hides the startup's error
+  or keeps the other shutdown callbacks from running: its failure is a note on that error.
 - `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
   the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an

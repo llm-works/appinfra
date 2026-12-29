@@ -20,7 +20,7 @@ from ....runtime import (
 )
 from ....service import RestartPolicy, Service
 from ..config.api import ApiConfig
-from ..errors import ConfigError
+from ..errors import ConfigError, StartError
 from .app import Child, Step, build_app, check_telemetry
 from .ipc import IPCChannel
 from .logging import add_uvicorn_handlers, setup_subprocess_logging
@@ -90,9 +90,8 @@ class Uvicorn(Service):
         try:
             server.run()
         except SystemExit as e:  # it would end the program waiting for the run
-            raise RuntimeError(
-                f"{self._name}: uvicorn exited with status {e.code}"
-            ) from None
+            error = RuntimeError if server.started else StartError
+            raise error(f"{self._name}: exited with status {e.code}") from e
 
     def _uvicorn_config(self) -> Any:
         """The uvicorn.Config of a run, its app built here."""

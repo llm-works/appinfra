@@ -83,8 +83,11 @@ def test_a_missing_certificate_raises_start_error() -> None:
 
 @pytest.mark.parametrize("callback", [_exiting, _exiting_itself])
 def test_an_exit_of_the_program_during_startup_passes_through(callback: Any) -> None:
+    """Also if a shutdown callback fails, for want of what was to start."""
+    builder = _builder(MagicMock()).with_on_startup(callback)
+
     with pytest.raises(SystemExit) as raised:
-        _builder(MagicMock()).with_on_startup(callback).build().start()
+        builder.with_on_shutdown(_failing).build().start()
 
     assert raised.value.code == 7
 

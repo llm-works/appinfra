@@ -327,6 +327,7 @@ class TestLifespan:
 
     @pytest.mark.asyncio
     async def test_a_failed_startup_names_its_callback_and_still_shuts_down(self):
+        """With every shutdown callback, one that fails too noted on its error."""
         down: list[bool] = []
 
         async def fails(app: Any) -> None:
@@ -335,14 +336,15 @@ class TestLifespan:
         async def shutdown(app: Any) -> None:
             down.append(True)
 
-        builder = (
-            _builder().with_on_startup(fails, name="db").with_on_shutdown(shutdown)
-        )
+        builder = _builder().with_on_startup(fails, name="db")
+        builder.with_on_shutdown(fails, name="close").with_on_shutdown(shutdown)
         app = _built(builder)
 
-        with pytest.raises(CallbackError, match="Startup callback 'db' failed"):
+        with pytest.raises(CallbackError, match="Startup callback 'db'") as raised:
             async with app.router.lifespan_context(app):
                 pass
+        note = "Shutdown callback 'close' failed: OSError('no db')"
+        assert raised.value.__notes__ == [note]
         assert down == [True]
 
     @pytest.mark.asyncio

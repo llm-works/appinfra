@@ -182,9 +182,11 @@ def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan:
                 for callback in hooks["startup"]:
                     await _call(callback, "Startup", lg, app)
                 yield state
-        finally:
-            for callback in hooks["shutdown"]:
-                await _call(callback, "Shutdown", lg, app)
+        except BaseException as e:
+            _noted(e, await _observe(hooks["shutdown"], "Shutdown", lg, app))
+            raise
+        for callback in hooks["shutdown"]:
+            await _call(callback, "Shutdown", lg, app)
 
     return lifespan
 

@@ -830,12 +830,15 @@ class TestServerStart:
 
 
 class TestServiceRun:
-    def test_an_exit_fails_the_run(self):
+    @pytest.mark.parametrize(
+        ("started", "error"), [(True, RuntimeError), (False, StartError)]
+    )
+    def test_an_exit_fails_the_run(self, started: bool, error: type[Exception]):
         """Raised as it is, it would end the program waiting for the service."""
         from appinfra.app.fastapi.runtime.child import Uvicorn
 
         def run(server: uvicorn.Server, sockets: Any) -> None:
-            _serve(server)
+            server.started = started
             raise SystemExit(4)
 
         service = Uvicorn("test", [], ApiConfig(), None, ())
@@ -843,9 +846,12 @@ class TestServiceRun:
 
         with (
             patch("uvicorn.Server.run", run),
-            pytest.raises(RuntimeError, match="test: uvicorn exited with status 4"),
+            pytest.raises(error, match="test: exited with status 4") as raised,
         ):
             service.run()
+
+        assert type(raised.value) is error
+        assert isinstance(raised.value.__cause__, SystemExit)
 
 
 class TestCheckConfig:
