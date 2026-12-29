@@ -797,6 +797,15 @@ class TestBackoffNextDelay:
 
         assert delays == [1.0, 2.0, 4.0, 8.0, 10.0, 10.0]
 
+    def test_the_delay_stays_at_max_delay_for_any_number_of_attempts(self):
+        """Also past the 1024th, where 2.0 ** attempts no longer fits a float."""
+        backoff = Backoff(Mock(), base=1.0, max_delay=10.0, factor=2.0, jitter=False)
+
+        delays = [backoff.next_delay() for _ in range(1100)]
+
+        assert set(delays[4:]) == {10.0}
+        assert backoff.attempts == 1100
+
     def test_jitter_reduces_delay(self):
         """Test jitter reduces delay (multiplies by 0.0-1.0)."""
         mock_logger = Mock()

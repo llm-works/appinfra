@@ -235,7 +235,10 @@ class Backoff:
         Returns:
             float: The calculated delay in seconds.
         """
-        delay = min(self.base * (self.factor**self._attempts), self.max_delay)
+        try:
+            delay = min(self.base * (self.factor**self._attempts), self.max_delay)
+        except OverflowError:  # the power is past the largest float
+            delay = self.max_delay
         if self.jitter:
             delay = delay * random.uniform(0.0, 1.0)
         self._attempts += 1
