@@ -428,15 +428,14 @@ _pg_logs() {
 _pg_erase() {
     : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
 
-    local runtime name
+    local runtime name volumes vol
     runtime="$(_pg_container_runtime)"
     name="${_APPINFRA_PG_CONTAINER_NAME}"
+    # Before any removal, so that a runtime that does not answer ends it here
+    volumes="$(${runtime} volume ls --format '{{.Name}}')" || exit 1
 
-    # The removals ignore errors, as most names don't exist; a runtime that does
-    # not answer would pass for an erased server
-    ${runtime} ps >/dev/null || exit 1
-
-    # Containers: explicit names, single-mode + replication-mode.
+    # Containers: explicit names, single-mode + replication-mode. Errors are
+    # ignored, as most don't exist; one that stays keeps its volume in use.
     ui_running "Stopping containers..."
     ${runtime} stop "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
     ${runtime} rm -f "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
@@ -444,12 +443,15 @@ _pg_erase() {
     # Volumes: enumerate the exact set compose creates for this instance
     # (project=${name}, volumes pgdata / pgdata_primary / pgdata_standby).
     # Substring filters could catch unrelated volumes like ${name}-backup.
+    # They hold the data: one that cannot be removed ends erase with the error.
     ui_running "Removing volumes..."
     for vol in "${name}_pgdata" "${name}_pgdata_primary" "${name}_pgdata_standby"; do
-        ${runtime} volume rm "${vol}" 2>/dev/null || true
+        if grep -qxF "${vol}" <<<"${volumes}"; then
+            ${runtime} volume rm "${vol}" || exit 1
+        fi
     done
 
-    # Networks: compose creates ${project}_default; same rationale as volumes.
+    # Networks: compose creates ${project}_default, matched by its exact name too.
     ui_running "Removing networks..."
     ${runtime} network rm "${name}_default" 2>/dev/null || true
 

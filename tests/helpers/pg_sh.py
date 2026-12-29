@@ -35,20 +35,33 @@ PORT_R = "40102"
 ROLE = "app_owner"
 
 # Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
-# then PG_STUB_OTHERS more names, as on a host running other containers, or fails
-# with PG_STUB_PS_ERROR, if set; and every `exec` (the readiness probe and the
-# password statement) with success.
+# then PG_STUB_OTHERS more names, as on a host running other containers; and every
+# `exec` (the readiness probe and the password statement) with success.
 # Records each exec and its stdin, and warns on stderr, as podman does on some
 # hosts; one without stdin fails with PG_STUB_EXEC_ERROR, if set.
+# Lists the volumes named in PG_STUB_VOLUMES and records each other volume
+# command, which fails with PG_STUB_VOLUME_ERROR, if set.
+# With PG_STUB_RUNTIME_ERROR every command fails, as without a daemon.
 _RUNTIME = """#!/usr/bin/env bash
+if [ -n "${PG_STUB_RUNTIME_ERROR:-}" ]; then
+  printf '%s\\n' "$PG_STUB_RUNTIME_ERROR" >&2
+  exit 1
+fi
 case "$1" in
   ps)
-    if [ -n "${PG_STUB_PS_ERROR:-}" ]; then
-      printf '%s\\n' "$PG_STUB_PS_ERROR" >&2
-      exit 1
-    fi
     for name in ${PG_STUB_RUNNING:-}; do printf '%s\\n' "$name"; done
     for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
+    exit 0 ;;
+  volume)
+    if [ "$2" = "ls" ]; then
+      for name in ${PG_STUB_VOLUMES:-}; do printf '%s\\n' "$name"; done
+      exit 0
+    fi
+    printf '%s\\n' "$*" >> "$PG_STUB_DIR/volume.log"
+    if [ -n "${PG_STUB_VOLUME_ERROR:-}" ]; then
+      printf '%s\\n' "$PG_STUB_VOLUME_ERROR" >&2
+      exit 2
+    fi
     exit 0 ;;
   exec)
     shift

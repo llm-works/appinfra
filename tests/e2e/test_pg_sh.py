@@ -314,11 +314,25 @@ class TestReboot:
 def test_a_runtime_that_cannot_answer_is_not_a_server_down(
     tmp_path: Path, verb: str
 ) -> None:
-    env = {"PG_STUB_PS_ERROR": "no daemon", "_APPINFRA_PG_DATABASES": "one"}
+    env = {"PG_STUB_RUNTIME_ERROR": "no daemon", "_APPINFRA_PG_DATABASES": "one"}
     run = run_pg_sh(tmp_path, verb, env=env)
     assert run.result.returncode == 1
     assert run.result.stderr == "no daemon\n"
     assert run.result.stdout == ""
+
+
+@pytest.mark.parametrize("error", ["", "volume is being used"])
+def test_erase_is_complete_only_without_the_data(tmp_path: Path, error: str) -> None:
+    """It removes the server's volume, not the others, or says why it could not."""
+    volumes = "stub-pg_pgdata stub-pg_pgdata-backup"
+    env = {"PG_STUB_VOLUMES": volumes, "PG_STUB_VOLUME_ERROR": error}
+    run = run_pg_sh(tmp_path, "erase", env=env)
+    assert (run.result.returncode, "Erase complete" in run.result.stdout) == (
+        (1, False) if error else (0, True)
+    )
+    assert error in run.result.stderr
+    removed = (run.stub_dir / "volume.log").read_text()
+    assert removed == "volume rm stub-pg_pgdata\n"
 
 
 @pytest.mark.parametrize(
