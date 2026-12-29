@@ -340,6 +340,9 @@ For API stability guarantees and deprecation policy, see
 - Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
   opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
   (`ApiConfig.telemetry`).
+- A FastAPI server runs a router's own startup and shutdown hooks once, not twice where no callback
+  or lifespan was registered, and what a lifespan yields reaches `request.state` with callbacks
+  registered too. A lifespan needs `@asynccontextmanager`: a bare generator fails in every mode.
 - `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
   the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an

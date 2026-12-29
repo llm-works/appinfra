@@ -61,7 +61,7 @@ HOOKS = (
     "sent",
 )
 
-Lifespan = Callable[[Any], AbstractAsyncContextManager[None]]
+Lifespan = Callable[[Any], AbstractAsyncContextManager[Any]]
 # A callback and the name it goes by in errors
 NamedCallback = tuple[Callable[..., Any], str | None]
 Hooks = dict[str, list[NamedCallback]]
@@ -167,21 +167,21 @@ def _telemetry_arg(config: ApiConfig) -> dict[str, Any]:
     return {}
 
 
-def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan | None:
-    """The user's lifespan, inside the startup and shutdown callbacks."""
+def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan:
+    """The user's lifespan, inside the startup and shutdown callbacks. Never
+    None: in an app without one, FastAPI runs a router's own hooks twice."""
     inner = hooks["lifespan"][-1][0] if hooks["lifespan"] else None
-    if not (hooks["pre_startup"] or hooks["startup"] or hooks["shutdown"]):
-        return cast(Lifespan | None, inner)
 
     @asynccontextmanager
-    async def lifespan(app: Any) -> AsyncIterator[None]:
+    async def lifespan(app: Any) -> AsyncIterator[Any]:
         for callback in hooks["pre_startup"]:
             await _call(callback, "Startup", lg, app)
         try:
-            async with inner(app) if inner is not None else contextlib.nullcontext():
+            # What it yields becomes request.state
+            async with inner(app) if inner else contextlib.nullcontext() as state:
                 for callback in hooks["startup"]:
                     await _call(callback, "Startup", lg, app)
-                yield
+                yield state
         finally:
             for callback in hooks["shutdown"]:
                 await _call(callback, "Shutdown", lg, app)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from ..ratelimit.interface import RateLimiter
 
@@ -165,7 +165,7 @@ class ServerBuilder:
 
     def with_lifespan(
         self,
-        lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | Lazy,
+        lifespan: Callable[[FastAPI], AbstractAsyncContextManager[Any]] | Lazy,
     ) -> Self:
         """Set FastAPI's lifespan, replacing an earlier one."""
         self._steps = [s for s in self._steps if s.call != "lifespan"]
