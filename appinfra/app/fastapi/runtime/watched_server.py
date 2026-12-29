@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import socket
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -25,6 +26,19 @@ from .child import Bound
 _stopped_log = logging.getLogger("uvicorn.error.stopped")
 _CANCELLED = "\nasyncio.exceptions.CancelledError\n"  # a traceback's last line
 _stopped_log.addFilter(lambda r: not r.getMessage().endswith(_CANCELLED))
+
+
+def _noting(app: Any, errors: list[BaseException]) -> Any:
+    """*app*, what it raises added to *errors*."""
+
+    async def noting(*args: Any) -> None:
+        try:
+            await app(*args)
+        except BaseException as e:
+            errors.append(e)
+            raise
+
+    return noting
 
 
 class BoundServer(uvicorn.Server):
@@ -67,16 +81,25 @@ class BoundServer(uvicorn.Server):
 
     async def _start(self, sockets: list[socket.socket] | None) -> None:
         """Run uvicorn's own startup."""
+        handled = sys.exception()  # by the program, as it calls start()
+        app = self.config.loaded_app
+        errors: list[BaseException] = []  # the app's: uvicorn only logs them
+        self.config.loaded_app = _noting(app, errors)
         try:
             await super().startup(sockets=sockets)
         except SystemExit as e:
             if not self.lifespan.startup_failed:
                 cause = e.__context__  # uvicorn exits in handling the bind's error
-                if cause is None:
+                if cause is handled or not isinstance(cause, OSError):
                     raise  # the program's own exit, from a signal handler say
                 raise self._not_started(repr(cause)) from cause
+        finally:
+            self.config.loaded_app = app
         if not self.started:  # older versions return when the app's startup fails
-            raise self._not_started("the app's startup failed")
+            error = errors[0] if errors else None
+            if isinstance(error, SystemExit):
+                raise error
+            raise self._not_started(f"the app's startup failed: {error!r}") from error
 
     def _not_started(self, why: str) -> StartError:
         """The error for a server that did not start."""

@@ -666,10 +666,10 @@ server.stop()  # Stop subprocess
 ```
 
 `start()` in the caller's process raises `StartError` if the server does not come up: its port is
-taken, say, or a startup callback fails. The error names a failed bind's `OSError`, its cause; why
-the app's startup failed is in uvicorn's log. "server started" is logged once it listens, with the
-port it bound. It can run on a thread, but `stop()` does not end it there, and nothing starts it
-again after a failure: for a server beside a program's other work, use
+taken, say, or a startup callback fails. Its cause is the error behind it: the bind's `OSError`, or
+what the app's startup raised. "server started" is logged once it listens, with the port it bound.
+It can run on a thread, but `stop()` does not end it there, and nothing starts it again after a
+failure: for a server beside a program's other work, use
 [`build_service()`](#the-server-as-a-service).
 
 ### Subprocess Shutdown

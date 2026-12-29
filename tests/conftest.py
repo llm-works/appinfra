@@ -211,13 +211,15 @@ def pytest_sessionstart() -> None:
 @pytest.fixture
 def uvicorn_loggers() -> Generator[None, None, None]:
     """uvicorn's loggers with no handlers yet; put back after the test."""
-    loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
-    before = [(lg.handlers, lg.propagate) for lg in loggers]
+    names = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+    loggers = [logging.getLogger(n) for n in names]
+    before = [(lg.handlers, lg.propagate, lg.disabled, lg.level) for lg in loggers]
     for lg in loggers:
         lg.handlers, lg.propagate = [], True
     yield
-    for lg, (handlers, propagate) in zip(loggers, before, strict=True):
-        lg.handlers, lg.propagate = handlers, propagate
+    for lg, (handlers, propagate, disabled, level) in zip(loggers, before, strict=True):
+        lg.handlers, lg.propagate, lg.disabled = handlers, propagate, disabled
+        lg.setLevel(level)
 
 
 @pytest.fixture

@@ -19,7 +19,7 @@ import requests
 
 pytest.importorskip("fastapi")
 
-from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
+from appinfra.app.fastapi import CallbackError, ServerBuilder, StartError  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
 
@@ -43,13 +43,18 @@ async def _exiting(_app: Any) -> None:
     await asyncio.Event().wait()
 
 
+async def _exiting_itself(_app: Any) -> None:
+    sys.exit(7)
+
+
 def test_a_failed_bind_raises_start_error() -> None:
+    """Not blamed on a shutdown callback, which uvicorn runs before it exits."""
     lg = MagicMock()
     with socket.create_server((HOST, 0)) as taken:
         port = taken.getsockname()[1]
 
         with pytest.raises(StartError, match=f"{HOST}:{port}: OSError") as raised:
-            _builder(lg, port).build().start()
+            _builder(lg, port).with_on_shutdown(_failing).build().start()
 
     assert getattr(raised.value.__cause__, "errno", None) == errno.EADDRINUSE
     assert "server started" not in [c.args[0] for c in lg.info.call_args_list]
@@ -61,8 +66,12 @@ def test_a_failed_startup_callback_raises_start_error() -> None:
     try:
         raise OSError("the program's")
     except OSError:
-        with pytest.raises(StartError, match="the app's startup failed"):
+        with pytest.raises(StartError, match="callback '_failing' failed") as raised:
             server.start()
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, CallbackError)
+    assert isinstance(cause.__cause__, ValueError)
 
 
 def test_a_missing_certificate_raises_start_error() -> None:
@@ -72,9 +81,10 @@ def test_a_missing_certificate_raises_start_error() -> None:
         builder.build().start()
 
 
-def test_an_exit_of_the_program_during_startup_passes_through() -> None:
+@pytest.mark.parametrize("callback", [_exiting, _exiting_itself])
+def test_an_exit_of_the_program_during_startup_passes_through(callback: Any) -> None:
     with pytest.raises(SystemExit) as raised:
-        _builder(MagicMock()).with_on_startup(_exiting).build().start()
+        _builder(MagicMock()).with_on_startup(callback).build().start()
 
     assert raised.value.code == 7
 
