@@ -432,6 +432,10 @@ _pg_erase() {
     runtime="$(_pg_container_runtime)"
     name="${_APPINFRA_PG_CONTAINER_NAME}"
 
+    # The removals ignore errors, as most names don't exist; a runtime that does
+    # not answer would pass for an erased server
+    ${runtime} ps >/dev/null || exit 1
+
     # Containers: explicit names, single-mode + replication-mode.
     ui_running "Stopping containers..."
     ${runtime} stop "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
@@ -579,25 +583,18 @@ _pg_wait_down() {
     : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
     : "${_APPINFRA_PG_WAIT_TIMEOUT:=30}"
 
-    local runtime i present_count noun
+    local runtime i containers="${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?"
     runtime="$(_pg_container_runtime)"
 
-    # Count matching containers up front so the wait line pluralizes
-    # correctly (single mode → 1, repl → 2) — and skip the "Waiting…"
-    # line entirely when nothing is there (idempotent no-op path).
-    present_count=$(
-        ${runtime} ps -a --format '{{.Names}}' 2>/dev/null \
-            | grep -cE "^${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?$" || true
-    )
-    if [ "$present_count" -eq 0 ]; then
+    # No "Waiting…" line when nothing is there (idempotent no-op path)
+    if ! _pg_container_listed "${runtime}" "${containers}" -a; then
         ui_ok "Server is DOWN"
         return 0
     fi
-    [ "$present_count" -eq 1 ] && noun="container" || noun="containers"
 
-    ui_running "Waiting for ${_APPINFRA_PG_CONTAINER_NAME} ${noun} to be removed..."
+    ui_running "Waiting for ${_APPINFRA_PG_CONTAINER_NAME} containers to be removed..."
     for i in $(seq 1 "${_APPINFRA_PG_WAIT_TIMEOUT}"); do
-        if ! _pg_container_listed "${runtime}" "${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?" -a; then
+        if ! _pg_container_listed "${runtime}" "${containers}" -a; then
             ui_ok "Server is DOWN"
             return 0
         fi
@@ -606,13 +603,7 @@ _pg_wait_down() {
         fi
         sleep 1
     done
-    # Recount so the failure message reflects what actually remained.
-    present_count=$(
-        ${runtime} ps -a --format '{{.Names}}' 2>/dev/null \
-            | grep -cE "^${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?$" || true
-    )
-    [ "$present_count" -eq 1 ] && noun="container" || noun="containers"
-    ui_fail "${noun} for ${_APPINFRA_PG_CONTAINER_NAME} still present after teardown"
+    ui_fail "containers for ${_APPINFRA_PG_CONTAINER_NAME} still present after teardown"
     exit 1
 }
 

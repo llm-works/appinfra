@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,20 @@ class TestMain:
         path = _config(tmp_path, f"pgserver:\n{SERVER}{dbs}")
         assert pg_make.main([str(path), "pgserver", "clean"]) == 0
         assert pg_sh.env["_APPINFRA_PG_DATABASES"] == "app app_test"
+
+    def test_clean_without_sqlalchemy_names_the_extra(
+        self,
+        tmp_path: Path,
+        pg_sh: _Calls,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+        dbs = "dbs: {main: {url: 'postgresql://127.0.0.1/app', create_db: true}}\n"
+        path = _config(tmp_path, f"pgserver:\n{SERVER}{dbs}")
+        assert pg_make.main([str(path), "pgserver", "clean"]) == 2
+        assert "appinfra[sql]" in capsys.readouterr().err
+        assert pg_sh.calls == []
 
     def test_an_override_the_file_does_not_declare_is_reported(
         self,

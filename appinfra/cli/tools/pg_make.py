@@ -21,7 +21,7 @@ from pathlib import Path
 import yaml
 
 from ...config import Config
-from ...errors import ConfigError
+from ...errors import ConfigError, DependencyError
 from .pg_tool import _created_databases, _databases_env, _exec_pg
 
 _USAGE = (
@@ -44,7 +44,7 @@ def main(argv: list[str]) -> int:
         if verb == "clean":
             env = _databases_env(_created_databases(cfg, key).values())
         return _exec_pg(cfg, verb, extra_args=args, extra_env=env, key=key)
-    except (ConfigError, ValueError, yaml.YAMLError) as e:
+    except (ConfigError, DependencyError, ValueError, yaml.YAMLError) as e:
         print(f"pg: {path}: {e}", file=sys.stderr)
         return 2
 

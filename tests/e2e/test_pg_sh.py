@@ -310,7 +310,7 @@ class TestReboot:
             assert f"exec {name} " in run.exec_log
 
 
-@pytest.mark.parametrize("verb", ["clean", "down"])
+@pytest.mark.parametrize("verb", ["clean", "down", "wait-down", "erase"])
 def test_a_runtime_that_cannot_answer_is_not_a_server_down(
     tmp_path: Path, verb: str
 ) -> None:

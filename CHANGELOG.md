@@ -381,9 +381,12 @@ For API stability guarantees and deprecation policy, see
 - The local dev server works with a `pgserver.user` other than `postgres`: its first start creates
   that user as the superuser. When an existing server lacks the user, `make pg.server.up` says so
   at once; it timed out after 30s without a reason. Servers created before have `postgres`.
-- `make pg.server.down` fails with the container runtime's error when that cannot list containers,
-  instead of reporting the server as down; `make pg.info` no longer reports a running server as
-  down when the shell's `PGDATABASE` names a database it does not have.
+- `make pg.server.down`, `pg.server.wait.down` and `pg.server.clean` fail with the container
+  runtime's error when it does not answer, instead of reporting the server as down or erased.
+- `make pg.info` no longer reports a running server as down when the shell's `PGDATABASE` names a
+  database it does not have.
+- `appinfra pg erase` asks for confirmation after `appinfra pg down` too; under Podman it erased the
+  server's data right away. Without `--yes` it erases nothing when it cannot query the runtime.
 
 ## [0.15.0] - 2026-11-11
 

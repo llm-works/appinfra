@@ -598,7 +598,8 @@ file does not declare stops the target. Make does not read the file while it par
 `pg.clean` drops the databases the project creates: those of the `dbs` entries with
 `create_db: true` whose URL points to the server. `appinfra pg clean --db <entry>` drops one of
 them. Both work inside the server's container, which has to be running, so they reach no other
-server. `pg.server.clean` (`appinfra pg erase`) removes the server with all its databases.
+server, and need the `sql` extra (`pip install appinfra[sql]`) to read the URLs. `pg.server.clean`
+(`appinfra pg erase`) removes the server with all its databases.
 
 **Container Runtime (PG):**
 

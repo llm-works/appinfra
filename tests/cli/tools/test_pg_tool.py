@@ -9,6 +9,7 @@ and arg mapping, PgUrlTool URL computation, and PgTool subtool
 registration.
 """
 
+import sys
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -500,6 +501,7 @@ class TestCreatedDatabases:
             ("::1", "postgresql://u@[::1]:25432/app", True),
             ("", "postgresql:///app?host=127.0.0.1&port=25432", True),
             ("", "postgresql://127.0.0.1:25432/app?host=db.example", False),
+            ("", "postgresql://127.0.0.1:25432/app?hostaddr=10.0.0.5", False),
             ("", "postgresql://127.0.0.1:5432/app", False),
             ("", "postgresql://127.0.0.1/app", False),
             ("", "postgresql://u@db.example:25432/app", False),
@@ -575,6 +577,13 @@ class TestPgCleanTool:
         call.assert_not_called()
         err = capsys.readouterr().err
         assert "dbs.bad.url" in err and "secret" not in err
+
+    def test_without_sqlalchemy_it_names_the_extra(self, monkeypatch, capsys):
+        monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+        code, call = self._run("main")
+        assert code == 2
+        call.assert_not_called()
+        assert "appinfra[sql]" in capsys.readouterr().err
 
     def test_without_a_server_it_says_so(self, capsys):
         code, call = self._run("main", cfg=DotDict({}))
@@ -675,51 +684,36 @@ class TestPgErasePreview:
         from appinfra.cli.tools.pg_tool import _container_status
 
         with patch("appinfra.cli.tools.pg_tool._run_query") as q:
-            q.return_value = SimpleNamespace(stdout="", returncode=0)
+            q.return_value = []
             _container_status("podman", "test-pg")
             cmd = q.call_args.args[0]
             assert "name=^test-pg$" in cmd
 
-    def test_resource_exists_uses_inspect(self):
-        """Portability check — `inspect` works on both podman and docker."""
+    def test_resource_exists_takes_the_exact_name(self):
+        """`v` must not match a volume named `v-backup`."""
         from appinfra.cli.tools.pg_tool import _resource_exists
 
         with patch("appinfra.cli.tools.pg_tool._run_query") as q:
-            q.return_value = SimpleNamespace(returncode=0)
-            _resource_exists("docker", "volume", "v")
-            assert q.call_args.args[0] == ["docker", "volume", "inspect", "v"]
+            q.return_value = ["v-backup", "w"]
+            assert _resource_exists("docker", "volume", "v") is False
+            assert _resource_exists("docker", "volume", "w") is True
 
-    def test_container_status_raises_on_nonzero_returncode(self):
-        """Daemon-down produces nonzero exit; must not be mistaken for 'no containers'."""
-        from appinfra.cli.tools.pg_tool import _container_status, _QueryUnavailableError
+    def test_queries_raise_on_nonzero_returncode(self):
+        """Daemon-down must not be mistaken for a missing container or volume."""
+        from appinfra.cli.tools.pg_tool import (
+            _container_status,
+            _QueryUnavailableError,
+            _resource_exists,
+        )
 
-        with patch("appinfra.cli.tools.pg_tool._run_query") as q:
-            q.return_value = SimpleNamespace(
+        with patch("appinfra.cli.tools.pg_tool.subprocess.run") as run:
+            run.return_value = SimpleNamespace(
                 returncode=1, stdout="", stderr="Cannot connect to daemon"
             )
             with pytest.raises(_QueryUnavailableError, match="Cannot connect"):
                 _container_status("docker", "x")
-
-    def test_resource_exists_raises_on_daemon_error(self):
-        """Daemon-down (not 'no such') must raise, not return False."""
-        from appinfra.cli.tools.pg_tool import _QueryUnavailableError, _resource_exists
-
-        with patch("appinfra.cli.tools.pg_tool._run_query") as q:
-            q.return_value = SimpleNamespace(
-                returncode=1, stderr="Cannot connect to the Docker daemon"
-            )
             with pytest.raises(_QueryUnavailableError, match="Cannot connect"):
-                _resource_exists("docker", "volume", "v")
-
-    def test_resource_exists_returns_false_on_no_such(self):
-        """'No such volume' is expected; must return False, not raise."""
-        from appinfra.cli.tools.pg_tool import _resource_exists
-
-        with patch("appinfra.cli.tools.pg_tool._run_query") as q:
-            q.return_value = SimpleNamespace(
-                returncode=1, stderr="Error: No such volume: v"
-            )
-            assert _resource_exists("docker", "volume", "v") is False
+                _resource_exists("docker", "volume", "x")
 
     def test_config_source_uses_config_path(self):
         """The preview shows the app's resolved config path as a string."""
@@ -862,9 +856,37 @@ class TestPgEraseConfirmation:
         assert rc == 2
         ex.assert_called_once()
 
-    def test_query_timeout_falls_through_to_pg_sh(self):
-        """When runtime queries fail (timeout/OSError), fall through to pg.sh
-        rather than falsely reporting 'nothing to erase'."""
+    def test_it_asks_with_the_network_gone(self, capsys):
+        """`down` removes the network and leaves the volume with the data."""
+
+        def podman(cmd, **_):
+            if cmd[1:3] == ["network", "inspect"]:
+                error = "Error: unable to find network: network not found"
+                return SimpleNamespace(returncode=125, stdout="", stderr=error)
+            names = {"volume": "test-pg_pgdata\n", "network": "podman\n"}
+            return SimpleNamespace(returncode=0, stdout=names.get(cmd[1], ""))
+
+        t = _erase_tool(yes=False)
+        with (
+            patch(
+                "appinfra.cli.tools.pg_tool._resolve_preview_runtime",
+                return_value="podman",
+            ),
+            patch("appinfra.cli.tools.pg_tool.subprocess.run", side_effect=podman),
+            patch("appinfra.cli.tools.pg_tool.sys.stdin") as stdin,
+            patch("appinfra.cli.tools.pg_tool._exec_pg", return_value=0) as ex,
+        ):
+            stdin.isatty.return_value = False
+            rc = t.run()
+
+        assert rc == 2
+        ex.assert_not_called()
+        out = capsys.readouterr().out
+        assert "volumes:    test-pg_pgdata\n" in out
+        assert "networks:   (none)" in out
+
+    def test_a_failed_query_erases_nothing(self, capsys):
+        """Without a preview there is nothing to confirm."""
         from appinfra.cli.tools.pg_tool import _QueryUnavailableError
 
         t = _erase_tool(yes=False)
@@ -880,8 +902,9 @@ class TestPgEraseConfirmation:
             patch("appinfra.cli.tools.pg_tool._exec_pg", return_value=0) as ex,
         ):
             rc = t.run()
-        assert rc == 0
-        ex.assert_called_once()
+        assert rc == 1
+        assert "timeout" in capsys.readouterr().err
+        ex.assert_not_called()
 
 
 # =============================================================================
