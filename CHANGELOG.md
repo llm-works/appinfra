@@ -270,8 +270,9 @@ For API stability guarantees and deprecation policy, see
 - `pg.server.up.repl` and `pg.standby` are always defined; without `pgserver.replica.enabled`
   they stop with a message naming the setting.
 - **Breaking:** `make pg.clean` drops the databases of the `dbs` entries with `create_db: true` on
-  the `pgserver`, and `appinfra pg clean --db` takes the name of such an entry, not of a database.
-  Both work inside the server's container, which has to be running.
+  the `pgserver`, where it dropped none without `APPINFRA_PG_DATABASES`; it lists them, then asks.
+  `appinfra pg clean --db` takes the name of such an entry, not of a database. Both work inside
+  the server's container, which has to be running.
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
@@ -379,7 +380,10 @@ For API stability guarantees and deprecation policy, see
   the block: the block raises.
 - The local dev server works with a `pgserver.user` other than `postgres`: its first start creates
   that user as the superuser. When an existing server lacks the user, `make pg.server.up` says so
-  at once; it timed out after 30s without a reason.
+  at once; it timed out after 30s without a reason. Servers created before have `postgres`.
+- `make pg.server.down` fails with the container runtime's error when that cannot list containers,
+  instead of reporting the server as down; `make pg.info` no longer reports a running server as
+  down when the shell's `PGDATABASE` names a database it does not have.
 
 ## [0.15.0] - 2026-11-11
 

@@ -483,6 +483,7 @@ class TestCreatedDatabases:
             shared={"url": f"{url}/shared"},
             off={"url": f"{url}/off", "create_db": False},
             reader={"url": f"{url}/ro", "create_db": True, "readonly": True},
+            no_url={"url": "", "create_db": True},
             unset=None,
         )
         assert _created_databases(cfg) == {"main": "app"}
@@ -497,6 +498,8 @@ class TestCreatedDatabases:
             ("", "postgresql+psycopg://u:p@127.0.0.1:25432/app?a=b", True),
             ("", "postgresql://u:a#b/c@127.0.0.1:25432/app", True),
             ("::1", "postgresql://u@[::1]:25432/app", True),
+            ("", "postgresql:///app?host=127.0.0.1&port=25432", True),
+            ("", "postgresql://127.0.0.1:25432/app?host=db.example", False),
             ("", "postgresql://127.0.0.1:5432/app", False),
             ("", "postgresql://127.0.0.1/app", False),
             ("", "postgresql://u@db.example:25432/app", False),
@@ -520,7 +523,7 @@ class TestCreatedDatabases:
         assert _created_databases(cfg) == {"main": "app"}
 
     def test_a_name_with_a_space_stays_one_name(self):
-        """pg.sh splits its list at spaces, and skips a name it cannot use."""
+        """pg.sh splits its list at spaces, and refuses a name it cannot use."""
         url = "postgresql://127.0.0.1:25432/my app"
         cfg = _with_dbs(main={"url": url, "create_db": True})
         assert _created_databases(cfg) == {"main": "my%20app"}
@@ -560,6 +563,18 @@ class TestPgCleanTool:
         assert code == 2
         call.assert_not_called()
         assert "main, jobs" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("url", ["postgresql://user:secret/app", "secret"])
+    def test_an_unreadable_url_is_named_not_shown(self, url, capsys):
+        cfg = _with_dbs(
+            main={"url": f"{self._URL}/app", "create_db": True},
+            bad={"url": url, "create_db": True},
+        )
+        code, call = self._run("main", cfg=cfg)
+        assert code == 2
+        call.assert_not_called()
+        err = capsys.readouterr().err
+        assert "dbs.bad.url" in err and "secret" not in err
 
     def test_without_a_server_it_says_so(self, capsys):
         code, call = self._run("main", cfg=DotDict({}))

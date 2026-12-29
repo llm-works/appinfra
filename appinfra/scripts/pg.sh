@@ -201,10 +201,11 @@ _pg_compose_run() {
 # `<runtime> ps [ps-args...]`. The listing is read in full before matching: with
 # pipefail, `ps | grep -q` fails when grep stops at its match while ps is still
 # writing (ps dies of SIGPIPE), so a listed container would count as absent.
+# A ps that fails says nothing about the container: the script ends with its error.
 _pg_container_listed() {
     local runtime="$1" pattern="$2" names
     shift 2
-    names="$(${runtime} ps "$@" --format '{{.Names}}' 2>/dev/null || true)"
+    names="$(${runtime} ps "$@" --format '{{.Names}}')" || exit 1
     grep -qE "^(${pattern})$" <<<"${names}"
 }
 
@@ -499,8 +500,9 @@ _pg_wait_container_up() {
         fi
         # No use waiting: a volume gets its role when it is initialized
         if [[ "${error}" == *"role \"${_APPINFRA_PG_USER}\" does not exist"* ]]; then
-            ui_fail "${target} has no role '${_APPINFRA_PG_USER}': its data was created with another pgserver.user"
-            echo "  Set that user again, or start over with make pg.server.clean (appinfra pg erase), which deletes all its data"
+            ui_fail "${target} has no role '${_APPINFRA_PG_USER}': the server was created with another user"
+            echo "  To keep its data, set pgserver.user to that user (postgres, if appinfra 0.15 or older created it)"
+            echo "  To start over, run make pg.server.clean (appinfra pg erase), which deletes all its data"
             exit 1
         fi
         if [ $((i % 5)) -eq 0 ]; then
@@ -822,6 +824,8 @@ _pg_info() {
     fi
 
     _pg_require_env
+    # The one the shell names may be missing on a server that is up
+    export PGDATABASE=postgres
     _pg_check_status
 
     if [ "$short_mode" = true ]; then
@@ -847,9 +851,21 @@ _pg_clean() {
         echo "nothing to clean: no dbs entry with create_db: true on this server"
         return 0
     fi
+    # The names go into SQL, between double quotes
+    local unsupported
+    unsupported=$(tr ' ' '\n' <<< "${_APPINFRA_PG_DATABASES}" | grep -Evx '[A-Za-z0-9_.-]*' || true)
+    if [ -n "${unsupported}" ]; then
+        ui_fail "cannot drop databases with other characters than A-Z a-z 0-9 _ . - in their name: ${unsupported//$'\n'/ }"
+        return 1
+    fi
+    if [ "${1:-}" = "--list" ]; then
+        echo "databases to drop on pgserver '${_APPINFRA_PG_CONTAINER_NAME}': ${_APPINFRA_PG_DATABASES}"
+        return 0
+    fi
 
-    local target="${_APPINFRA_PG_CONTAINER_NAME}"
-    case "$(_pg_detect_running_mode)" in
+    local target="${_APPINFRA_PG_CONTAINER_NAME}" running_mode
+    running_mode="$(_pg_detect_running_mode)"
+    case "${running_mode}" in
         repl) target="${target}-primary" ;;
         none)
             ui_fail "pgserver '${target}' is not running; start it to clean its databases"
@@ -860,30 +876,14 @@ _pg_clean() {
         psql -X -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" -d postgres)
 
     ui_running "Cleaning pg databases..."
-    local db exists failed=0
-    set -f  # disable pathname expansion for the loop
+    local db failed=0
     for db in ${_APPINFRA_PG_DATABASES}; do
-        set +f
-        if ! echo "${db}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
-            ui_warn "skipping unsafe database name: ${db}"
-            continue
-        fi
-        if ! exists=$("${psql[@]}" -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'" 2>&1); then
-            ui_fail "error checking ${db}: ${exists}"
+        ui_running "  dropping db ${db}..."
+        if ! "${psql[@]}" -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE)"; then
+            ui_fail "failed to drop ${db}"
             failed=1
-            continue
-        fi
-        if [ "${exists}" = "1" ]; then
-            ui_running "  dropping db ${db}..."
-            if ! "${psql[@]}" -c "DROP DATABASE \"${db}\" WITH (FORCE)"; then
-                ui_fail "failed to drop ${db}"
-                failed=1
-            fi
-        else
-            ui_pending "database ${db} not found"
         fi
     done
-    set +f
     if [ "${failed}" = "1" ]; then
         ui_fail "cleaning pg databases finished with errors"
         return 1
@@ -929,8 +929,8 @@ _pg_psql() {
             ;;
     esac
 
-    _pg_check_status
-    _pg_info_short
+    PGDATABASE=postgres _pg_check_status
+    PGDATABASE=postgres _pg_info_short
     echo ""
     if [ "${target}" = "standby" ]; then
         echo "Connecting to standby server (read-only)..."
@@ -968,7 +968,8 @@ commands:
   info [--short]    server + database status (comprehensive or one-line summary)
   erase             remove this instance's containers, volumes, networks (destructive;
                     images are never touched — see the post-erase advisory)
-  clean             drop the databases in _APPINFRA_PG_DATABASES (server keeps running)
+  clean [--list]    drop the databases in _APPINFRA_PG_DATABASES (server keeps running);
+                    --list only prints them
   psql [--target primary|standby]
                     interactive psql shell (default primary; standby is read-only)
   top               pg_top for the primary server
@@ -1010,7 +1011,7 @@ case "$cmd" in
     wait-down) _pg_wait_down ;;
     info)      _pg_info "$@" ;;
     erase)     _pg_erase ;;
-    clean)     _pg_clean ;;
+    clean)     _pg_clean "$@" ;;
     psql)      _pg_psql "$@" ;;
     top)       _pg_top ;;
     -h | --help | help) _pg_usage ;;

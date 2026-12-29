@@ -477,8 +477,8 @@ These targets can be extended by defining them again in your Makefile:
 - `deps::`, `deps.deep::` - Add steps to the dependency report
 
 **Database:**
-- `pg.clean::` - Add steps to "drop the project's databases (with confirmation)". Runs `areyousure`
-  upfront; chaining destructive ops in here re-prompts.
+- `pg.clean::` - Add steps to "drop the project's databases (with confirmation)". Lists them and
+  runs `areyousure` upfront; chaining destructive ops in here re-prompts.
 - `pg.clean.internal::` - The no-confirmation entry point. Use this when composing
   database cleanup into a downstream higher-level target so the user is prompted
   once (at the top level), not once per layer. Mirrors `pg.server.clean.internal::`.

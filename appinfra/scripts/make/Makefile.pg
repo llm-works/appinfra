@@ -130,7 +130,9 @@ pg.clean.internal:: ## drops the project's databases, as pg.clean (no confirmati
 	@$(_APPINFRA_PG) clean
 .PHONY: pg.clean.internal
 
-pg.clean:: areyousure ## drops the project's databases: dbs entries with create_db (with confirmation)
+pg.clean:: ## drops the project's databases: dbs entries with create_db (with confirmation)
+	@$(_APPINFRA_PG) clean --list
+	@$(MAKE) areyousure
 	@$(MAKE) pg.clean.internal
 .PHONY: pg.clean
 

@@ -23,7 +23,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import appinfra
 
@@ -134,12 +134,20 @@ def _project_env(cfg: Any, key: str = "pgserver") -> dict[str, str]:
     }
 
 
-def _parse_url(url: str) -> tuple[str, int, str]:
-    """The host, port and database name of a PostgreSQL URL."""
-    # Without the credentials: a "#" or "/" in a password would end the host early
-    parts = urlsplit("//" + url.partition("://")[2].rpartition("@")[2])
+def _parse_url(entry: str, url: str) -> tuple[str, int, str]:
+    """The host, port and database the application connects to with an entry's URL."""
+    # The sql extra; the other pg verbs work without it
+    from sqlalchemy import exc, make_url
+
+    try:
+        parsed = make_url(url)
+        _, args = parsed.get_dialect()().create_connect_args(parsed)
+        port = int(args.get("port", 5432))
+    except (ValueError, exc.ArgumentError):
+        # Without the cause: its message can quote the password
+        raise ValueError(f"dbs.{entry}.url is not a valid database URL") from None
     # Quoted, as pg.sh splits its list of names at spaces
-    return parts.hostname or "", parts.port or 5432, quote(parts.path.lstrip("/"))
+    return args.get("host", ""), port, quote(args.get("dbname", ""))
 
 
 def _created_databases(cfg: Any, key: str = "pgserver") -> dict[str, str]:
@@ -155,7 +163,10 @@ def _created_databases(cfg: Any, key: str = "pgserver") -> dict[str, str]:
     for name, entry in (cfg.get("dbs", {}) or {}).items():
         if not entry or entry.get("create_db") is not True or entry.get("readonly"):
             continue
-        host, port, database = _parse_url(_plain(entry.get("url")))
+        url = _plain(entry.get("url"))
+        if not url:
+            continue
+        host, port, database = _parse_url(name, url)
         if reaches_listener(host, port, bind_host=bind, bind_port=server_port):
             created[name] = database
     return created
@@ -428,7 +439,11 @@ class PgCleanTool(_PgVerbTool):
         cfg = self.app.config
         if not _pgserver_configured(cfg):
             return _report_no_pgserver(self.VERB)
-        created = _created_databases(cfg)
+        try:
+            created = _created_databases(cfg)
+        except ValueError as e:
+            print(f"appinfra pg clean: {e}", file=sys.stderr)
+            return 2
         refused = [name for name in self.args.db if name not in created]
         if refused or not self.args.db:
             what = f"cannot drop {', '.join(refused)}" if refused else "--db is missing"

@@ -121,7 +121,10 @@ class DatabaseConfig(BaseModel):
         default=True, description="Enable connection health checks"
     )
     readonly: bool = Field(default=False, description="Read-only mode")
-    create_db: bool = Field(default=False, description="Create database if not exists")
+    create_db: bool = Field(
+        default=False,
+        description="Create database if not exists; make pg.clean drops it again",
+    )
     expire_on_commit: bool = Field(
         default=False, description="Expire ORM objects when session() commits"
     )

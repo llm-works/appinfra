@@ -35,18 +35,24 @@ PORT_R = "40102"
 ROLE = "app_owner"
 
 # Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
-# then PG_STUB_OTHERS more names, as on a host running other containers; and
-# every `exec` (the readiness probe and the password statement) with success.
-# Records each exec and its stdin; one without stdin prints PG_STUB_ANSWER, or
-# fails with PG_STUB_EXEC_ERROR.
+# then PG_STUB_OTHERS more names, as on a host running other containers, or fails
+# with PG_STUB_PS_ERROR, if set; and every `exec` (the readiness probe and the
+# password statement) with success.
+# Records each exec and its stdin, and warns on stderr, as podman does on some
+# hosts; one without stdin fails with PG_STUB_EXEC_ERROR, if set.
 _RUNTIME = """#!/usr/bin/env bash
 case "$1" in
   ps)
+    if [ -n "${PG_STUB_PS_ERROR:-}" ]; then
+      printf '%s\\n' "$PG_STUB_PS_ERROR" >&2
+      exit 1
+    fi
     for name in ${PG_STUB_RUNNING:-}; do printf '%s\\n' "$name"; done
     for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
     exit 0 ;;
   exec)
     shift
+    echo 'level=warning msg="stub"' >&2
     if [ "$1" = "-i" ]; then
       printf 'exec %s\\n' "$*" >> "$PG_STUB_DIR/exec.log"
       cat >> "$PG_STUB_DIR/exec.log"
@@ -57,7 +63,6 @@ case "$1" in
         printf '%s\\n' "$PG_STUB_EXEC_ERROR" >&2
         exit 2
       fi
-      printf '%s' "${PG_STUB_ANSWER:-}"
     fi
     exit 0 ;;
   *) exit 0 ;;

@@ -310,6 +310,17 @@ class TestReboot:
             assert f"exec {name} " in run.exec_log
 
 
+@pytest.mark.parametrize("verb", ["clean", "down"])
+def test_a_runtime_that_cannot_answer_is_not_a_server_down(
+    tmp_path: Path, verb: str
+) -> None:
+    env = {"PG_STUB_PS_ERROR": "no daemon", "_APPINFRA_PG_DATABASES": "one"}
+    run = run_pg_sh(tmp_path, verb, env=env)
+    assert run.result.returncode == 1
+    assert run.result.stderr == "no daemon\n"
+    assert run.result.stdout == ""
+
+
 @pytest.mark.parametrize(
     ("env", "needs"),
     [
@@ -343,18 +354,26 @@ class TestClean:
     ) -> None:
         env = {
             "PG_STUB_RUNNING": running,
-            "PG_STUB_ANSWER": "1",  # the query for the database finds it
-            "_APPINFRA_PG_DATABASES": "one two",
+            "_APPINFRA_PG_DATABASES": "one my-app",
             "_APPINFRA_PG_HOST": "db.example",
         }
         run = run_pg_sh(tmp_path, "clean", env=env)
         assert run.result.returncode == 0, run.result.stderr
         drops = [line for line in run.exec_log.splitlines() if "DROP DATABASE" in line]
         assert [line.split()[1] for line in drops] == [container, container]
-        assert ['"one"' in drops[0], '"two"' in drops[1]] == [True, True]
+        assert ['"one"' in drops[0], '"my-app"' in drops[1]] == [True, True]
         assert all(f"-U {ROLE} " in line for line in drops)
         assert "db.example" not in run.exec_log
         assert run.psql_log == ""  # the host's psql, which could reach any server
+
+    def test_a_name_it_cannot_drop_stops_it_before_the_first_drop(
+        self, tmp_path: Path
+    ) -> None:
+        env = {"PG_STUB_RUNNING": "stub-pg", "_APPINFRA_PG_DATABASES": "one my%20app"}
+        run = run_pg_sh(tmp_path, "clean", env=env)
+        assert run.result.returncode == 1
+        assert "my%20app" in run.result.stdout + run.result.stderr
+        assert run.exec_log == ""
 
     def test_a_server_that_is_not_running_is_reported(self, tmp_path: Path) -> None:
         run = run_pg_sh(tmp_path, "clean", env={"_APPINFRA_PG_DATABASES": "one"})
@@ -393,6 +412,7 @@ class TestRole:
         assert probes == 1
         assert f"no role '{ROLE}'" in output
         assert "pgserver.user" in output and "make pg.server.clean" in output
+        assert "postgres, if appinfra 0.15 or older created it" in output
 
     def test_any_other_error_is_waited_out(self, tmp_path: Path) -> None:
         output, probes = self._failing_up(tmp_path, "psql: error: connection refused")
@@ -405,9 +425,19 @@ class TestRole:
         assert "-d postgres" in probe
 
 
-def test_client_commands_get_the_password_and_a_database(tmp_path: Path) -> None:
-    run = run_pg_sh(tmp_path, "info", "--short", env={"_APPINFRA_PG_PASS": "pw"})
-    assert run.psql_log and all(
-        line == "PGPASSWORD=pw PGDATABASE=postgres"
-        for line in run.psql_log.splitlines()
-    )
+@pytest.mark.parametrize(
+    ("verb", "shell", "last"),
+    [
+        ("info", {"PGDATABASE": "mine"}, "postgres"),
+        ("psql", {}, "postgres"),
+        ("psql", {"PGDATABASE": "mine"}, "mine"),
+    ],
+)
+def test_client_commands_get_the_password_and_a_database(
+    tmp_path: Path, verb: str, shell: dict[str, str], last: str
+) -> None:
+    """The shell's database is for the psql session; checks ask through postgres."""
+    run = run_pg_sh(tmp_path, verb, env={"_APPINFRA_PG_PASS": "pw", **shell})
+    *checks, session = run.psql_log.splitlines()
+    assert set(checks) == {"PGPASSWORD=pw PGDATABASE=postgres"}
+    assert session == f"PGPASSWORD=pw PGDATABASE={last}"

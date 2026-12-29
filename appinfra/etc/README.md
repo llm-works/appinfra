@@ -143,8 +143,9 @@ pgserver:
 ```
 
 The first start creates the server with `user` as its superuser. After a change of `user`,
-`make pg.server.up` reports that the existing server lacks the role: `make pg.server.clean` removes
-that server with all its data, and the next start creates a new one.
+`make pg.server.up` reports that the existing server lacks the role. Setting the old user again
+(`postgres`, if appinfra 0.15 or older created the server) keeps its data; `make pg.server.clean`
+removes the server with all its data, and the next start creates a new one.
 
 #### Version and Image Configuration
 
