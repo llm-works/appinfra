@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -179,6 +179,9 @@ def _lifespan(hooks: Hooks, lg: Logger | None) -> Lifespan:
         try:
             # What it yields becomes request.state
             async with inner(app) if inner else contextlib.nullcontext() as state:
+                if not isinstance(state, Mapping | None):
+                    what = f"a mapping or nothing, not {type(state).__name__}"
+                    raise TypeError(f"the lifespan must yield {what}")
                 for callback in hooks["startup"]:
                     await _call(callback, "Startup", lg, app)
                 yield state

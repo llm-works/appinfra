@@ -281,6 +281,20 @@ class TestLifespan:
             assert state == {"db": "conn"}
 
     @pytest.mark.asyncio
+    async def test_a_lifespan_that_yields_no_mapping_fails_the_startup(self):
+        """An empty value too, which FastAPI takes for nothing."""
+
+        @asynccontextmanager
+        async def lifespan(app: Any):
+            yield []
+
+        app = _built(_builder().with_lifespan(lifespan))
+
+        with pytest.raises(TypeError, match="a mapping or nothing, not list"):
+            async with app.router.lifespan_context(app):
+                pass
+
+    @pytest.mark.asyncio
     async def test_a_routers_own_hooks_run_once(self):
         """FastAPI runs them twice in an app without a lifespan of its own."""
         ran: list[str] = []
