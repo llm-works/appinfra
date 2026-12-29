@@ -278,31 +278,31 @@ class Loader(yaml.SafeLoader):
         self._literal_values: dict[str, Any] = {}
         self._literal_node_ids: set[int] = set()
 
-    # Note: PyYAML's type stubs incorrectly define anchor as dict[Any, Node],
-    # but at runtime it's str | None. We override with correct types.
-    def compose_mapping_node(  # type: ignore[override]
+    # At runtime anchor is str | None. types-PyYAML before 6.0.12.20261229 defines
+    # it as dict[Any, Node]; unused-ignore is for the versions that have it right.
+    def compose_mapping_node(  # type: ignore[override, unused-ignore]
         self, anchor: str | None
     ) -> yaml.MappingNode:
         """Compose a mapping node, tracking anchors for !deep tag support."""
-        node = super().compose_mapping_node(anchor)  # type: ignore[arg-type]
+        node = super().compose_mapping_node(anchor)  # type: ignore[arg-type, unused-ignore]
         if anchor:
             self._anchor_nodes[anchor] = node
         return node
 
-    def compose_sequence_node(  # type: ignore[override]
+    def compose_sequence_node(  # type: ignore[override, unused-ignore]
         self, anchor: str | None
     ) -> yaml.SequenceNode:
         """Compose a sequence node, tracking anchors for !deep tag support."""
-        node = super().compose_sequence_node(anchor)  # type: ignore[arg-type]
+        node = super().compose_sequence_node(anchor)  # type: ignore[arg-type, unused-ignore]
         if anchor:
             self._anchor_nodes[anchor] = node
         return node
 
-    def compose_scalar_node(  # type: ignore[override]
+    def compose_scalar_node(  # type: ignore[override, unused-ignore]
         self, anchor: str | None
     ) -> yaml.ScalarNode:
         """Compose a scalar node, tracking anchors for !deep tag support."""
-        node = super().compose_scalar_node(anchor)  # type: ignore[arg-type]
+        node = super().compose_scalar_node(anchor)  # type: ignore[arg-type, unused-ignore]
         if anchor:
             self._anchor_nodes[anchor] = node
         return node
