@@ -22,7 +22,7 @@
 #     version: "18"          # Required unless image is specified
 #     host: 127.0.0.1        # Optional: address pg, pg.info and pg.top connect to (default 127.0.0.1)
 #     port: 5432
-#     user: postgres         # Optional: role the targets use (default postgres)
+#     user: postgres         # Optional: superuser the server is created with (default postgres)
 #     image: pgvector/pgvector:pg18  # Optional: custom Docker image
 #     bind: 127.0.0.1        # Optional: host address the port listens on (default 127.0.0.1)
 #     pass: ''               # Optional: set (INFRA_PGSERVER_PASS) to require a password

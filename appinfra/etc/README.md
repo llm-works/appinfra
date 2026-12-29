@@ -142,6 +142,10 @@ pgserver:
     port: 25433                # Standby server port (required when enabled: true)
 ```
 
+The first start creates the server with `user` as its superuser. After a change of `user`,
+`make pg.server.up` reports that the existing server lacks the role: `make pg.server.clean` removes
+that server with all its data, and the next start creates a new one.
+
 #### Version and Image Configuration
 
 Either `version` or `image` must be specified:

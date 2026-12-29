@@ -50,6 +50,7 @@ STANDARD = {
     "XDG_CONFIG_DIRS",
     # libpq, set for psql
     "PGCONNECT_TIMEOUT",
+    "PGDATABASE",
     "PGPASSWORD",
 }
 # Shell and awk builtins, never environment variables

@@ -368,8 +368,46 @@ class TestClean:
         assert "create_db: true" in run.result.stdout
 
 
-def test_client_commands_use_the_password(tmp_path: Path) -> None:
+class TestRole:
+    """The server's superuser is pgserver.user; one created with another says so."""
+
+    @pytest.mark.parametrize("mode", MODES)
+    def test_a_new_volume_gets_the_role(self, tmp_path: Path, mode: str) -> None:
+        first = _services(_up(tmp_path, mode).compose_file())[0]
+        assert f"POSTGRES_USER={ROLE}" in first["environment"]
+
+    def _failing_up(self, tmp_path: Path, error: str) -> tuple[str, int]:
+        """The output of an up whose probes all fail with *error*, and their number."""
+        env = {"PG_STUB_EXEC_ERROR": error, "_APPINFRA_PG_WAIT_TIMEOUT": "3"}
+        run = run_pg_sh(tmp_path, "up", env=env)
+        assert run.result.returncode == 1
+        output = run.result.stdout + run.result.stderr
+        return output, len(run.exec_log.splitlines())
+
+    def test_a_volume_without_the_role_fails_at_once(self, tmp_path: Path) -> None:
+        error = (
+            'psql: error: connection to server at "127.0.0.1", port 40101 failed: '
+            f'FATAL:  role "{ROLE}" does not exist'
+        )
+        output, probes = self._failing_up(tmp_path, error)
+        assert probes == 1
+        assert f"no role '{ROLE}'" in output
+        assert "pgserver.user" in output and "make pg.server.clean" in output
+
+    def test_any_other_error_is_waited_out(self, tmp_path: Path) -> None:
+        output, probes = self._failing_up(tmp_path, "psql: error: connection refused")
+        assert probes == 3
+        assert "did not become ready within 3s" in output
+
+    def test_the_probe_names_a_database_that_exists(self, tmp_path: Path) -> None:
+        """By default psql takes one named after the role, which may not exist."""
+        probe = _up(tmp_path, "single").exec_log.splitlines()[0]
+        assert "-d postgres" in probe
+
+
+def test_client_commands_get_the_password_and_a_database(tmp_path: Path) -> None:
     run = run_pg_sh(tmp_path, "info", "--short", env={"_APPINFRA_PG_PASS": "pw"})
     assert run.psql_log and all(
-        line == "PGPASSWORD=pw" for line in run.psql_log.splitlines()
+        line == "PGPASSWORD=pw PGDATABASE=postgres"
+        for line in run.psql_log.splitlines()
     )

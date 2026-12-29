@@ -21,7 +21,9 @@ pgserver:
   port: 25432                  # Canonical llm-works local pg port (non-standard, avoids collision
                                # with a local Postgres on 5432). Overridable via
                                # INFRA_PGSERVER_PORT.
-  user: postgres               # Database username (can be overridden with INFRA_PGSERVER_USER)
+  user: postgres               # Database username (can be overridden with INFRA_PGSERVER_USER). The
+                               # server is created with it as superuser; a change needs a new one
+                               # (make pg.server.clean, which deletes all data)
   pass: ''                     # Database password; empty = none. Set it with INFRA_PGSERVER_PASS
   bind: 127.0.0.1              # Host address the server's port listens on. 0.0.0.0 opens it to
                                # other hosts; set a password then

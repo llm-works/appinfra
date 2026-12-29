@@ -37,7 +37,8 @@ ROLE = "app_owner"
 # Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
 # then PG_STUB_OTHERS more names, as on a host running other containers; and
 # every `exec` (the readiness probe and the password statement) with success.
-# Records each exec and its stdin; one without stdin prints PG_STUB_ANSWER.
+# Records each exec and its stdin; one without stdin prints PG_STUB_ANSWER, or
+# fails with PG_STUB_EXEC_ERROR.
 _RUNTIME = """#!/usr/bin/env bash
 case "$1" in
   ps)
@@ -52,6 +53,10 @@ case "$1" in
       printf '\\n' >> "$PG_STUB_DIR/exec.log"
     else
       printf 'exec %s\\n' "$*" >> "$PG_STUB_DIR/exec.log"
+      if [ -n "${PG_STUB_EXEC_ERROR:-}" ]; then
+        printf '%s\\n' "$PG_STUB_EXEC_ERROR" >&2
+        exit 2
+      fi
       printf '%s' "${PG_STUB_ANSWER:-}"
     fi
     exit 0 ;;
@@ -59,12 +64,16 @@ case "$1" in
 esac
 """
 
-# Stands in for the host's psql (info, psql): records the password it was
-# given and reports the server as down, so no test reaches a real server.
+# Stands in for the host's psql (info, psql): records the password and database
+# it was given and reports the server as down, so no test reaches a real server.
 _PSQL = """#!/usr/bin/env bash
-printf 'PGPASSWORD=%s\\n' "${PGPASSWORD-<unset>}" >> "$PG_STUB_DIR/psql.log"
+printf 'PGPASSWORD=%s PGDATABASE=%s\\n' "${PGPASSWORD-<unset>}" "${PGDATABASE-<unset>}" \\
+  >> "$PG_STUB_DIR/psql.log"
 exit 2
 """
+
+# Waiting costs no time: pg.sh pauses between two readiness probes
+_SLEEP = "#!/bin/sh\n"
 
 # Records its arguments and the wire variables of each call that starts services.
 _COMPOSE = """#!/usr/bin/env bash
@@ -98,7 +107,7 @@ class PgShRun:
 
     @property
     def psql_log(self) -> str:
-        """The password each run of the host's psql was given."""
+        """The password and database each run of the host's psql was given."""
         path = self.stub_dir / "psql.log"
         return path.read_text() if path.exists() else ""
 
@@ -135,7 +144,8 @@ def run_pg_sh(
     """Run `pg.sh <verb>` from a project directory under tmp_path."""
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir(exist_ok=True)
-    for name, body in (("runtime", _RUNTIME), ("compose", _COMPOSE), ("psql", _PSQL)):
+    stubs = {"runtime": _RUNTIME, "compose": _COMPOSE, "psql": _PSQL, "sleep": _SLEEP}
+    for name, body in stubs.items():
         script = stub_dir / name
         script.write_text(body)
         script.chmod(0o755)

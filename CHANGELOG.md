@@ -377,6 +377,9 @@ For API stability guarantees and deprecation policy, see
 - Timeouts from `safe_compile`/`safe_match`, shutdown phases and the database handler's critical
   flush are no longer lost when they fire inside a finalizer or gc callback, or are caught inside
   the block: the block raises.
+- The local dev server works with a `pgserver.user` other than `postgres`: its first start creates
+  that user as the superuser. When an existing server lacks the user, `make pg.server.up` says so
+  at once; it timed out after 30s without a reason.
 
 ## [0.15.0] - 2026-11-11
 

@@ -485,7 +485,7 @@ _pg_erase_image_advisory() {
 _pg_wait_container_up() {
     # $1 = container name, $2 = timeout seconds
     local target="$1" timeout="$2"
-    local runtime i
+    local runtime i error
     runtime="$(_pg_container_runtime)"
 
     # Probe over TCP, not the unix socket. On a fresh volume the image
@@ -493,8 +493,15 @@ _pg_wait_container_up() {
     # for init scripts; it answers a socket probe seconds before the real
     # server accepts TCP connections, so a socket probe reports ready early.
     for i in $(seq 1 "${timeout}"); do
-        if ${runtime} exec "${target}" psql -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" -c "SELECT 1" >/dev/null 2>&1; then
+        if error=$(${runtime} exec "${target}" psql -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" \
+            -d postgres -c "SELECT 1" 2>&1 >/dev/null); then
             return 0
+        fi
+        # No use waiting: a volume gets its role when it is initialized
+        if [[ "${error}" == *"role \"${_APPINFRA_PG_USER}\" does not exist"* ]]; then
+            ui_fail "${target} has no role '${_APPINFRA_PG_USER}': its data was created with another pgserver.user"
+            echo "  Set that user again, or start over with make pg.server.clean (appinfra pg erase), which deletes all its data"
+            exit 1
         fi
         if [ $((i % 5)) -eq 0 ]; then
             echo "  still waiting (${i}s elapsed)"
@@ -991,6 +998,8 @@ esac
 if [ -n "${_APPINFRA_PG_PASS:-}" ]; then
     export PGPASSWORD="${_APPINFRA_PG_PASS}"
 fi
+# Their default is a database named after the user, which may not exist
+export PGDATABASE="${PGDATABASE:-postgres}"
 
 case "$cmd" in
     up)        _pg_up ;;

@@ -2,9 +2,9 @@
 # Configure postgres via pgserver.postgres_conf (curated whitelist).
 #
 # pg.sh-orchestrated: reads the _APPINFRA_PG_* wire variables from the
-# environment. CONTAINER_NAME / IMAGE / PORT / PUBLISH_HOST / HBA_FILE are
-# required; the postgres_conf slots default to postgres's built-in values when
-# unset. Not intended for direct `docker compose -f ...` invocation.
+# environment. CONTAINER_NAME / IMAGE / PORT / USER / PUBLISH_HOST / HBA_FILE
+# are required; the postgres_conf slots default to postgres's built-in values
+# when unset. Not intended for direct `docker compose -f ...` invocation.
 #
 # Authentication comes from the mounted pg_hba.conf (trust, or scram when
 # pgserver.pass is set). POSTGRES_HOST_AUTH_METHOD=trust only lets the image
@@ -47,6 +47,8 @@ services:
       - ${_APPINFRA_PG_PUBLISH_HOST:?}:${_APPINFRA_PG_PORT:?}:${_APPINFRA_PG_PORT}
     environment:
       - POSTGRES_HOST_AUTH_METHOD=trust
+      # The superuser of a new volume; an existing one keeps its own
+      - POSTGRES_USER=${_APPINFRA_PG_USER:?}
       - POSTGRES_PASSWORD=${_APPINFRA_PG_PASS:-}
       - PGPORT=${_APPINFRA_PG_PORT}
 
