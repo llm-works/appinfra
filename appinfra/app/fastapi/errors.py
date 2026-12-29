@@ -14,7 +14,7 @@ class StartError(RuntimeError):
 
 
 class StartTimeoutError(StartError, TimeoutError):
-    """A server's subprocess did not serve in time."""
+    """A server did not serve in time."""
 
 
 class ConfigError(Exception):

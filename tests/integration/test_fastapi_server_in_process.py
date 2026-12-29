@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 import sys
 import threading
@@ -19,6 +20,8 @@ import requests
 pytest.importorskip("fastapi")
 
 from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
 
 HOST = "127.0.0.1"
 # Seconds the server may take to start or end; reached only on a failure
@@ -45,15 +48,21 @@ def test_a_failed_bind_raises_start_error() -> None:
     with socket.create_server((HOST, 0)) as taken:
         port = taken.getsockname()[1]
 
-        with pytest.raises(StartError, match=f"did not start on {HOST}:{port}"):
+        with pytest.raises(StartError, match=f"{HOST}:{port}: OSError") as raised:
             _builder(lg, port).build().start()
 
+    assert getattr(raised.value.__cause__, "errno", None) == errno.EADDRINUSE
     assert "server started" not in [c.args[0] for c in lg.info.call_args_list]
 
 
 def test_a_failed_startup_callback_raises_start_error() -> None:
-    with pytest.raises(StartError):
-        _builder(MagicMock()).with_on_startup(_failing).build().start()
+    """Not blamed on an error the program handles as it calls start()."""
+    server = _builder(MagicMock()).with_on_startup(_failing).build()
+    try:
+        raise OSError("the program's")
+    except OSError:
+        with pytest.raises(StartError, match="the app's startup failed"):
+            server.start()
 
 
 def test_a_missing_certificate_raises_start_error() -> None:
@@ -70,7 +79,7 @@ def test_an_exit_of_the_program_during_startup_passes_through() -> None:
     assert raised.value.code == 7
 
 
-def test_it_logs_the_port_it_serves_on_once_it_listens() -> None:
+def test_it_tells_the_port_it_serves_on_once_it_listens() -> None:
     connected: SimpleQueue[tuple[int, int]] = SimpleQueue()
 
     def connect(message: str, extra: dict[str, Any]) -> None:
@@ -89,7 +98,10 @@ def test_it_logs_the_port_it_serves_on_once_it_listens() -> None:
     port, refused = connected.get(timeout=DUE)
     try:
         assert not refused
+        assert server.port == port
+        assert server.is_own_address(HOST, port)
     finally:
         requests.get(f"http://{HOST}:{port}/", timeout=DUE)
         serving.join(DUE)
     assert not serving.is_alive()
+    assert server.port == 0  # the configured one: none serves

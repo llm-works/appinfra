@@ -114,6 +114,7 @@ class Server:
         # Each run, its start and task id, and the addresses it bound, as it serves
         self._ports: Chan[tuple[Run, Bound]] = Chan(None)
         self._bound: tuple[Run, Bound] = ((0, 0), ())  # the last of them taken
+        self._bound_here: Bound = ()  # by start(), serving in the caller's process
         # Set by stop(): a start still under way stops the runs it made
         self._stop_asked = False
         self._app: FastAPI | None = None
@@ -137,6 +138,8 @@ class Server:
 
     def _addresses(self) -> Bound:
         """The current run's (ip, port) per socket; empty while none has reported."""
+        if self._bound_here:
+            return self._bound_here
         with contextlib.suppress(TimeoutError):
             while True:
                 self._bound = self._ports.recv(timeout=0)
@@ -150,16 +153,15 @@ class Server:
 
         Raises RuntimeError in a coroutine, as it blocks on name resolution, and
         with port 0 configured while no run has reported the port the OS picked
-        (see port): before a run serves, between a crash and its restart, and
-        always in in-process mode, where this check does not support port 0.
+        (see port): before a run serves, and between a crash and its restart.
         """
         _refuse_on_a_loop("is_own_address")
         bound = self._addresses() or ((self._config.host, self._config.port),)
         if bound[0][1] == 0:
             raise RuntimeError(
                 "Server.is_own_address(): no serving run has reported the port "
-                "the OS picked for port 0: before a run serves, between a crash "
-                "and its restart, and always in-process"
+                "the OS picked for port 0: before a run serves, or between a "
+                "crash and its restart"
             )
         return any(
             reaches_listener(host, port, bind_host=ip, bind_port=p) for ip, p in bound
@@ -167,7 +169,8 @@ class Server:
 
     @property
     def app(self) -> FastAPI:
-        """The app built here; in subprocess mode, not the one serving."""
+        """An app as a start builds one, to test against say; each start serves
+        its own."""
         if self._app is None:
             self._app = build_app(self._config, self._steps)
         return self._app
@@ -442,10 +445,14 @@ class Server:
             log_config=None,
             **self._config.uvicorn.to_uvicorn_kwargs(),
         )
-        BoundServer(config, self._log_serving).run()
+        try:
+            BoundServer(config, self._on_serving).run()
+        finally:
+            self._bound_here = ()
 
-    async def _log_serving(self, bound: Bound) -> None:
-        """Log that the server listens, and on which port."""
+    async def _on_serving(self, bound: Bound) -> None:
+        """Keep the addresses the server bound, and log that it listens."""
+        self._bound_here = bound
         self._lg.info(
             "server started",
             extra={

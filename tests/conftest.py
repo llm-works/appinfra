@@ -8,6 +8,8 @@ This module provides central pytest configuration, custom markers,
 and shared fixtures for the infra test suite.
 """
 
+import logging
+
 # What multiprocessing imports lazily as a process first starts, imported before
 # any test runs: coverage >= 7.13.3 can drop a module from sys.modules while
 # another thread imports it, failing that import with a KeyError
@@ -204,6 +206,18 @@ def pytest_sessionstart() -> None:
 # =============================================================================
 # Shared Fixtures
 # =============================================================================
+
+
+@pytest.fixture
+def uvicorn_loggers() -> Generator[None, None, None]:
+    """uvicorn's loggers with no handlers yet; put back after the test."""
+    loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
+    before = [(lg.handlers, lg.propagate) for lg in loggers]
+    for lg in loggers:
+        lg.handlers, lg.propagate = [], True
+    yield
+    for lg, (handlers, propagate) in zip(loggers, before, strict=True):
+        lg.handlers, lg.propagate = handlers, propagate
 
 
 @pytest.fixture

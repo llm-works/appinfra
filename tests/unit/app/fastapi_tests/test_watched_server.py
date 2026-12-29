@@ -26,6 +26,8 @@ from appinfra.app.fastapi.runtime.watched_server import (
 )
 from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
 
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
+
 
 def _socket(*name: Any) -> MagicMock:
     """A bound socket whose getsockname() gives *name*."""
@@ -59,14 +61,14 @@ async def _never_started(server: WatchedServer, sockets: Any = None) -> None:
 @pytest.mark.parametrize(
     ("started", "error", "raised"),
     [
-        (False, SystemExit(3), StartError),
+        (False, SystemExit(7), SystemExit),
         (False, OSError("no certificate"), StartError),
         (False, StartTimeoutError("not in time"), StartTimeoutError),
         (True, SystemExit(0), SystemExit),
         (True, OSError("while serving"), OSError),
     ],
 )
-async def test_only_an_end_before_it_serves_is_a_start_error(
+async def test_only_an_error_before_it_serves_is_a_start_error(
     started: bool, error: BaseException, raised: type[BaseException]
 ) -> None:
     server = BoundServer(uvicorn.Config(app=MagicMock()), AsyncMock())
@@ -79,6 +81,21 @@ async def test_only_an_end_before_it_serves_is_a_start_error(
         await server.serve()
 
     assert type(caught.value) is raised
+
+
+@pytest.mark.asyncio
+async def test_the_programs_exit_in_uvicorns_startup_passes_through() -> None:
+    """From a signal handler, say: no failed bind or app is behind it."""
+    server = BoundServer(uvicorn.Config(app=MagicMock()), AsyncMock())
+    server.lifespan = MagicMock(startup_failed=False)
+
+    with (
+        patch.object(uvicorn.Server, "startup", AsyncMock(side_effect=SystemExit(7))),
+        pytest.raises(SystemExit) as raised,
+    ):
+        await server.startup()
+
+    assert raised.value.code == 7
 
 
 @pytest.mark.asyncio

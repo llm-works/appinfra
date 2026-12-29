@@ -28,6 +28,8 @@ from fastapi import Request  # noqa: E402  # after the skip
 
 from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
+
 NAME = "test-service"
 # Seconds a run may take to start or end; reached only on a failure
 DUE = 30.0

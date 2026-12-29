@@ -228,7 +228,11 @@ For API stability guarantees and deprecation policy, see
   once it has no restart left, instead of returning.
 - **Breaking:** the FastAPI server's `start()` in the caller's process raises `StartError` if the
   server does not come up, instead of `SystemExit`, and `ConfigError` for a configuration the other
-  modes refuse too; "server started" is logged once it listens, with the port it bound.
+  modes refuse too; "server started" is logged once it listens, with the port it bound, which
+  `Server.port` gives too with port 0.
+- **Breaking:** `ServerBuilder.with_lifespan()` needs an `@asynccontextmanager` function that yields
+  a mapping or nothing, with or without callbacks. A bare async generator worked without them, any
+  other value was dropped with them; both fail the startup now.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has `start_timeout`
   (`with_start_timeout()`, default 30 s) from its start, the app's build included, to serve or
@@ -340,9 +344,9 @@ For API stability guarantees and deprecation policy, see
 - Requests to a FastAPI app `ServerBuilder` builds no longer fail with `TypeError` under
   opentelemetry-api 1.46: FastAPI's OTel log records, which fail there, are off by default
   (`ApiConfig.telemetry`).
-- A FastAPI server runs a router's own startup and shutdown hooks once, not twice where no callback
-  or lifespan was registered, and what a lifespan yields reaches `request.state` with callbacks
-  registered too. A lifespan needs `@asynccontextmanager`: a bare generator fails in every mode.
+- A FastAPI server runs the startup and shutdown hooks of a router given to `with_router()` once,
+  not twice where no callback or lifespan was registered, and what a lifespan yields reaches
+  `request.state` with callbacks registered too.
 - `cas.Vector.splice()` no longer drops elements when an edit's last new chunk ends exactly where
   the root's entries begin, e.g. an insert at the start of a one-leaf vector.
 - `Ticker.run()` in FLEX mode, the default, ticks as documented and as `try_tick()` does: an

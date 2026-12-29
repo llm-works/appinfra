@@ -46,7 +46,7 @@ class UvicornConfigurer(Generic[P]):
         self._config = parent._api.uvicorn  # the parent's, mutated in place
 
     def with_workers(self, workers: int) -> Self:
-        """Set number of worker processes."""
+        """Set number of worker processes; must be 1."""
         self._config.workers = workers
         return self
 

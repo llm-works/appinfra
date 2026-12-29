@@ -26,6 +26,8 @@ from appinfra.runtime import (
 )
 from appinfra.service import NotReadyError
 
+pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
+
 
 def _not_ready_by(cause: BaseException) -> NotReadyError:
     """The NotReadyError of a run that ended by *cause*."""
@@ -63,15 +65,6 @@ class TestServer:
         assert server.name == "test-server"
         assert server.config is config
         assert server.inbox is None
-
-    def test_the_port_0_error_names_in_process_mode(self, mock_dependencies, mock_lg):
-        """The refusal says in-process mode never reports the port the OS picked."""
-        from appinfra.app.fastapi.runtime.server import Server
-
-        server = Server(mock_lg, name="test", config=ApiConfig(port=0), steps=[])
-
-        with pytest.raises(RuntimeError, match="in-process"):
-            server.is_own_address("localhost", 8123)
 
     def test_is_subprocess_mode_false(self, mock_dependencies, mock_lg):
         """Test is_subprocess_mode without an inbox."""
@@ -728,17 +721,6 @@ def _configure_in_start(config: ApiConfig) -> None:
 @pytest.mark.parametrize("configure", [_configure_as_a_service, _configure_in_start])
 class TestInProcessLogging:
     """uvicorn in the program's own process, whose logging is set up already."""
-
-    @pytest.fixture(autouse=True)
-    def uvicorn_loggers(self):
-        """uvicorn's loggers with no handlers yet; put back after the test."""
-        loggers = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.access")]
-        before = [(lg.handlers, lg.propagate) for lg in loggers]
-        for lg in loggers:
-            lg.handlers, lg.propagate = [], True
-        yield
-        for lg, (handlers, propagate) in zip(loggers, before, strict=True):
-            lg.handlers, lg.propagate = handlers, propagate
 
     def test_the_programs_handlers_stay_open(self, configure):
         handler = logging.StreamHandler()

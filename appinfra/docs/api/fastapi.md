@@ -410,6 +410,9 @@ async def lifespan(app):
 server = ServerBuilder(lg, "myapi").with_lifespan(lifespan).build()
 ```
 
+A lifespan yields nothing, or a mapping, which becomes `request.state`. Any other value fails the
+startup.
+
 #### Request/Response Callbacks
 
 Run callbacks on every request:
@@ -648,7 +651,7 @@ server = ServerBuilder(lg, "myapi").build()
 # Properties
 server.name  # Server name
 server.config  # ApiConfig
-server.app  # FastAPI instance (built on first access)
+server.app  # An app to test against, built on first access; each start serves its own
 server.is_subprocess_mode  # True if IPC is configured
 server.inbox  # A runtime Inbox: requests by key, answered from any thread (subprocess mode)
 server.port  # Port served on; in subprocess mode, the current run's (its first socket's)
@@ -663,9 +666,10 @@ server.stop()  # Stop subprocess
 ```
 
 `start()` in the caller's process raises `StartError` if the server does not come up: its port is
-taken, say, or a startup callback fails; uvicorn logs the reason. "server started" is logged once
-it listens, with the port it bound. It can run on a thread, but `stop()` does not end it there, and
-nothing starts it again after a failure: for a server beside a program's other work, use
+taken, say, or a startup callback fails. The error names a failed bind's `OSError`, its cause; why
+the app's startup failed is in uvicorn's log. "server started" is logged once it listens, with the
+port it bound. It can run on a thread, but `stop()` does not end it there, and nothing starts it
+again after a failure: for a server beside a program's other work, use
 [`build_service()`](#the-server-as-a-service).
 
 ### Subprocess Shutdown

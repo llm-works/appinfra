@@ -48,12 +48,12 @@ class BoundServer(uvicorn.Server):
             super().run(sockets=sockets)
 
     async def serve(self, sockets: list[socket.socket] | None = None) -> None:
-        """Serve until told to exit; StartError for an end before it serves."""
+        """Serve until told to exit; StartError for an error before it serves."""
         try:
             await super().serve(sockets=sockets)
         except StartError:
             raise
-        except (Exception, SystemExit) as e:  # uvicorn exits on a failed bind
+        except Exception as e:
             if self.started:
                 raise
             raise self._not_started(repr(e)) from e
@@ -67,7 +67,14 @@ class BoundServer(uvicorn.Server):
 
     async def _start(self, sockets: list[socket.socket] | None) -> None:
         """Run uvicorn's own startup."""
-        await super().startup(sockets=sockets)
+        try:
+            await super().startup(sockets=sockets)
+        except SystemExit as e:
+            if not self.lifespan.startup_failed:
+                cause = e.__context__  # uvicorn exits in handling the bind's error
+                if cause is None:
+                    raise  # the program's own exit, from a signal handler say
+                raise self._not_started(repr(cause)) from cause
         if not self.started:  # older versions return when the app's startup fails
             raise self._not_started("the app's startup failed")
 
