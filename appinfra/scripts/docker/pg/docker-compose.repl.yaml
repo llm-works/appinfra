@@ -3,9 +3,9 @@
 # fill the named slots below (curated whitelist; see docker-compose.single.yaml).
 #
 # pg.sh-orchestrated: reads the _APPINFRA_PG_* wire variables from the
-# environment. CONTAINER_NAME / IMAGE / PORT / PORT_R / PUBLISH_HOST / HBA_FILE
-# are required; the postgres_conf slots default to postgres's built-in values
-# when unset. Not intended for direct `docker compose -f ...` invocation.
+# environment. CONTAINER_NAME / IMAGE / PORT / PORT_R / USER / PUBLISH_HOST /
+# HBA_FILE are required; the postgres_conf slots default to postgres's built-in
+# values when unset. Not intended for direct `docker compose -f ...` invocation.
 #
 # Both servers take their authentication from the mounted pg_hba.conf: the
 # standby's data directory is a copy of the primary's and would otherwise keep
@@ -53,10 +53,12 @@ services:
       - ${_APPINFRA_PG_PUBLISH_HOST:?}:${_APPINFRA_PG_PORT:?}:${_APPINFRA_PG_PORT}
     environment:
       - POSTGRES_HOST_AUTH_METHOD=trust
+      # The superuser of a new volume; an existing one keeps its own
+      - POSTGRES_USER=${_APPINFRA_PG_USER:?}
       - POSTGRES_PASSWORD=${_APPINFRA_PG_PASS:-}
       - PGPORT=${_APPINFRA_PG_PORT}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d postgres"]
       interval: 5s
       timeout: 5s
       retries: 5

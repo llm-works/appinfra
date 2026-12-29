@@ -142,6 +142,11 @@ pgserver:
     port: 25433                # Standby server port (required when enabled: true)
 ```
 
+The first start creates the server with `user` as its superuser. After a change of `user`,
+`make pg.server.up` reports that the existing server lacks the role. Setting the old user again
+(`postgres`, if appinfra 0.15 or older created the server) keeps its data; `make pg.server.clean`
+removes the server with all its data, and the next start creates a new one.
+
 #### Version and Image Configuration
 
 Either `version` or `image` must be specified:
@@ -321,7 +326,7 @@ dbs:
 |--------|------|---------|-------------|
 | `url` | string | **required** | Database connection URL |
 | `readonly` | boolean | `false` | Enable read-only mode |
-| `create_db` | boolean | `false` | Create database if it doesn't exist |
+| `create_db` | boolean | `false` | Create database if it doesn't exist; `make pg.clean` drops it again |
 | `expire_on_commit` | boolean | `false` | Expire loaded ORM objects when `session()` commits |
 | `extensions` | list | `[]` | PostgreSQL extensions to create (e.g., `vector`, `pg_trgm`) |
 | `pool_size` | integer | `5` | Connection pool size |

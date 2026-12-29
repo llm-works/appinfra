@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -29,6 +30,8 @@ import appinfra
 from ...app.tools import Tool, ToolConfig
 from ...app.tracing.traceable import Traceable
 from ...envelope import Envelope
+from ...errors import DependencyError
+from ...net.address import reaches_listener
 
 _SUPPORTED_POSTGRES_CONF = {
     "max_connections",
@@ -130,6 +133,54 @@ def _project_env(cfg: Any, key: str = "pgserver") -> dict[str, str]:
         "_APPINFRA_PG_WORK_MEM": knobs.get("WORK_MEM", ""),
         "_APPINFRA_PG_AUTOVACUUM": knobs.get("AUTOVACUUM", ""),
     }
+
+
+def _parse_url(entry: str, url: str) -> tuple[str, int, str]:
+    """The host, port and database the application connects to with an entry's URL."""
+    # Imported here: the other pg verbs work without the sql extra
+    try:
+        from sqlalchemy import exc, make_url
+    except ImportError as e:
+        raise DependencyError("sqlalchemy", "sql", "reading the dbs URLs") from e
+
+    try:
+        parsed = make_url(url)
+        _, args = parsed.get_dialect()().create_connect_args(parsed)
+        port = int(args.get("port", 5432))
+    except (ValueError, exc.ArgumentError):
+        # Without the cause: its message can quote the password
+        raise ValueError(f"dbs.{entry}.url is not a valid database URL") from None
+    # libpq connects to hostaddr, if given; host is then only a name
+    host = args.get("hostaddr") or args.get("host", "")
+    # Quoted, as pg.sh splits its list of names at spaces
+    return host, port, quote(args.get("dbname", ""))
+
+
+def _created_databases(cfg: Any, key: str = "pgserver") -> dict[str, str]:
+    """The databases the project creates on the server, by their ``dbs`` entry.
+
+    These are its own to drop: an entry creates its database if it sets
+    ``create_db`` and is not readonly.
+    """
+    # Where the server listens: its host may name another machine
+    bind = str(cfg.get(f"{key}.bind", "") or "127.0.0.1")
+    server_port = int(cfg.get(f"{key}.port", 0) or 5432)
+    created = {}
+    for name, entry in (cfg.get("dbs", {}) or {}).items():
+        if not entry or entry.get("create_db") is not True or entry.get("readonly"):
+            continue
+        url = _plain(entry.get("url"))
+        if not url:
+            continue
+        host, port, database = _parse_url(name, url)
+        if reaches_listener(host, port, bind_host=bind, bind_port=server_port):
+            created[name] = database
+    return created
+
+
+def _databases_env(databases: Iterable[str]) -> dict[str, str]:
+    """The wire variable that tells pg.sh clean what to drop."""
+    return {"_APPINFRA_PG_DATABASES": " ".join(dict.fromkeys(databases))}
 
 
 def _detect_runtime_env() -> dict[str, str]:
@@ -372,11 +423,11 @@ class PgStatusTool(_PgVerbTool):
 
 
 class PgCleanTool(_PgVerbTool):
-    """Drop the databases named by --db (server keeps running)."""
+    """Drop databases the project creates (server keeps running)."""
 
     VERB = "clean"
     NAME = "clean"
-    HELP = "Drop the databases named by --db (server keeps running)"
+    HELP = "Drop databases the project creates (server keeps running)"
 
     def add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add repeatable --db flag."""
@@ -385,12 +436,31 @@ class PgCleanTool(_PgVerbTool):
             action="append",
             default=[],
             metavar="NAME",
-            help="Database to drop (repeatable). Required for `clean`.",
+            help="`dbs.<name>` entry whose database to drop; it must have "
+            "create_db: true and be on the pgserver (repeatable, required)",
         )
 
-    def _extra_env(self) -> dict[str, str]:
-        """Project --db list into the _APPINFRA_PG_DATABASES allowlist."""
-        return {"_APPINFRA_PG_DATABASES": " ".join(self.args.db)}
+    def run(self, **kwargs: Any) -> int:
+        """Drop the databases of the --db entries, or none if one is refused."""
+        cfg = self.app.config
+        if not _pgserver_configured(cfg):
+            return _report_no_pgserver(self.VERB)
+        try:
+            created = _created_databases(cfg)
+        except (DependencyError, ValueError) as e:
+            print(f"appinfra pg clean: {e}", file=sys.stderr)
+            return 2
+        refused = [name for name in self.args.db if name not in created]
+        if refused or not self.args.db:
+            what = f"cannot drop {', '.join(refused)}" if refused else "--db is missing"
+            print(
+                f"appinfra pg clean: {what}; dbs entries that create a database on "
+                f"this server: {', '.join(created) or '(none)'}",
+                file=sys.stderr,
+            )
+            return 2
+        databases = _databases_env(created[name] for name in self.args.db)
+        return _exec_pg(cfg, self.VERB, extra_env=databases)
 
 
 # Exact resource names touched by `pg erase` for a given pgserver.name.
@@ -414,51 +484,36 @@ def _resolve_preview_runtime() -> str | None:
 
 
 class _QueryUnavailableError(Exception):
-    """Runtime query failed (timeout, missing binary); caller should fall
-    through to pg.sh rather than assume 'resource absent'."""
+    """A runtime query failed, which says nothing about the resource."""
 
 
-def _run_query(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    """Read-only runtime query with a short timeout."""
-    return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
+def _run_query(cmd: list[str]) -> list[str]:
+    """The output lines of a read-only runtime query, with a short timeout."""
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise _QueryUnavailableError(str(e)) from e
+    if out.returncode != 0:
+        raise _QueryUnavailableError(out.stderr.strip() or f"exit {out.returncode}")
+    return out.stdout.strip().splitlines()
 
 
 def _container_status(runtime: str, name: str) -> str | None:
     """Container status line if the container exists (any state), else None.
     Uses regex-anchored name filter so `${name}-primary` doesn't spuriously
     match a query for `${name}`."""
-    try:
-        out = _run_query(
-            [
-                runtime,
-                "ps",
-                "-a",
-                "--filter",
-                f"name=^{name}$",
-                "--format",
-                "{{.Status}}",
-            ]
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise _QueryUnavailableError(str(e)) from e
-    if out.returncode != 0:
-        raise _QueryUnavailableError(out.stderr.strip() or f"exit {out.returncode}")
-    line = out.stdout.strip().splitlines()
-    return line[0] if line else None
+    query = [runtime, "ps", "-a", "--filter", f"name=^{name}$"]
+    lines = _run_query([*query, "--format", "{{.Status}}"])
+    return lines[0] if lines else None
 
 
 def _resource_exists(runtime: str, kind: str, name: str) -> bool:
-    """True iff `runtime <kind> inspect <name>` returns 0. Portable across
-    podman and docker (both use exit code 0/1 for present/absent)."""
-    try:
-        r = _run_query([runtime, kind, "inspect", name])
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise _QueryUnavailableError(str(e)) from e
-    if r.returncode == 0:
-        return True
-    if "no such" in r.stderr.lower():
-        return False
-    raise _QueryUnavailableError(r.stderr.strip() or f"exit {r.returncode}")
+    """True iff the runtime lists a volume or network of exactly this name."""
+    # Not `inspect`: it fails for a missing one as for any error, and the
+    # messages that tell them apart differ between runtimes
+    return name in _run_query([runtime, kind, "ls", "--format", "{{.Name}}"])
 
 
 def _gather_erase_targets(
@@ -594,15 +649,17 @@ class PgEraseTool(_PgVerbTool):
     def _interactive_gate(self, cfg: Any, name: str) -> int | None:
         """Render the preview and prompt. Return None to signal 'proceed
         with erase', or an int exit code to signal the request is fully
-        resolved here (no-op, non-tty refusal, aborted confirm). No
-        runtime → return None so pg.sh's own pre-flight fires and reports."""
+        resolved here (no-op, failed preview, non-tty refusal, aborted
+        confirm). No runtime → return None so pg.sh's own pre-flight fires
+        and reports."""
         runtime = _resolve_preview_runtime()
         if runtime is None:
             return None
         try:
             containers, volumes, networks = _gather_erase_targets(runtime, name)
-        except _QueryUnavailableError:
-            return None  # Query failed; fall through to pg.sh
+        except _QueryUnavailableError as e:
+            print(f"appinfra pg erase: no preview, so no erase: {e}", file=sys.stderr)
+            return 1
         if not (containers or volumes or networks):
             print(
                 f"\nNothing to erase — pgserver instance '{name}' has no "

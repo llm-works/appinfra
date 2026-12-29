@@ -269,6 +269,10 @@ For API stability guarantees and deprecation policy, see
   skipped instead of probed at `127.0.0.1:25432`.
 - `pg.server.up.repl` and `pg.standby` are always defined; without `pgserver.replica.enabled`
   they stop with a message naming the setting.
+- **Breaking:** `make pg.clean` drops the databases of the `dbs` entries with `create_db: true` on
+  the `pgserver`, where it dropped none without `APPINFRA_PG_DATABASES`; it lists them, then asks.
+  `appinfra pg clean --db` takes the name of such an entry, not of a database. Both work inside
+  the server's container, which has to be running.
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
@@ -310,6 +314,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
   `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
+- **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and
+  `APPINFRA_PG_DATABASES`. Set `user` and `host` under `pgserver` (or `INFRA_PGSERVER_USER` and
+  `INFRA_PGSERVER_HOST`), and `create_db: true` on the `dbs` entries `make pg.clean` is to drop.
 
 ### Fixed
 - A signal during a `with Ticker(...)` block could hang the program: its handler set a
@@ -371,6 +378,19 @@ For API stability guarantees and deprecation policy, see
 - Timeouts from `safe_compile`/`safe_match`, shutdown phases and the database handler's critical
   flush are no longer lost when they fire inside a finalizer or gc callback, or are caught inside
   the block: the block raises.
+- The local dev server works with a `pgserver.user` other than `postgres`: its first start creates
+  that user as the superuser. When an existing server lacks the user, `make pg.server.up` says so
+  at once; it timed out after 30s without a reason. Servers created before have `postgres`.
+- `make pg.server.down`, `pg.server.wait.down` and `pg.server.clean` fail with the container
+  runtime's error when it does not answer, instead of reporting the server as down or erased.
+  `pg.server.clean` also fails when a volume of the server cannot be removed.
+- `make pg.info` no longer reports a running server as down when the shell's `PGDATABASE` names a
+  database it does not have.
+- `appinfra pg erase` asks for confirmation after `appinfra pg down` too; under Podman it erased the
+  server's data right away. Without `--yes` it erases nothing when it cannot query the runtime.
+- `make check` no longer fails now and then, with every test passed, in a project whose pytest
+  `filterwarnings` makes warnings errors: two pytest runs cleaning up the same old temp folder made
+  pytest warn `(rm_rf) error removing`.
 
 ## [0.15.0] - 2026-11-11
 

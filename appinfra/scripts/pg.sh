@@ -28,7 +28,7 @@
 #   _APPINFRA_PG_SHARED_PRELOAD_LIBRARIES  postgres_conf: shared_preload_libraries (optional)
 #   _APPINFRA_PG_WORK_MEM           postgres_conf: work_mem (optional)
 #   _APPINFRA_PG_AUTOVACUUM         postgres_conf: autovacuum (optional)
-#   _APPINFRA_PG_DATABASES          space-separated allowlist of databases the `clean` verb may drop
+#   _APPINFRA_PG_DATABASES          space-separated databases the `clean` verb drops
 #   _APPINFRA_PG_MODE               "single" | "repl" — target mode for `up` / `reboot`
 #   _APPINFRA_PG_WAIT               "0" to skip readiness/teardown wait on up/down/reboot
 #   _APPINFRA_PG_WAIT_TIMEOUT       wait-up / wait-down loop timeout in seconds (default 30)
@@ -201,10 +201,11 @@ _pg_compose_run() {
 # `<runtime> ps [ps-args...]`. The listing is read in full before matching: with
 # pipefail, `ps | grep -q` fails when grep stops at its match while ps is still
 # writing (ps dies of SIGPIPE), so a listed container would count as absent.
+# A ps that fails says nothing about the container: the script ends with its error.
 _pg_container_listed() {
     local runtime="$1" pattern="$2" names
     shift 2
-    names="$(${runtime} ps "$@" --format '{{.Names}}' 2>/dev/null || true)"
+    names="$(${runtime} ps "$@" --format '{{.Names}}')" || exit 1
     grep -qE "^(${pattern})$" <<<"${names}"
 }
 
@@ -427,11 +428,14 @@ _pg_logs() {
 _pg_erase() {
     : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
 
-    local runtime name
+    local runtime name volumes vol
     runtime="$(_pg_container_runtime)"
     name="${_APPINFRA_PG_CONTAINER_NAME}"
+    # Before any removal, so that a runtime that does not answer ends it here
+    volumes="$(${runtime} volume ls --format '{{.Name}}')" || exit 1
 
-    # Containers: explicit names, single-mode + replication-mode.
+    # Containers: explicit names, single-mode + replication-mode. Errors are
+    # ignored, as most don't exist; one that stays keeps its volume in use.
     ui_running "Stopping containers..."
     ${runtime} stop "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
     ${runtime} rm -f "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
@@ -439,12 +443,15 @@ _pg_erase() {
     # Volumes: enumerate the exact set compose creates for this instance
     # (project=${name}, volumes pgdata / pgdata_primary / pgdata_standby).
     # Substring filters could catch unrelated volumes like ${name}-backup.
+    # They hold the data: one that cannot be removed ends erase with the error.
     ui_running "Removing volumes..."
     for vol in "${name}_pgdata" "${name}_pgdata_primary" "${name}_pgdata_standby"; do
-        ${runtime} volume rm "${vol}" 2>/dev/null || true
+        if grep -qxF "${vol}" <<<"${volumes}"; then
+            ${runtime} volume rm "${vol}" || exit 1
+        fi
     done
 
-    # Networks: compose creates ${project}_default; same rationale as volumes.
+    # Networks: compose creates ${project}_default, matched by its exact name too.
     ui_running "Removing networks..."
     ${runtime} network rm "${name}_default" 2>/dev/null || true
 
@@ -485,7 +492,7 @@ _pg_erase_image_advisory() {
 _pg_wait_container_up() {
     # $1 = container name, $2 = timeout seconds
     local target="$1" timeout="$2"
-    local runtime i
+    local runtime i error
     runtime="$(_pg_container_runtime)"
 
     # Probe over TCP, not the unix socket. On a fresh volume the image
@@ -493,8 +500,16 @@ _pg_wait_container_up() {
     # for init scripts; it answers a socket probe seconds before the real
     # server accepts TCP connections, so a socket probe reports ready early.
     for i in $(seq 1 "${timeout}"); do
-        if ${runtime} exec "${target}" psql -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" -c "SELECT 1" >/dev/null 2>&1; then
+        if error=$(${runtime} exec "${target}" psql -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" \
+            -d postgres -c "SELECT 1" 2>&1 >/dev/null); then
             return 0
+        fi
+        # No use waiting: a volume gets its role when it is initialized
+        if [[ "${error}" == *"role \"${_APPINFRA_PG_USER}\" does not exist"* ]]; then
+            ui_fail "${target} has no role '${_APPINFRA_PG_USER}': the server was created with another user"
+            echo "  To keep its data, set pgserver.user to that user (postgres, if appinfra 0.15 or older created it)"
+            echo "  To start over, run make pg.server.clean (appinfra pg erase), which deletes all its data"
+            exit 1
         fi
         if [ $((i % 5)) -eq 0 ]; then
             echo "  still waiting (${i}s elapsed)"
@@ -570,25 +585,18 @@ _pg_wait_down() {
     : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
     : "${_APPINFRA_PG_WAIT_TIMEOUT:=30}"
 
-    local runtime i present_count noun
+    local runtime i containers="${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?"
     runtime="$(_pg_container_runtime)"
 
-    # Count matching containers up front so the wait line pluralizes
-    # correctly (single mode → 1, repl → 2) — and skip the "Waiting…"
-    # line entirely when nothing is there (idempotent no-op path).
-    present_count=$(
-        ${runtime} ps -a --format '{{.Names}}' 2>/dev/null \
-            | grep -cE "^${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?$" || true
-    )
-    if [ "$present_count" -eq 0 ]; then
+    # No "Waiting…" line when nothing is there (idempotent no-op path)
+    if ! _pg_container_listed "${runtime}" "${containers}" -a; then
         ui_ok "Server is DOWN"
         return 0
     fi
-    [ "$present_count" -eq 1 ] && noun="container" || noun="containers"
 
-    ui_running "Waiting for ${_APPINFRA_PG_CONTAINER_NAME} ${noun} to be removed..."
+    ui_running "Waiting for ${_APPINFRA_PG_CONTAINER_NAME} containers to be removed..."
     for i in $(seq 1 "${_APPINFRA_PG_WAIT_TIMEOUT}"); do
-        if ! _pg_container_listed "${runtime}" "${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?" -a; then
+        if ! _pg_container_listed "${runtime}" "${containers}" -a; then
             ui_ok "Server is DOWN"
             return 0
         fi
@@ -597,13 +605,7 @@ _pg_wait_down() {
         fi
         sleep 1
     done
-    # Recount so the failure message reflects what actually remained.
-    present_count=$(
-        ${runtime} ps -a --format '{{.Names}}' 2>/dev/null \
-            | grep -cE "^${_APPINFRA_PG_CONTAINER_NAME}(-primary|-standby)?$" || true
-    )
-    [ "$present_count" -eq 1 ] && noun="container" || noun="containers"
-    ui_fail "${noun} for ${_APPINFRA_PG_CONTAINER_NAME} still present after teardown"
+    ui_fail "containers for ${_APPINFRA_PG_CONTAINER_NAME} still present after teardown"
     exit 1
 }
 
@@ -815,6 +817,8 @@ _pg_info() {
     fi
 
     _pg_require_env
+    # The one the shell names may be missing on a server that is up
+    export PGDATABASE=postgres
     _pg_check_status
 
     if [ "$short_mode" = true ]; then
@@ -825,46 +829,54 @@ _pg_info() {
 }
 
 # ---------------------------------------------------------------------------
-# clean — drop configured databases (allowlisted via _APPINFRA_PG_DATABASES)
+# clean — drop the project's databases (listed in _APPINFRA_PG_DATABASES)
+#
+# Scope guarantee, as for erase: psql runs inside the container named after
+# $_APPINFRA_PG_CONTAINER_NAME, never against $_APPINFRA_PG_HOST, so no other
+# server can lose a database.
 # ---------------------------------------------------------------------------
 
 _pg_clean() {
-    : "${_APPINFRA_PG_HOST:?_APPINFRA_PG_HOST required}"
-    : "${_APPINFRA_PG_PORT:?_APPINFRA_PG_PORT required}"
+    : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
     : "${_APPINFRA_PG_USER:?_APPINFRA_PG_USER required}"
 
     if [ -z "${_APPINFRA_PG_DATABASES:-}" ]; then
-        echo "no databases configured"
+        echo "nothing to clean: no dbs entry with create_db: true on this server"
+        return 0
+    fi
+    # The names go into SQL, between double quotes
+    local unsupported
+    unsupported=$(tr ' ' '\n' <<< "${_APPINFRA_PG_DATABASES}" | grep -Evx '[A-Za-z0-9_.-]*' || true)
+    if [ -n "${unsupported}" ]; then
+        ui_fail "cannot drop databases with other characters than A-Z a-z 0-9 _ . - in their name: ${unsupported//$'\n'/ }"
+        return 1
+    fi
+    if [ "${1:-}" = "--list" ]; then
+        echo "databases to drop on pgserver '${_APPINFRA_PG_CONTAINER_NAME}': ${_APPINFRA_PG_DATABASES}"
         return 0
     fi
 
+    local target="${_APPINFRA_PG_CONTAINER_NAME}" running_mode
+    running_mode="$(_pg_detect_running_mode)"
+    case "${running_mode}" in
+        repl) target="${target}-primary" ;;
+        none)
+            ui_fail "pgserver '${target}' is not running; start it to clean its databases"
+            return 1
+            ;;
+    esac
+    local psql=("$(_pg_container_runtime)" exec "${target}"
+        psql -X -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" -d postgres)
+
     ui_running "Cleaning pg databases..."
-    local db exists failed=0
-    set -f  # disable pathname expansion for the loop
+    local db failed=0
     for db in ${_APPINFRA_PG_DATABASES}; do
-        set +f
-        if ! echo "${db}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
-            ui_warn "skipping unsafe database name: ${db}"
-            continue
-        fi
-        if ! exists=$(psql -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-            -d postgres -XtAc "SELECT 1 FROM pg_database WHERE datname='${db}'" 2>&1); then
-            ui_fail "error checking ${db}: ${exists}"
+        ui_running "  dropping db ${db}..."
+        if ! "${psql[@]}" -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE)"; then
+            ui_fail "failed to drop ${db}"
             failed=1
-            continue
-        fi
-        if [ "${exists}" = "1" ]; then
-            ui_running "  dropping db ${db}..."
-            if ! psql -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-                -d postgres -c "DROP DATABASE \"${db}\" WITH (FORCE)"; then
-                ui_fail "failed to drop ${db}"
-                failed=1
-            fi
-        else
-            ui_pending "database ${db} not found"
         fi
     done
-    set +f
     if [ "${failed}" = "1" ]; then
         ui_fail "cleaning pg databases finished with errors"
         return 1
@@ -910,8 +922,8 @@ _pg_psql() {
             ;;
     esac
 
-    _pg_check_status
-    _pg_info_short
+    PGDATABASE=postgres _pg_check_status
+    PGDATABASE=postgres _pg_info_short
     echo ""
     if [ "${target}" = "standby" ]; then
         echo "Connecting to standby server (read-only)..."
@@ -949,7 +961,8 @@ commands:
   info [--short]    server + database status (comprehensive or one-line summary)
   erase             remove this instance's containers, volumes, networks (destructive;
                     images are never touched — see the post-erase advisory)
-  clean             drop databases in _APPINFRA_PG_DATABASES allowlist (server keeps running)
+  clean [--list]    drop the databases in _APPINFRA_PG_DATABASES (server keeps running);
+                    --list only prints them
   psql [--target primary|standby]
                     interactive psql shell (default primary; standby is read-only)
   top               pg_top for the primary server
@@ -974,11 +987,13 @@ case "$cmd" in
     *) _pg_ensure_runtime || exit $? ;;
 esac
 
-# The host's psql and pg_top (info, clean, psql, top) authenticate with the
+# The host's psql and pg_top (info, psql, top) authenticate with the
 # configured password; without one the server trusts them.
 if [ -n "${_APPINFRA_PG_PASS:-}" ]; then
     export PGPASSWORD="${_APPINFRA_PG_PASS}"
 fi
+# Their default is a database named after the user, which may not exist
+export PGDATABASE="${PGDATABASE:-postgres}"
 
 case "$cmd" in
     up)        _pg_up ;;
@@ -989,7 +1004,7 @@ case "$cmd" in
     wait-down) _pg_wait_down ;;
     info)      _pg_info "$@" ;;
     erase)     _pg_erase ;;
-    clean)     _pg_clean ;;
+    clean)     _pg_clean "$@" ;;
     psql)      _pg_psql "$@" ;;
     top)       _pg_top ;;
     -h | --help | help) _pg_usage ;;

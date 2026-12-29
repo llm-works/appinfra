@@ -117,7 +117,7 @@ config = {
 |--------|------|---------|-------------|
 | `url` | string | required | Database connection URL |
 | `readonly` | boolean | false | Enable read-only mode |
-| `create_db` | boolean | false | Create database if it doesn't exist |
+| `create_db` | boolean | false | Create database if it doesn't exist; `make pg.clean` drops it again |
 | `pool_size` | integer | 5 | Connection pool size |
 | `max_overflow` | integer | 10 | Maximum overflow connections |
 | `pool_timeout` | integer | 30 | Pool timeout in seconds |

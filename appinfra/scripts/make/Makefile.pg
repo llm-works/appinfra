@@ -9,9 +9,6 @@
 # Configuration variables (set in Makefile before include):
 #   APPINFRA_PG_CONFIG_FILE - Config filename (empty = use APPINFRA_DEFAULT_CONFIG_FILE)
 #   APPINFRA_PG_CONFIG_KEY  - Key in YAML for postgres config (default: pgserver)
-#   APPINFRA_PG_DATABASES   - Space-separated list of databases to manage (default: empty)
-#   APPINFRA_PG_HOST        - PostgreSQL host (default: 127.0.0.1)
-#   APPINFRA_PG_USER        - PostgreSQL user (default: postgres)
 #
 # The config file loads when a pg target runs, the way the application loads
 # it: !include resolves and INFRA_* overrides apply (INFRA_PGSERVER_PASS, ...),
@@ -23,7 +20,9 @@
 #   pgserver:
 #     name: myapp-pg
 #     version: "18"          # Required unless image is specified
+#     host: 127.0.0.1        # Optional: address pg, pg.info and pg.top connect to (default 127.0.0.1)
 #     port: 5432
+#     user: postgres         # Optional: superuser the server is created with (default postgres)
 #     image: pgvector/pgvector:pg18  # Optional: custom Docker image
 #     bind: 127.0.0.1        # Optional: host address the port listens on (default 127.0.0.1)
 #     pass: ''               # Optional: set (INFRA_PGSERVER_PASS) to require a password
@@ -39,6 +38,7 @@
 #   dbs:
 #     main:
 #       url: "postgresql://..."
+#       create_db: true      # Optional: the project creates it, and pg.clean drops it
 #       extensions:          # Optional: CREATE EXTENSION per database
 #         - vector
 #         - timescaledb
@@ -64,14 +64,7 @@ _APPINFRA_PG_CONFIG_PATH = $(APPINFRA_ETC_DIR)/$(or $(APPINFRA_PG_CONFIG_FILE),$
 # Loading it here, while make parses, would cost every make invocation ~0.1s.
 _APPINFRA_PG = $(PYTHON) -m appinfra.cli.tools.pg_make "$(_APPINFRA_PG_CONFIG_PATH)" "$(APPINFRA_PG_CONFIG_KEY)"
 
-# Make's own settings reach pg_make as wire variables, and win over the config
-# (internal contract; the underscore prefix marks it as subject to change and
-# distinct from the public APPINFRA_PG_* / INFRA_PGSERVER_* configuration surface).
-# APPINFRA_CONTAINER_CMD is exported in Makefile.config.
-_APPINFRA_PG_HOST      := $(APPINFRA_PG_HOST)
-_APPINFRA_PG_USER      := $(APPINFRA_PG_USER)
-_APPINFRA_PG_DATABASES := $(APPINFRA_PG_DATABASES)
-export _APPINFRA_PG_HOST _APPINFRA_PG_USER _APPINFRA_PG_DATABASES
+# The container runtime is a make setting; the server comes from the config alone
 export APPINFRA_COMPOSE_CMD APPINFRA_CONTAINER_CMD
 
 ##@ Postgres
@@ -104,7 +97,7 @@ pg.server.logs: ## tails postgres server logs (auto-detects mode)
 	@$(_APPINFRA_PG) logs
 .PHONY: pg.server.logs
 
-pg.server.clean: areyousure ## removes all postgres containers, volumes, images, and networks (WARNING: deletes all data)
+pg.server.clean: areyousure ## removes the postgres server: containers, volumes and network (WARNING: deletes all data)
 	@$(MAKE) pg.server.clean.internal
 .PHONY: pg.server.clean
 
@@ -133,11 +126,13 @@ pg.info.short: ## short status summary
 	@$(_APPINFRA_PG) info --short
 .PHONY: pg.info.short
 
-pg.clean.internal:: ## drops all configured databases (no confirmation; for downstream chaining)
+pg.clean.internal:: ## drops the project's databases, as pg.clean (no confirmation; for downstream chaining)
 	@$(_APPINFRA_PG) clean
 .PHONY: pg.clean.internal
 
-pg.clean:: areyousure ## cleans all databases (with confirmation)
+pg.clean:: ## drops the project's databases: dbs entries with create_db (with confirmation)
+	@$(_APPINFRA_PG) clean --list
+	@$(MAKE) areyousure
 	@$(MAKE) pg.clean.internal
 .PHONY: pg.clean
 

@@ -35,35 +35,63 @@ PORT_R = "40102"
 ROLE = "app_owner"
 
 # Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
-# then PG_STUB_OTHERS more names, as on a host running other containers; and
-# every `exec` (the readiness probe and the password statement) with success.
-# Records each exec and its stdin.
+# then PG_STUB_OTHERS more names, as on a host running other containers; and every
+# `exec` (the readiness probe and the password statement) with success.
+# Records each exec and its stdin, and warns on stderr, as podman does on some
+# hosts; one without stdin fails with PG_STUB_EXEC_ERROR, if set.
+# Lists the volumes named in PG_STUB_VOLUMES and records each other volume
+# command, which fails with PG_STUB_VOLUME_ERROR, if set.
+# With PG_STUB_RUNTIME_ERROR every command fails, as without a daemon.
 _RUNTIME = """#!/usr/bin/env bash
+if [ -n "${PG_STUB_RUNTIME_ERROR:-}" ]; then
+  printf '%s\\n' "$PG_STUB_RUNTIME_ERROR" >&2
+  exit 1
+fi
 case "$1" in
   ps)
     for name in ${PG_STUB_RUNNING:-}; do printf '%s\\n' "$name"; done
     for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
     exit 0 ;;
+  volume)
+    if [ "$2" = "ls" ]; then
+      for name in ${PG_STUB_VOLUMES:-}; do printf '%s\\n' "$name"; done
+      exit 0
+    fi
+    printf '%s\\n' "$*" >> "$PG_STUB_DIR/volume.log"
+    if [ -n "${PG_STUB_VOLUME_ERROR:-}" ]; then
+      printf '%s\\n' "$PG_STUB_VOLUME_ERROR" >&2
+      exit 2
+    fi
+    exit 0 ;;
   exec)
     shift
+    echo 'level=warning msg="stub"' >&2
     if [ "$1" = "-i" ]; then
       printf 'exec %s\\n' "$*" >> "$PG_STUB_DIR/exec.log"
       cat >> "$PG_STUB_DIR/exec.log"
       printf '\\n' >> "$PG_STUB_DIR/exec.log"
     else
       printf 'exec %s\\n' "$*" >> "$PG_STUB_DIR/exec.log"
+      if [ -n "${PG_STUB_EXEC_ERROR:-}" ]; then
+        printf '%s\\n' "$PG_STUB_EXEC_ERROR" >&2
+        exit 2
+      fi
     fi
     exit 0 ;;
   *) exit 0 ;;
 esac
 """
 
-# Stands in for the host's psql (info, clean, psql): records the password it was
-# given and reports the server as down, so no test reaches a real server.
+# Stands in for the host's psql (info, psql): records the password and database
+# it was given and reports the server as down, so no test reaches a real server.
 _PSQL = """#!/usr/bin/env bash
-printf 'PGPASSWORD=%s\\n' "${PGPASSWORD-<unset>}" >> "$PG_STUB_DIR/psql.log"
+printf 'PGPASSWORD=%s PGDATABASE=%s\\n' "${PGPASSWORD-<unset>}" "${PGDATABASE-<unset>}" \\
+  >> "$PG_STUB_DIR/psql.log"
 exit 2
 """
+
+# Waiting costs no time: pg.sh pauses between two readiness probes
+_SLEEP = "#!/bin/sh\n"
 
 # Records its arguments and the wire variables of each call that starts services.
 _COMPOSE = """#!/usr/bin/env bash
@@ -97,7 +125,7 @@ class PgShRun:
 
     @property
     def psql_log(self) -> str:
-        """The password each run of the host's psql was given."""
+        """The password and database each run of the host's psql was given."""
         path = self.stub_dir / "psql.log"
         return path.read_text() if path.exists() else ""
 
@@ -134,7 +162,8 @@ def run_pg_sh(
     """Run `pg.sh <verb>` from a project directory under tmp_path."""
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir(exist_ok=True)
-    for name, body in (("runtime", _RUNTIME), ("compose", _COMPOSE), ("psql", _PSQL)):
+    stubs = {"runtime": _RUNTIME, "compose": _COMPOSE, "psql": _PSQL, "sleep": _SLEEP}
+    for name, body in stubs.items():
         script = stub_dir / name
         script.write_text(body)
         script.chmod(0o755)

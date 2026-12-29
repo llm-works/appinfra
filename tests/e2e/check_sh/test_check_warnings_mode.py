@@ -29,6 +29,17 @@ _EXIT_WARNING_TEST = (
     '    """Registers the late call."""\n'
     "    atexit.register(_late)\n"
 )
+# pytest's own warning, at the end of a run, when another run is cleaning up the same old
+# temp folder
+_CLEANUP_RACE_CONFTEST = (
+    '"""Suites, and a run that ends in the race."""\n\n'
+    "import warnings\n\nimport pytest\n\n"
+    'pytest_plugins = ["appinfra.pytest_suites"]\n\n\n'
+    "def pytest_sessionfinish() -> None:\n"
+    '    """Warn as pytest\'s cleanup does."""\n'
+    '    text = "(rm_rf) error removing /tmp/garbage-1\\nDirectory not empty"\n'
+    "    warnings.warn(pytest.PytestWarning(text), stacklevel=1)\n"
+)
 # ruff warns about linter settings at the top level of [tool.ruff], and still exits 0
 _RUFF_TOP_LEVEL = '[tool.ruff]\nselect = ["E"]\n\n'
 
@@ -39,13 +50,14 @@ def _check(
     test: str = _PLAIN_TEST,
     pyproject: str = "",
     args: tuple[str, ...] = (),
+    conftest: str = _CONFTEST,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run check.sh over a package and one unit test; return the run and the interpreter
     command lines it ran, recorded by a wrapper given as PYTHON."""
     (project / "pkg").mkdir()
     (project / "pkg" / "__init__.py").write_text('"""A package for the check."""\n')
     (project / "tests" / "unit").mkdir(parents=True)
-    (project / "tests" / "conftest.py").write_text(_CONFTEST)
+    (project / "tests" / "conftest.py").write_text(conftest)
     (project / "tests" / "unit" / "test_unit.py").write_text(test)
     # Set as appinfra sets it: unset, pytest-asyncio warns at configure, an error in strict mode
     (project / "pyproject.toml").write_text(
@@ -80,6 +92,12 @@ def test_a_test_check_takes_the_mode_from_its_own_run(tmp_path: Path) -> None:
     assert result.returncode != 0, output
     assert "filterwarnings makes every warning an error" in output, output
     assert _probes(calls) == [], _probes(calls)
+
+
+def test_a_race_in_pytests_cleanup_fails_no_check(tmp_path: Path) -> None:
+    """Runs side by side share the temp folder pytest cleans up as each ends."""
+    result, _ = _check(tmp_path, "error", conftest=_CLEANUP_RACE_CONFTEST)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # The display of make check, and the plain text of check.ci

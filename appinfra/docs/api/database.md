@@ -168,7 +168,7 @@ A password left plain stays plain everywhere. See
 | `pool_recycle` | int | 3600 | Connection recycle time in seconds |
 | `pool_pre_ping` | bool | true | Enable connection health checks |
 | `readonly` | bool | false | Read-only mode |
-| `create_db` | bool | false | Create database if not exists |
+| `create_db` | bool | false | Create database if not exists; `make pg.clean` drops it again |
 | `expire_on_commit` | bool | false | Expire loaded ORM objects when `session()` commits (see [Returning ORM Objects](#returning-orm-objects)) |
 | `extensions` | list | [] | PostgreSQL extensions to create |
 | `schema` | string | null | PostgreSQL schema for isolation |
