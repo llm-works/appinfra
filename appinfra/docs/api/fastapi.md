@@ -652,9 +652,9 @@ uvicorn's workers are. `start()`, `start_subprocess()` and `build_service()` all
 | One uvicorn keeps up | the default, one worker |
 | Routes that compute | `with_workers(4)`: four processes, four requests computed at a time |
 | Routes that share the program's objects | `with_workers(4, target=Target.LOCAL)`: four threads of the program, each with an event loop of its own. Computing, they are no faster than one |
-| Heavy work that belongs in one place, such as a model loaded once | `with_workers(4)` and `.subprocess.with_ipc()`: every worker's routes send to the one `server.inbox`, and the program answers from it, by as many threads or tasks as it likes |
+| Heavy work for a number of workers of its own, such as one that holds a large model | `with_workers(4)` and `.subprocess.with_ipc()`: every worker's routes send to the one `server.inbox`, and the program has a [`Pool`](runtime/scopes.md#pool) of M workers do what comes to it |
 
-`examples/07_fastapi/fastapi_workers.py` runs the last three.
+`examples/07_fastapi/workers.py` runs the last three, for any N and M.
 
 - The server is ready, and `start_subprocess()` returns, once all of them serve. If one does not
   come up at first, the start fails and none is left running.
@@ -992,7 +992,7 @@ if __name__ == "__main__":
     main()
 ```
 
-See `examples/07_fastapi/fastapi_server.py` for a complete working implementation.
+`examples/07_fastapi/process_server.py` is a small one that runs as it is.
 
 ## Configuration Classes
 
