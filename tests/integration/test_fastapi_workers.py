@@ -10,7 +10,9 @@ import functools
 import os
 import signal
 import socket
+import sys
 import threading
+import warnings
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -304,6 +306,28 @@ class TestStart:
             port = taken.getsockname()[1]
             with pytest.raises(StartError, match=f"did not start on {HOST}:{port}"):
                 _builder(2, port=port).build().start_subprocess()
+
+
+class TestBuild:
+    @pytest.fixture
+    def switching(self) -> Iterator[None]:
+        """Threads that take turns often enough to meet in a short stretch."""
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        yield
+        sys.setswitchinterval(interval)
+
+    @pytest.mark.usefixtures("switching")
+    def test_apps_built_at_once_keep_the_warning_filters(self) -> None:
+        """FastAPI swaps the process's filters as it makes a route: built at
+        once, one app's swap would undo another's."""
+        servers = [_builder(1).build() for _ in range(200)]
+        before = list(warnings.filters)
+
+        with ThreadPoolExecutor(4) as threads:
+            apps = list(threads.map(lambda server: server.app, servers))
+
+        assert len(apps) == 200 and warnings.filters == before
 
 
 class TestStop:

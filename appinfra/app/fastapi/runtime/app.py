@@ -7,6 +7,7 @@ where it runs, so what a Lazy wraps is made there."""
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -110,13 +111,26 @@ def check_telemetry(config: ApiConfig) -> None:
     )
 
 
+# FastAPI swaps the process's warning filters while it makes a route: two apps
+# built at once, as by workers on threads, would undo each other's swap
+_replaying = threading.Lock()
+
+
 def build_app(
     config: ApiConfig, steps: list[Step], child: Child | None = None
 ) -> FastAPI:
     """Replay *steps* on a new app, Lazy arguments resolved; in a service,
     *child*'s IPC channel and logger go on app.state."""
     ipc, lg = (child.ipc, child.lg) if child is not None else (None, None)
-    steps = [_resolved(step, lg) for step in steps]
+    steps = [_resolved(step, lg) for step in steps]  # may take long: not locked
+    with _replaying:
+        return _replayed(config, steps, ipc, lg)
+
+
+def _replayed(
+    config: ApiConfig, steps: list[Step], ipc: IPCChannel | None, lg: Logger | None
+) -> FastAPI:
+    """A new app with *steps* made on it."""
     hooks = {hook: [s.args for s in steps if s.call == hook] for hook in HOOKS}
     app = FastAPI(
         title=config.title,
