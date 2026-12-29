@@ -287,6 +287,8 @@ For API stability guarantees and deprecation policy, see
   expressions with it.
 - The `check` extra requires `coverage>=7.10.7` (was `>=7.4.0`) and `pytest-cov>=6.1.0` (was
   `>=4.0.0`), the oldest releases that `make check`'s coverage plugins and their tests support.
+- The `check` extra requires `pytest>=9.1.0` (was `>=8.3.0`): with older ones a race in pytest's
+  temp folder cleanup can fail `make check` in a project that makes warnings errors.
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.
