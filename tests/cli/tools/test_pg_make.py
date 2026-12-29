@@ -101,16 +101,22 @@ class TestMain:
         assert pg_make.main([str(path), "db_server", "up"]) == 0
         assert pg_sh.env["_APPINFRA_PG_CONTAINER_NAME"] == "stub-pg"
 
-    def test_make_settings_win_over_the_config(
+    def test_clean_gets_the_databases_the_project_creates(
         self, tmp_path: Path, pg_sh: _Calls, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("_APPINFRA_PG_HOST", "127.0.0.9")
-        monkeypatch.setenv("_APPINFRA_PG_USER", "make_role")
-        monkeypatch.setenv("_APPINFRA_PG_DATABASES", "one two")
-        pg_make.main([str(_config(tmp_path)), "pgserver", "clean"])
-        assert pg_sh.env["_APPINFRA_PG_HOST"] == "127.0.0.9"
-        assert pg_sh.env["_APPINFRA_PG_USER"] == "make_role"
-        assert pg_sh.env["_APPINFRA_PG_DATABASES"] == "one two"
+        """All of them, each once, whatever list the environment holds."""
+        monkeypatch.setenv("_APPINFRA_PG_DATABASES", "other")
+        url = "postgresql://127.0.0.1:40101"
+        dbs = (
+            "dbs:\n"
+            f"  main: {{url: '{url}/app', create_db: true}}\n"
+            f"  jobs: {{url: '{url}/app', create_db: true}}\n"
+            f"  tests: {{url: '{url}/app_test', create_db: true}}\n"
+            f"  reports: {{url: '{url}/shared'}}\n"
+        )
+        path = _config(tmp_path, f"pgserver:\n{SERVER}{dbs}")
+        assert pg_make.main([str(path), "pgserver", "clean"]) == 0
+        assert pg_sh.env["_APPINFRA_PG_DATABASES"] == "app app_test"
 
     def test_an_override_the_file_does_not_declare_is_reported(
         self,

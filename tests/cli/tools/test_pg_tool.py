@@ -28,6 +28,7 @@ from appinfra.cli.tools.pg_tool import (
     PgTopTool,
     PgUpTool,
     PgUrlTool,
+    _created_databases,
     _detect_runtime_env,
     _exec_pg,
     _pg_script_path,
@@ -440,11 +441,6 @@ class TestVerbTools:
         t = PgStatusTool()
         assert t._extra_args() == ["--short"]
 
-    def test_clean_projects_db_list(self):
-        t = PgCleanTool()
-        t._parsed_args = Namespace(db=["a", "b"])
-        assert t._extra_env() == {"_APPINFRA_PG_DATABASES": "a b"}
-
     def test_psql_target_primary_by_default(self):
         t = PgPsqlTool()
         t._parsed_args = Namespace(target="primary")
@@ -462,6 +458,114 @@ class TestVerbTools:
         assert PgLogsTool()._extra_args() == []
         assert PgLogsTool()._extra_env() == {}
         assert PgTopTool()._extra_args() == []
+
+
+# =============================================================================
+# clean — the databases the project creates on the server
+# =============================================================================
+
+
+def _with_dbs(bind: str = "", **dbs) -> DotDict:
+    """A config with the server listening on bind:25432 and the given dbs entries;
+    its host, the address clients use, is another machine."""
+    server = {"name": "test-pg", "host": "db.example", "bind": bind, "port": 25432}
+    return DotDict({"pgserver": server, "dbs": dbs})
+
+
+@pytest.mark.unit
+class TestCreatedDatabases:
+    """Which databases clean may drop: those a dbs entry creates on the server."""
+
+    def test_only_entries_that_create_their_database(self):
+        url = "postgresql://postgres@127.0.0.1:25432"
+        cfg = _with_dbs(
+            main={"url": f"{url}/app", "create_db": True},
+            shared={"url": f"{url}/shared"},
+            off={"url": f"{url}/off", "create_db": False},
+            reader={"url": f"{url}/ro", "create_db": True, "readonly": True},
+            unset=None,
+        )
+        assert _created_databases(cfg) == {"main": "app"}
+
+    def test_no_dbs_section(self):
+        assert _created_databases(DotDict({"pgserver": {"name": "test-pg"}})) == {}
+
+    @pytest.mark.parametrize(
+        ("bind", "url", "on_server"),
+        [
+            ("", "postgresql://127.0.0.1:25432/app", True),
+            ("", "postgresql+psycopg://u:p@127.0.0.1:25432/app?a=b", True),
+            ("", "postgresql://u:a#b/c@127.0.0.1:25432/app", True),
+            ("::1", "postgresql://u@[::1]:25432/app", True),
+            ("", "postgresql://127.0.0.1:5432/app", False),
+            ("", "postgresql://127.0.0.1/app", False),
+            ("", "postgresql://u@db.example:25432/app", False),
+            ("", "postgresql:///app", False),
+            ("", "sqlite:////tmp/app.db", False),
+        ],
+    )
+    def test_only_databases_on_the_server(self, bind, url, on_server, monkeypatch):
+        """The server is where it listens; pgserver.host may be another machine."""
+
+        def reaches(host, port, *, bind_host, bind_port):
+            return (host, port) == (bind_host, bind_port)
+
+        monkeypatch.setattr("appinfra.cli.tools.pg_tool.reaches_listener", reaches)
+        cfg = _with_dbs(bind, main={"url": url, "create_db": True})
+        assert _created_databases(cfg) == ({"main": "app"} if on_server else {})
+
+    def test_a_secret_url_is_read(self):
+        url = Envelope("postgresql://u:pw@127.0.0.1:25432/app")
+        cfg = _with_dbs(main={"url": url, "create_db": True})
+        assert _created_databases(cfg) == {"main": "app"}
+
+    def test_a_name_with_a_space_stays_one_name(self):
+        """pg.sh splits its list at spaces, and skips a name it cannot use."""
+        url = "postgresql://127.0.0.1:25432/my app"
+        cfg = _with_dbs(main={"url": url, "create_db": True})
+        assert _created_databases(cfg) == {"main": "my%20app"}
+
+
+@pytest.mark.unit
+class TestPgCleanTool:
+    """--db takes dbs entries, and only those whose database the project creates."""
+
+    _URL = "postgresql://127.0.0.1:25432"
+    _CFG = _with_dbs(
+        main={"url": f"{_URL}/app", "create_db": True},
+        jobs={"url": f"{_URL}/app_jobs", "create_db": True},
+        shared={"url": f"{_URL}/shared"},
+    )
+
+    def _run(self, *db: str, cfg: DotDict = _CFG) -> tuple[int, MagicMock]:
+        """Run the tool with --db for each name; its exit code and the pg.sh call."""
+        t = PgCleanTool()
+        t._parsed_args = Namespace(db=list(db))
+        app = SimpleNamespace(config=cfg)
+        with (
+            patch.object(PgCleanTool, "app", new=property(lambda s: app)),
+            patch("appinfra.cli.tools.pg_tool.subprocess.call", return_value=0) as call,
+        ):
+            return t.run(), call
+
+    def test_drops_the_databases_of_the_named_entries(self):
+        code, call = self._run("jobs", "main")
+        assert code == 0
+        env = call.call_args.kwargs["env"]
+        assert env["_APPINFRA_PG_DATABASES"] == "app_jobs app"
+
+    @pytest.mark.parametrize("db", [("main", "shared"), ("app",), ()])
+    def test_anything_else_drops_nothing(self, db, capsys):
+        code, call = self._run(*db)
+        assert code == 2
+        call.assert_not_called()
+        assert "main, jobs" in capsys.readouterr().err
+
+    def test_without_a_server_it_says_so(self, capsys):
+        code, call = self._run("main", cfg=DotDict({}))
+        assert code == 2
+        call.assert_not_called()
+        assert "no pgserver configured" in capsys.readouterr().err
 
 
 # =============================================================================

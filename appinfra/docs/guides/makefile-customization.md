@@ -477,7 +477,7 @@ These targets can be extended by defining them again in your Makefile:
 - `deps::`, `deps.deep::` - Add steps to the dependency report
 
 **Database:**
-- `pg.clean::` - Add steps to "drop databases (with confirmation)". Runs `areyousure`
+- `pg.clean::` - Add steps to "drop the project's databases (with confirmation)". Runs `areyousure`
   upfront; chaining destructive ops in here re-prompts.
 - `pg.clean.internal::` - The no-confirmation entry point. Use this when composing
   database cleanup into a downstream higher-level target so the user is prompted
@@ -587,13 +587,18 @@ Each setting has a type, and a value that does not fit it stops make:
 |----------|---------|-------------|
 | `APPINFRA_PG_CONFIG_FILE` | (empty) | PostgreSQL config filename (empty = use `APPINFRA_DEFAULT_CONFIG_FILE`) |
 | `APPINFRA_PG_CONFIG_KEY` | `pgserver` | Config section key |
-| `APPINFRA_PG_DATABASES` | (empty) | Space-separated database list |
-| `APPINFRA_PG_HOST` | `127.0.0.1` | PostgreSQL host |
-| `APPINFRA_PG_USER` | `postgres` | PostgreSQL user |
+
+Everything else about the server, its host and user included, comes from that section, for the
+`pg.*` targets as for `appinfra pg`.
 
 A `pg.*` target loads the config file when it runs, as the application loads it: `!include`
 resolves, and `INFRA_*` overrides apply, each to a path the file declares, so an override the
 file does not declare stops the target. Make does not read the file while it parses.
+
+`pg.clean` drops the databases the project creates: those of the `dbs` entries with
+`create_db: true` whose URL points to the server. `appinfra pg clean --db <entry>` drops one of
+them. Both work inside the server's container, which has to be running, so they reach no other
+server. `pg.server.clean` (`appinfra pg erase`) removes the server with all its databases.
 
 **Container Runtime (PG):**
 

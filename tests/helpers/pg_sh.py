@@ -37,7 +37,7 @@ ROLE = "app_owner"
 # Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
 # then PG_STUB_OTHERS more names, as on a host running other containers; and
 # every `exec` (the readiness probe and the password statement) with success.
-# Records each exec and its stdin.
+# Records each exec and its stdin; one without stdin prints PG_STUB_ANSWER.
 _RUNTIME = """#!/usr/bin/env bash
 case "$1" in
   ps)
@@ -52,13 +52,14 @@ case "$1" in
       printf '\\n' >> "$PG_STUB_DIR/exec.log"
     else
       printf 'exec %s\\n' "$*" >> "$PG_STUB_DIR/exec.log"
+      printf '%s' "${PG_STUB_ANSWER:-}"
     fi
     exit 0 ;;
   *) exit 0 ;;
 esac
 """
 
-# Stands in for the host's psql (info, clean, psql): records the password it was
+# Stands in for the host's psql (info, psql): records the password it was
 # given and reports the server as down, so no test reaches a real server.
 _PSQL = """#!/usr/bin/env bash
 printf 'PGPASSWORD=%s\\n' "${PGPASSWORD-<unset>}" >> "$PG_STUB_DIR/psql.log"

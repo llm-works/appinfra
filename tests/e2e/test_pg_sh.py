@@ -327,6 +327,47 @@ def test_repl_up_names_the_missing_replica_setting(
     assert run.compose_args == []
 
 
+class TestClean:
+    """clean drops the listed databases on the server in the container, and only there."""
+
+    @pytest.mark.parametrize(
+        ("running", "container"),
+        [
+            ("stub-pg", "stub-pg"),
+            ("stub-pg-primary stub-pg-standby", "stub-pg-primary"),
+        ],
+        ids=MODES,
+    )
+    def test_drops_inside_the_container(
+        self, tmp_path: Path, running: str, container: str
+    ) -> None:
+        env = {
+            "PG_STUB_RUNNING": running,
+            "PG_STUB_ANSWER": "1",  # the query for the database finds it
+            "_APPINFRA_PG_DATABASES": "one two",
+            "_APPINFRA_PG_HOST": "db.example",
+        }
+        run = run_pg_sh(tmp_path, "clean", env=env)
+        assert run.result.returncode == 0, run.result.stderr
+        drops = [line for line in run.exec_log.splitlines() if "DROP DATABASE" in line]
+        assert [line.split()[1] for line in drops] == [container, container]
+        assert ['"one"' in drops[0], '"two"' in drops[1]] == [True, True]
+        assert all(f"-U {ROLE} " in line for line in drops)
+        assert "db.example" not in run.exec_log
+        assert run.psql_log == ""  # the host's psql, which could reach any server
+
+    def test_a_server_that_is_not_running_is_reported(self, tmp_path: Path) -> None:
+        run = run_pg_sh(tmp_path, "clean", env={"_APPINFRA_PG_DATABASES": "one"})
+        assert run.result.returncode == 1
+        assert "'stub-pg' is not running" in run.result.stdout + run.result.stderr
+        assert run.exec_log == run.psql_log == ""
+
+    def test_nothing_to_drop_is_no_error(self, tmp_path: Path) -> None:
+        run = run_pg_sh(tmp_path, "clean", env={"_APPINFRA_PG_DATABASES": ""})
+        assert run.result.returncode == 0
+        assert "create_db: true" in run.result.stdout
+
+
 def test_client_commands_use_the_password(tmp_path: Path) -> None:
     run = run_pg_sh(tmp_path, "info", "--short", env={"_APPINFRA_PG_PASS": "pw"})
     assert run.psql_log and all(

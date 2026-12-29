@@ -20,15 +20,17 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import appinfra
 
 from ...app.tools import Tool, ToolConfig
 from ...app.tracing.traceable import Traceable
 from ...envelope import Envelope
+from ...net.address import reaches_listener
 
 _SUPPORTED_POSTGRES_CONF = {
     "max_connections",
@@ -130,6 +132,38 @@ def _project_env(cfg: Any, key: str = "pgserver") -> dict[str, str]:
         "_APPINFRA_PG_WORK_MEM": knobs.get("WORK_MEM", ""),
         "_APPINFRA_PG_AUTOVACUUM": knobs.get("AUTOVACUUM", ""),
     }
+
+
+def _parse_url(url: str) -> tuple[str, int, str]:
+    """The host, port and database name of a PostgreSQL URL."""
+    # Without the credentials: a "#" or "/" in a password would end the host early
+    parts = urlsplit("//" + url.partition("://")[2].rpartition("@")[2])
+    # Quoted, as pg.sh splits its list of names at spaces
+    return parts.hostname or "", parts.port or 5432, quote(parts.path.lstrip("/"))
+
+
+def _created_databases(cfg: Any, key: str = "pgserver") -> dict[str, str]:
+    """The databases the project creates on the server, by their ``dbs`` entry.
+
+    These are its own to drop: an entry creates its database if it sets
+    ``create_db`` and is not readonly.
+    """
+    # Where the server listens: its host may name another machine
+    bind = str(cfg.get(f"{key}.bind", "") or "127.0.0.1")
+    server_port = int(cfg.get(f"{key}.port", 0) or 5432)
+    created = {}
+    for name, entry in (cfg.get("dbs", {}) or {}).items():
+        if not entry or entry.get("create_db") is not True or entry.get("readonly"):
+            continue
+        host, port, database = _parse_url(_plain(entry.get("url")))
+        if reaches_listener(host, port, bind_host=bind, bind_port=server_port):
+            created[name] = database
+    return created
+
+
+def _databases_env(databases: Iterable[str]) -> dict[str, str]:
+    """The wire variable that tells pg.sh clean what to drop."""
+    return {"_APPINFRA_PG_DATABASES": " ".join(dict.fromkeys(databases))}
 
 
 def _detect_runtime_env() -> dict[str, str]:
@@ -372,11 +406,11 @@ class PgStatusTool(_PgVerbTool):
 
 
 class PgCleanTool(_PgVerbTool):
-    """Drop the databases named by --db (server keeps running)."""
+    """Drop databases the project creates (server keeps running)."""
 
     VERB = "clean"
     NAME = "clean"
-    HELP = "Drop the databases named by --db (server keeps running)"
+    HELP = "Drop databases the project creates (server keeps running)"
 
     def add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add repeatable --db flag."""
@@ -385,12 +419,27 @@ class PgCleanTool(_PgVerbTool):
             action="append",
             default=[],
             metavar="NAME",
-            help="Database to drop (repeatable). Required for `clean`.",
+            help="`dbs.<name>` entry whose database to drop; it must have "
+            "create_db: true and be on the pgserver (repeatable, required)",
         )
 
-    def _extra_env(self) -> dict[str, str]:
-        """Project --db list into the _APPINFRA_PG_DATABASES allowlist."""
-        return {"_APPINFRA_PG_DATABASES": " ".join(self.args.db)}
+    def run(self, **kwargs: Any) -> int:
+        """Drop the databases of the --db entries, or none if one is refused."""
+        cfg = self.app.config
+        if not _pgserver_configured(cfg):
+            return _report_no_pgserver(self.VERB)
+        created = _created_databases(cfg)
+        refused = [name for name in self.args.db if name not in created]
+        if refused or not self.args.db:
+            what = f"cannot drop {', '.join(refused)}" if refused else "--db is missing"
+            print(
+                f"appinfra pg clean: {what}; dbs entries that create a database on "
+                f"this server: {', '.join(created) or '(none)'}",
+                file=sys.stderr,
+            )
+            return 2
+        databases = _databases_env(created[name] for name in self.args.db)
+        return _exec_pg(cfg, self.VERB, extra_env=databases)
 
 
 # Exact resource names touched by `pg erase` for a given pgserver.name.

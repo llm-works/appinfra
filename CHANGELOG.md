@@ -269,6 +269,9 @@ For API stability guarantees and deprecation policy, see
   skipped instead of probed at `127.0.0.1:25432`.
 - `pg.server.up.repl` and `pg.standby` are always defined; without `pgserver.replica.enabled`
   they stop with a message naming the setting.
+- **Breaking:** `make pg.clean` drops the databases of the `dbs` entries with `create_db: true` on
+  the `pgserver`, and `appinfra pg clean --db` takes the name of such an entry, not of a database.
+  Both work inside the server's container, which has to be running.
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.
@@ -310,6 +313,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
   `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
+- **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and
+  `APPINFRA_PG_DATABASES`. Set `user` and `host` under `pgserver` (or `INFRA_PGSERVER_USER` and
+  `INFRA_PGSERVER_HOST`), and `create_db: true` on the `dbs` entries `make pg.clean` is to drop.
 
 ### Fixed
 - A signal during a `with Ticker(...)` block could hang the program: its handler set a

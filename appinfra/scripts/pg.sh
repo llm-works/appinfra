@@ -28,7 +28,7 @@
 #   _APPINFRA_PG_SHARED_PRELOAD_LIBRARIES  postgres_conf: shared_preload_libraries (optional)
 #   _APPINFRA_PG_WORK_MEM           postgres_conf: work_mem (optional)
 #   _APPINFRA_PG_AUTOVACUUM         postgres_conf: autovacuum (optional)
-#   _APPINFRA_PG_DATABASES          space-separated allowlist of databases the `clean` verb may drop
+#   _APPINFRA_PG_DATABASES          space-separated databases the `clean` verb drops
 #   _APPINFRA_PG_MODE               "single" | "repl" — target mode for `up` / `reboot`
 #   _APPINFRA_PG_WAIT               "0" to skip readiness/teardown wait on up/down/reboot
 #   _APPINFRA_PG_WAIT_TIMEOUT       wait-up / wait-down loop timeout in seconds (default 30)
@@ -825,18 +825,32 @@ _pg_info() {
 }
 
 # ---------------------------------------------------------------------------
-# clean — drop configured databases (allowlisted via _APPINFRA_PG_DATABASES)
+# clean — drop the project's databases (listed in _APPINFRA_PG_DATABASES)
+#
+# Scope guarantee, as for erase: psql runs inside the container named after
+# $_APPINFRA_PG_CONTAINER_NAME, never against $_APPINFRA_PG_HOST, so no other
+# server can lose a database.
 # ---------------------------------------------------------------------------
 
 _pg_clean() {
-    : "${_APPINFRA_PG_HOST:?_APPINFRA_PG_HOST required}"
-    : "${_APPINFRA_PG_PORT:?_APPINFRA_PG_PORT required}"
+    : "${_APPINFRA_PG_CONTAINER_NAME:?_APPINFRA_PG_CONTAINER_NAME required}"
     : "${_APPINFRA_PG_USER:?_APPINFRA_PG_USER required}"
 
     if [ -z "${_APPINFRA_PG_DATABASES:-}" ]; then
-        echo "no databases configured"
+        echo "nothing to clean: no dbs entry with create_db: true on this server"
         return 0
     fi
+
+    local target="${_APPINFRA_PG_CONTAINER_NAME}"
+    case "$(_pg_detect_running_mode)" in
+        repl) target="${target}-primary" ;;
+        none)
+            ui_fail "pgserver '${target}' is not running; start it to clean its databases"
+            return 1
+            ;;
+    esac
+    local psql=("$(_pg_container_runtime)" exec "${target}"
+        psql -X -h 127.0.0.1 -U "${_APPINFRA_PG_USER}" -d postgres)
 
     ui_running "Cleaning pg databases..."
     local db exists failed=0
@@ -847,16 +861,14 @@ _pg_clean() {
             ui_warn "skipping unsafe database name: ${db}"
             continue
         fi
-        if ! exists=$(psql -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-            -d postgres -XtAc "SELECT 1 FROM pg_database WHERE datname='${db}'" 2>&1); then
+        if ! exists=$("${psql[@]}" -tAc "SELECT 1 FROM pg_database WHERE datname='${db}'" 2>&1); then
             ui_fail "error checking ${db}: ${exists}"
             failed=1
             continue
         fi
         if [ "${exists}" = "1" ]; then
             ui_running "  dropping db ${db}..."
-            if ! psql -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-                -d postgres -c "DROP DATABASE \"${db}\" WITH (FORCE)"; then
+            if ! "${psql[@]}" -c "DROP DATABASE \"${db}\" WITH (FORCE)"; then
                 ui_fail "failed to drop ${db}"
                 failed=1
             fi
@@ -949,7 +961,7 @@ commands:
   info [--short]    server + database status (comprehensive or one-line summary)
   erase             remove this instance's containers, volumes, networks (destructive;
                     images are never touched — see the post-erase advisory)
-  clean             drop databases in _APPINFRA_PG_DATABASES allowlist (server keeps running)
+  clean             drop the databases in _APPINFRA_PG_DATABASES (server keeps running)
   psql [--target primary|standby]
                     interactive psql shell (default primary; standby is read-only)
   top               pg_top for the primary server
@@ -974,7 +986,7 @@ case "$cmd" in
     *) _pg_ensure_runtime || exit $? ;;
 esac
 
-# The host's psql and pg_top (info, clean, psql, top) authenticate with the
+# The host's psql and pg_top (info, psql, top) authenticate with the
 # configured password; without one the server trusts them.
 if [ -n "${_APPINFRA_PG_PASS:-}" ]; then
     export PGPASSWORD="${_APPINFRA_PG_PASS}"
