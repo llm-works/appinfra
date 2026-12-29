@@ -388,6 +388,9 @@ For API stability guarantees and deprecation policy, see
   database it does not have.
 - `appinfra pg erase` asks for confirmation after `appinfra pg down` too; under Podman it erased the
   server's data right away. Without `--yes` it erases nothing when it cannot query the runtime.
+- `make check` no longer fails now and then, with every test passed, in a project whose pytest
+  `filterwarnings` makes warnings errors: two pytest runs cleaning up the same old temp folder made
+  pytest warn `(rm_rf) error removing`.
 
 ## [0.15.0] - 2026-11-11
 

@@ -116,11 +116,15 @@ appinfra_pytest_args() {
 # test.profile (test_profile.sh) loads the same ones. The performance run does without
 # pytest_gc_freeze: it collects few tests, its conftest freezes around each one, and its
 # measurements are the ones a changed heap would disturb. The pytest_cov_* plugins act only in
-# a run with coverage.
+# a run with coverage. The options, for a command that eval runs, also ignore one warning.
 appinfra_check_pytest_plugins() {
     local plugins="-p pytest_hang -p pytest_exit_warnings"
     plugins+=" -p pytest_cov_precombine -p pytest_cov_analyze_once"
     [ "${1:-}" = perf ] || plugins+=" -p pytest_gc_freeze"
+    # Runs side by side clean up the same old temp folders, and pytest warns when one gets in
+    # another's way, which fails a strict project's run (pytest-dev/pytest#15435). Drop this
+    # once the oldest supported pytest is 9.2.1, which has the fix.
+    plugins+=" -W 'ignore:(rm_rf) error removing:pytest.PytestWarning'"
     printf '%s' "$plugins"
 }
 
