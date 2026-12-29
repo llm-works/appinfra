@@ -17,9 +17,13 @@ import pytest
 import uvicorn
 
 from appinfra.app.fastapi.config.api import ApiConfig
-from appinfra.app.fastapi.errors import StartTimeoutError
+from appinfra.app.fastapi.errors import StartError, StartTimeoutError
 from appinfra.app.fastapi.runtime.child import ServerRun
-from appinfra.app.fastapi.runtime.watched_server import WatchedServer, _stopped_log
+from appinfra.app.fastapi.runtime.watched_server import (
+    BoundServer,
+    WatchedServer,
+    _stopped_log,
+)
 from appinfra.runtime import ChanClosedError, StoppedError, StopSignal
 
 
@@ -49,6 +53,47 @@ DUE = math.inf  # a start deadline these tests never reach
 async def _never_started(server: WatchedServer, sockets: Any = None) -> None:
     """uvicorn's startup stuck: an app's lifespan startup that never returns."""
     await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("started", "error", "raised"),
+    [
+        (False, SystemExit(3), StartError),
+        (False, OSError("no certificate"), StartError),
+        (False, StartTimeoutError("not in time"), StartTimeoutError),
+        (True, SystemExit(0), SystemExit),
+        (True, OSError("while serving"), OSError),
+    ],
+)
+async def test_only_an_end_before_it_serves_is_a_start_error(
+    started: bool, error: BaseException, raised: type[BaseException]
+) -> None:
+    server = BoundServer(uvicorn.Config(app=MagicMock()), AsyncMock())
+    server.started = started
+
+    with (
+        patch.object(uvicorn.Server, "serve", AsyncMock(side_effect=error)),
+        pytest.raises(raised) as caught,
+    ):
+        await server.serve()
+
+    assert type(caught.value) is raised
+
+
+@pytest.mark.asyncio
+async def test_a_startup_that_returns_unstarted_is_a_start_error() -> None:
+    """As older versions of uvicorn do when a startup callback fails."""
+    serving = AsyncMock()
+    server = BoundServer(uvicorn.Config(app=MagicMock()), serving)
+
+    with (
+        patch.object(uvicorn.Server, "startup", AsyncMock()),
+        pytest.raises(StartError),
+    ):
+        await server.startup()
+
+    serving.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -619,7 +619,7 @@ Access via `.uvicorn`:
 ```python
 server = (
     ServerBuilder(lg, "myapi")
-    .uvicorn.with_workers(1)  # required in a subprocess or as a service
+    .uvicorn.with_workers(1)  # must be 1
     .with_log_level("info")
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
@@ -635,8 +635,7 @@ server = (
 )
 ```
 
-Subprocess mode and `build_service()` require `workers=1`: uvicorn runs multiple workers only from
-an import string, and is passed the built app there. Other values make `start_subprocess()` or
+`workers` must be 1: a server runs one uvicorn. Other values make `start()`, `start_subprocess()` or
 `build_service()` raise `ConfigError` before anything starts.
 
 ## Server
@@ -662,6 +661,12 @@ server.start()  # Blocking; subprocess mode: until it ends for good, raising its
 server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
 server.stop()  # Stop subprocess
 ```
+
+`start()` in the caller's process raises `StartError` if the server does not come up: its port is
+taken, say, or a startup callback fails; uvicorn logs the reason. "server started" is logged once
+it listens, with the port it bound. It can run on a thread, but `stop()` does not end it there, and
+nothing starts it again after a failure: for a server beside a program's other work, use
+[`build_service()`](#the-server-as-a-service).
 
 ### Subprocess Shutdown
 
@@ -991,7 +996,7 @@ Uvicorn server settings:
 from appinfra.app.fastapi import UvicornConfig
 
 config = UvicornConfig(
-    workers=4,  # Worker processes
+    workers=1,  # Worker processes; must be 1
     timeout_keep_alive=5,  # Keep-alive timeout
     timeout_graceful_shutdown=2,  # Seconds open requests have at shutdown; None = no limit
     limit_concurrency=None,  # Max concurrent connections

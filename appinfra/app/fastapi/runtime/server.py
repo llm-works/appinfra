@@ -215,6 +215,8 @@ class Server:
         """Serve until stopped; in subprocess mode, until no run follows.
 
         Raises:
+            ConfigError: For a configuration it cannot run.
+            StartError: If it ended before it served.
             Exception: In subprocess mode, the last run's failure, once no
                 restart is left.
             StoppedError: If the calling task is stopped before it serves.
@@ -418,7 +420,10 @@ class Server:
         """Run uvicorn directly in current process (blocking)."""
         import uvicorn
 
-        app = build_app(self._config, [*self._steps, self._started_step()])
+        from .watched_server import BoundServer
+
+        check_config(self._config)
+        app = build_app(self._config, self._steps)
 
         self._lg.debug(
             "starting server...",
@@ -430,28 +435,25 @@ class Server:
         )
 
         add_uvicorn_handlers()
-        uvicorn.run(
+        config = uvicorn.Config(
             app,
             host=self._config.host,
             port=self._config.port,
             log_config=None,
             **self._config.uvicorn.to_uvicorn_kwargs(),
         )
+        BoundServer(config, self._log_serving).run()
 
-    def _started_step(self) -> Step:
-        """A startup callback logging that the server listens."""
-        lg = self._lg
-        name = self._name
-        host = self._config.host
-        port = self._config.port
-
-        async def log_server_started(_app: Any) -> None:
-            lg.info(
-                "server started",
-                extra={"server": name, "host": host, "port": port},
-            )
-
-        return Step("startup", (log_server_started, "_server_started"))
+    async def _log_serving(self, bound: Bound) -> None:
+        """Log that the server listens, and on which port."""
+        self._lg.info(
+            "server started",
+            extra={
+                "server": self._name,
+                "host": self._config.host,
+                "port": bound[0][1],
+            },
+        )
 
 
 def _left(deadline: float) -> float:

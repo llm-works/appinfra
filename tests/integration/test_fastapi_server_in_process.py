@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
+
+"""Server.start() serving in the caller's process, with a real uvicorn."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import sys
+import threading
+from queue import SimpleQueue
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+
+pytest.importorskip("fastapi")
+
+from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
+
+HOST = "127.0.0.1"
+# Seconds the server may take to start or end; reached only on a failure
+DUE = 30.0
+
+
+def _builder(lg: Any, port: int = 0) -> Any:
+    return ServerBuilder(lg, "test").with_host(HOST).with_port(port)
+
+
+async def _failing(_app: Any) -> None:
+    raise ValueError("no database")
+
+
+async def _exiting(_app: Any) -> None:
+    """The program exits while the server starts, as from a signal handler: in
+    the event loop, not in uvicorn's code."""
+    asyncio.get_running_loop().call_soon(sys.exit, 7)
+    await asyncio.Event().wait()
+
+
+def test_a_failed_bind_raises_start_error() -> None:
+    lg = MagicMock()
+    with socket.create_server((HOST, 0)) as taken:
+        port = taken.getsockname()[1]
+
+        with pytest.raises(StartError, match=f"did not start on {HOST}:{port}"):
+            _builder(lg, port).build().start()
+
+    assert "server started" not in [c.args[0] for c in lg.info.call_args_list]
+
+
+def test_a_failed_startup_callback_raises_start_error() -> None:
+    with pytest.raises(StartError):
+        _builder(MagicMock()).with_on_startup(_failing).build().start()
+
+
+def test_a_missing_certificate_raises_start_error() -> None:
+    builder = _builder(MagicMock()).uvicorn.with_ssl("/no/key", "/no/cert").done()
+
+    with pytest.raises(StartError, match="FileNotFoundError"):
+        builder.build().start()
+
+
+def test_an_exit_of_the_program_during_startup_passes_through() -> None:
+    with pytest.raises(SystemExit) as raised:
+        _builder(MagicMock()).with_on_startup(_exiting).build().start()
+
+    assert raised.value.code == 7
+
+
+def test_it_logs_the_port_it_serves_on_once_it_listens() -> None:
+    connected: SimpleQueue[tuple[int, int]] = SimpleQueue()
+
+    def connect(message: str, extra: dict[str, Any]) -> None:
+        if message == "server started":
+            with socket.socket() as client:
+                port = extra["port"]
+                connected.put((port, client.connect_ex((HOST, port))))
+
+    lg = MagicMock()
+    lg.info.side_effect = connect
+    # It ends after one request: nothing else ends one served on a thread
+    server = _builder(lg).uvicorn.with_limit_max_requests(1).done().build()
+    serving = threading.Thread(target=server.start, daemon=True)
+    serving.start()
+
+    port, refused = connected.get(timeout=DUE)
+    try:
+        assert not refused
+    finally:
+        requests.get(f"http://{HOST}:{port}/", timeout=DUE)
+        serving.join(DUE)
+    assert not serving.is_alive()

@@ -226,6 +226,9 @@ For API stability guarantees and deprecation policy, see
   `ServerBuilder.subprocess` to `ServerBuilder`: they also apply to a server run as a service.
 - The FastAPI server's blocking `start()` in subprocess mode raises what the server failed with
   once it has no restart left, instead of returning.
+- **Breaking:** the FastAPI server's `start()` in the caller's process raises `StartError` if the
+  server does not come up, instead of `SystemExit`, and `ConfigError` for a configuration the other
+  modes refuse too; "server started" is logged once it listens, with the port it bound.
 - The FastAPI server's subprocess is a service of an `appinfra.service.Services`, restarted by the
   `RestartPolicy` its restart settings give: each run, not only the first, has `start_timeout`
   (`with_start_timeout()`, default 30 s) from its start, the app's build included, to serve or
