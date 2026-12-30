@@ -7,8 +7,8 @@
 Disabled Logging Example
 
 This example demonstrates how to completely disable logging by setting the log level to False.
-When logging is disabled, no log messages will be output, no callbacks will be triggered,
-and no I/O operations will be performed.
+When logging is disabled, no log messages will be output and no I/O operations will be
+performed.
 
 What This Example Demonstrates:
 - Disabling logging using boolean False
@@ -27,7 +27,7 @@ Expected Output:
     disabled loggers produce no output, even for critical messages.
 
 Key Features Demonstrated:
-- Complete Logging Disable: No output, no callbacks, no I/O
+- Complete Logging Disable: No output, no I/O
 - Multiple Ways to Disable: Boolean False, string "false", config file
 - State Checking: Verify if logging is disabled
 - Performance: Disabled logging has minimal overhead
@@ -36,13 +36,11 @@ Key Features Demonstrated:
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 # Allow running from a source checkout without installing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from appinfra.log import LogConfig, Logger, LoggerFactory
-from appinfra.log.callback import CallbackRegistry
+from appinfra.log import LogConfig, LoggerFactory
 
 
 def demo_boolean_false_disabled_logging() -> None:
@@ -91,40 +89,6 @@ def demo_string_false_disabled_logging() -> None:
     logger.critical("Critical message - should not appear")
 
     print("✓ No output was produced (as expected)")
-
-
-def demo_disabled_logging_with_callbacks() -> None:
-    """Demonstrate that disabled logging doesn't trigger callbacks."""
-    print("\n=== Disabled Logging with Callbacks ===")
-
-    # Create callback registry
-    callback_registry = CallbackRegistry()
-    callback_called = False
-
-    def test_callback(
-        logger: Logger, level: int, msg: str, args: tuple[Any, ...], **kwargs: Any
-    ) -> None:
-        nonlocal callback_called
-        callback_called = True
-        print(f"Callback triggered: {msg}")
-
-    # Register callback for INFO level
-    callback_registry.register(20, test_callback)  # INFO level
-
-    # Create disabled logger with callbacks
-    config = LogConfig.from_params(False, location=1, micros=True)
-    logger = Logger("disabled_callback_logger", config, callback_registry)
-
-    print(f"Logger disabled: {logger.disabled}")
-
-    # Try to log - callbacks should not be triggered
-    print("\nAttempting to log with callbacks:")
-    logger.info("Info message with callback - should not trigger callback")
-    logger.warning("Warning message with callback - should not trigger callback")
-    logger.error("Error message with callback - should not trigger callback")
-
-    print(f"Callback was called: {callback_called}")
-    print("✓ Callbacks were not triggered (as expected)")
 
 
 def demo_config_file_disabled_logging() -> None:
@@ -216,7 +180,6 @@ def _run_all_disabled_logging_demos() -> None:
     """Run all disabled logging demo functions."""
     demo_boolean_false_disabled_logging()
     demo_string_false_disabled_logging()
-    demo_disabled_logging_with_callbacks()
     demo_config_file_disabled_logging()
     demo_performance_comparison()
     demo_mixed_logging_scenarios()
@@ -228,7 +191,7 @@ def _print_disabled_logging_summary() -> None:
     print("Disabled logging functionality has been demonstrated.")
     print("Key takeaways:")
     print("- Use False or 'false' to completely disable logging")
-    print("- Disabled loggers produce no output and trigger no callbacks")
+    print("- Disabled loggers produce no output")
     print("- Disabled logging has minimal performance overhead")
     print("- You can mix enabled and disabled loggers in the same application")
 
@@ -237,10 +200,7 @@ def main() -> int:
     """Main function to run the disabled logging demos."""
     print("=== Disabled Logging Example ===")
     print("This example demonstrates how to completely disable logging.")
-    print(
-        "When logging is disabled, no output is produced, no callbacks are triggered,"
-    )
-    print("and no I/O operations are performed.\n")
+    print("When logging is disabled, no output is produced and no I/O is performed.\n")
 
     try:
         _run_all_disabled_logging_demos()

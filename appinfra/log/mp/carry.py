@@ -10,7 +10,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from ..callback import CallbackRegistry
 from ..config import LogConfig
 from ..level_manager import LogLevelManager
 from ..logger import Logger
@@ -51,7 +50,7 @@ class Carried:
         # Not the rule on its own name: that is already in the carried level,
         # and applying it again would lift the child above the parent's ancestors
         config = LogConfig.from_params(level=self.level)
-        lg = Logger(self.name, config, CallbackRegistry())
+        lg = Logger(self.name, config)
         lg.setLevel(self.level)
         handler = SinkHandler(sink)
         handler.setLevel(self.level)

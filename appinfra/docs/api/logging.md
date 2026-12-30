@@ -275,23 +275,34 @@ logger = LoggingBuilder("my_app").with_level(False).build()
 # INFRA_LOGGING_LEVEL=false
 ```
 
-## CallbackRegistry
+## Reacting to Log Records
 
-Register callbacks for log events:
+A `logging.Handler` on the root logger, `app.lg` in an app, runs code for each record at its level
+or above:
 
 ```python
-from appinfra.log import CallbackRegistry, listens_for
+import logging
 
 
-@listens_for("error")
-def on_error(record):
-    # Handle error log events
-    send_alert(record.getMessage())
+class Alert(logging.Handler):
+    """Sends an alert for each error."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            send_alert(record.getMessage())
+        except Exception:  # raised, the handlers after it would miss the record
+            self.handleError(record)
 
 
-# Or manually
-CallbackRegistry.register("error", my_callback)
+app.lg.addHandler(Alert())
 ```
+
+It also gets the records of the loggers derived from the root logger, and those of
+[process tasks](#process-tasks-centralized). On a derived logger a handler gets nothing: derived
+loggers use the root logger's handlers. For the records of one of them, check `record.name`.
 
 ## ConfigReloader
 

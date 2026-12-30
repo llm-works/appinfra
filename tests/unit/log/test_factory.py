@@ -15,6 +15,7 @@ Tests key functionality including:
 import collections
 import io
 import logging
+from unittest.mock import Mock
 
 import pytest
 
@@ -584,6 +585,26 @@ class TestCreateChild:
         # Cleanup
         root.handlers.clear()
         child.handlers.clear()
+
+    def test_a_handler_on_the_root_gets_a_childs_records(
+        self, log_config, unique_logger_name
+    ):
+        """At its level or above, also of a child made before; one on a child, none."""
+        parent = LoggerFactory.create(unique_logger_name, log_config)
+        child = LoggerFactory.create_child(parent, "child")
+        on_parent = Mock(spec=logging.Handler, level=logging.ERROR)
+        on_child = Mock(spec=logging.Handler, level=logging.ERROR)
+        parent.addHandler(on_parent)
+        child.addHandler(on_child)
+
+        child.warning("below its level")
+        child.error("at it")
+        child.critical("above it")
+
+        records = [call.args[0] for call in on_parent.handle.call_args_list]
+        assert [r.getMessage() for r in records] == ["at it", "above it"]
+        assert {r.name for r in records} == {child.name}
+        on_child.handle.assert_not_called()
 
     def test_create_child_inherits_config(self, log_config, unique_logger_name):
         """Test create_child inherits parent configuration."""

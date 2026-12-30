@@ -68,10 +68,6 @@ class FormatterError(LogError):
     """Raised when there's an error in log formatting."""
 
 
-class CallbackError(LogError):
-    """Raised when there's an error in callback execution."""
-
-
 class ReservedKeyError(LogError):
     """Raised when a reserved key is used in log extra dict.
 

@@ -320,6 +320,9 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
   `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
+- **Breaking:** `CallbackRegistry`, `listens_for` and `CallbackError` of `appinfra.log`, and with
+  them the third parameter of `Logger`, whose `extra` is now given by name. Add a `logging.Handler`
+  to the root logger instead (see "Reacting to Log Records" in the logging docs).
 - **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and
   `APPINFRA_PG_DATABASES`. Set `user` and `host` under `pgserver` (or `INFRA_PGSERVER_USER` and
   `INFRA_PGSERVER_HOST`), and `create_db: true` on the `dbs` entries `make pg.clean` is to drop.

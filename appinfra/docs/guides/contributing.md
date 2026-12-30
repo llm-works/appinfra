@@ -232,7 +232,7 @@ make pg.server.down     # or: appinfra pg down
 
 - **Builder pattern** - LoggingBuilder, AppBuilder for fluent configuration
 - **Factory pattern** - LoggerFactory, SessionFactory for object creation
-- **Registry pattern** - ToolRegistry, CallbackRegistry for extensibility
+- **Registry pattern** - ToolRegistry for extensibility
 - **Protocol/Interface** - DictInterface, ToolProtocol for type safety
 - **Configuration-driven** - YAML configs with environment overrides
 

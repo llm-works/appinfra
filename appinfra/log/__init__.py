@@ -10,7 +10,6 @@ This module extends Python's standard logging with:
 - Microsecond precision timestamps
 - File location tracking in log messages
 - Structured logging with extra fields
-- Callback system for log event handling
 - Fluent LoggingBuilder API for easy configuration
 - JSON logging support for structured output
 - Specialized builders for different output types
@@ -52,13 +51,11 @@ from .builder import (
     quick_json_console,
     quick_json_file,
 )
-from .callback import CallbackRegistry, listens_for
 from .config import ChildLogConfig, LogConfig
 
 # Import new architecture components
 from .constants import LogConstants
 from .errors import (
-    CallbackError,
     FormatterError,
     InvalidLogLevelError,
     LogConfigError,
@@ -316,7 +313,6 @@ __all__ = [
     # Core classes
     "Logger",
     "LoggerFactory",
-    "CallbackRegistry",
     "LogConfig",
     "ChildLogConfig",
     "LogConstants",
@@ -330,7 +326,6 @@ __all__ = [
     "LoggerExistsError",
     "LoggerNotFoundError",
     "FormatterError",
-    "CallbackError",
     "ReservedKeyError",
     # LoggingBuilder classes
     "LoggingBuilder",
@@ -359,7 +354,6 @@ __all__ = [
     "resolve_level",
     "capture_all_loggers",
     "capture_logger",
-    "listens_for",
     # Backward compatibility functions
     "create_root_lg",
     "create_lg",
