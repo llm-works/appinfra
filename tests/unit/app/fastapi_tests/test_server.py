@@ -337,6 +337,18 @@ class TestServerSubprocessMode:
         with pytest.raises(KeyboardInterrupt):
             _subprocess_server().start_subprocess()
 
+    @pytest.mark.parametrize("start", ["start", "start_subprocess"])
+    def test_an_interrupt_once_it_serves_stops_it(self, runtime_deps, start):
+        """Ctrl-C as the start is logged, before anything waits on the server."""
+        server = _subprocess_server()
+        server._lg.info.side_effect = [KeyboardInterrupt, None]  # started, stopped
+
+        with pytest.raises(KeyboardInterrupt):
+            getattr(server, start)()
+
+        runtime_deps["services"].remove.assert_called_once()
+        runtime_deps["runtime"]._end.assert_called_once()
+
     def test_a_failed_runtime_of_its_own_wins_over_a_start_failure(self, runtime_deps):
         """A start failure, most likely the failure's consequence, gives way."""
         runtime_deps["run"].wait_ready.side_effect = NotReadyError("uvicorn-test")

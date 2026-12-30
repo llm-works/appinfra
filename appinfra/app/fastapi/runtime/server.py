@@ -308,10 +308,10 @@ class Server:
         self._stop_asked = False
         try:
             self._supervise(self._start_runtime())
+            self._log_started()
         except BaseException as e:  # Ctrl-C included: nothing is left running
             self._stop_after_failure(e)
             raise
-        self._log_started()
 
     def _stop_after_failure(self, exc: BaseException) -> None:
         """Stop as *exc* propagates, logging a stop that fails. A failed
