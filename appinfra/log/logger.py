@@ -5,7 +5,7 @@
 Logger classes for the logging system.
 
 This module provides enhanced logger classes with custom functionality,
-including custom log levels, callback support, and multiprocessing features.
+including custom log levels and multiprocessing features.
 """
 
 import collections
@@ -15,7 +15,6 @@ import sys
 import threading
 from typing import Any
 
-from .callback import CallbackRegistry
 from .config import ChildLogConfig, LogConfig
 from .config_holder import LogConfigHolder
 from .constants import LogConstants
@@ -27,11 +26,10 @@ ConfigLike = LogConfig | ChildLogConfig
 
 class Logger(logging.Logger):
     """
-    Enhanced logger with custom record creation and callback support.
+    Enhanced logger with custom record creation.
 
     Extends the standard Python logger with:
     - Custom record creation for extra field handling
-    - Callback system for log event processing
     - Location tracking configuration
     - Microsecond timestamp support
     - Custom trace and trace2 methods
@@ -41,7 +39,7 @@ class Logger(logging.Logger):
         self,
         name: str,
         config: ConfigLike | None = None,
-        callback_registry: CallbackRegistry | None = None,
+        *,
         extra: dict[str, Any] | collections.OrderedDict[str, Any] | None = None,
         suppress_format_errors: bool = False,
     ):
@@ -52,7 +50,6 @@ class Logger(logging.Logger):
             name: Logger name
             config: Logger configuration (LogConfig for root, ChildLogConfig for children).
                     Will create default LogConfig if None.
-            callback_registry: Callback registry for this logger (optional, will create default if None)
             extra: Pre-populated extra fields to include in all log records
             suppress_format_errors: If True, silently skip format errors (for SQLAlchemy
                                     integration). If False (default), log format errors to stderr.
@@ -60,8 +57,6 @@ class Logger(logging.Logger):
         # Handle case where Logger is instantiated by standard logging system
         if config is None:
             config = LogConfig.from_params("info", location=0, micros=False)
-        if callback_registry is None:
-            callback_registry = CallbackRegistry()
 
         # level=False disables logging: above the highest level, nothing passes
         disabled = config.level is False
@@ -70,7 +65,6 @@ class Logger(logging.Logger):
 
         self._config = config
         self._holder: LogConfigHolder | None = None  # Set by factory for hot-reload
-        self._callbacks = callback_registry
         self._extra = extra.copy() if extra else {}  # Defensive copy, preserves type
         self._root_logger: Logger | None = None  # Set for derived "view" loggers
         # The process that created this logger owns its name; a forked child inherits
@@ -294,7 +288,7 @@ class Logger(logging.Logger):
             self._log(trace2_level, msg, args, **kwargs)
 
     def _log(self, level: int, msg: str, args: tuple[Any, ...], **kwargs: Any) -> None:  # type: ignore[override]
-        """Enhanced logging with callback support."""
+        """Log it; a failure does not raise, except for a reserved key in extra."""
         if self._logging_disabled:
             return
 
@@ -318,8 +312,6 @@ class Logger(logging.Logger):
         except Exception as e:
             # Only report unexpected errors
             sys.stderr.write(f"CRITICAL: Logger failed - unable to log {msg}: {e}\n")
-
-        self._callbacks.trigger(level, self, msg, args, kwargs)
 
     def is_logged(self, level: int) -> bool:
         """Check if a level would be logged."""

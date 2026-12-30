@@ -10,7 +10,6 @@ Tests key functionality including:
 - HandlerRegistry class
 """
 
-import logging
 import sys
 from unittest.mock import Mock
 
@@ -28,7 +27,6 @@ from appinfra.log.handler_factory import (
     _filter_metadata_fields,
     _is_handler_enabled,
     _preserve_special_fields,
-    _resolve_log_level,
     _set_handler_name,
     _validate_handler_type,
 )
@@ -98,44 +96,6 @@ class TestFilterMetadataFields:
         assert "enabled" not in result
         assert result["level"] == "info"
         assert result["format"] == "text"
-
-
-class TestResolveLogLevel:
-    """Test _resolve_log_level helper."""
-
-    def test_does_nothing_when_no_level(self):
-        """Test does nothing when level not in config."""
-        config = {}
-
-        _resolve_log_level(config, None)
-
-        assert "level" not in config
-
-    def test_converts_string_level(self):
-        """Test converts string level to int."""
-        config = {"level": "debug"}
-
-        _resolve_log_level(config, None)
-
-        assert config["level"] == logging.DEBUG
-
-    def test_converts_bool_level(self):
-        """Test converts bool level."""
-        config = {"level": True}
-        _resolve_log_level(config, None)
-        assert config["level"] == logging.INFO
-
-        config = {"level": False}
-        _resolve_log_level(config, None)
-        assert config["level"] == 1000  # Disabled
-
-    def test_uses_global_level_when_more_restrictive(self):
-        """Test uses global level when more restrictive."""
-        config = {"level": "debug"}
-
-        _resolve_log_level(config, logging.WARNING)
-
-        assert config["level"] == logging.WARNING
 
 
 class TestPreserveSpecialFields:
@@ -465,18 +425,10 @@ class TestHandlerFactoryCreateHandlerConfig:
 class TestHandlerRegistryInit:
     """Test HandlerRegistry initialization."""
 
-    def test_init_with_global_level(self):
-        """Test initialization with global level."""
-        registry = HandlerRegistry(global_level=logging.WARNING)
-
-        assert registry.global_level == logging.WARNING
-        assert registry.handlers == []
-
-    def test_init_without_global_level(self):
-        """Test initialization without global level."""
+    def test_init(self):
+        """Test a new registry is empty."""
         registry = HandlerRegistry()
 
-        assert registry.global_level is None
         assert registry.handlers == []
 
 
@@ -661,12 +613,12 @@ class TestHandlerFactoryIntegration:
 
     def test_full_registry_workflow(self):
         """Test complete registry workflow."""
-        registry = HandlerRegistry(global_level=logging.INFO)
+        registry = HandlerRegistry()
 
         config = {
             "main_console": {
                 "type": "console",
-                "level": "debug",  # Will be adjusted to INFO
+                "level": "debug",
                 "stream": "stdout",
             },
             "error_console": {

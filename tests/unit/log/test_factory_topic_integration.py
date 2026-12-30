@@ -8,6 +8,7 @@ Tests that LoggerFactory.create() respects topic-based level overrides.
 """
 
 import logging
+from unittest.mock import patch
 
 import pytest
 
@@ -104,8 +105,8 @@ class TestLoggerFactoryTopicIntegration:
         logger = LoggerFactory.create("/test/logger", log_config)
         assert logger.level == 5  # TRACE from API
 
-    def test_logger_handler_level_matches_effective_level(self, log_config):
-        """Test that handler level is set to effective level."""
+    def test_the_handler_gets_what_the_effective_level_lets_through(self, log_config):
+        """Test that the handler does not hold back a topic's lower level."""
         manager = LogLevelManager.get_instance()
         manager.add_rule("/test/*", "debug", source="yaml", priority=1)
 
@@ -114,10 +115,10 @@ class TestLoggerFactoryTopicIntegration:
         # Logger level should be DEBUG
         assert logger.level == logging.DEBUG
 
-        # Handler level should also be DEBUG
-        assert len(logger.handlers) > 0
-        for handler in logger.handlers:
-            assert handler.level == logging.DEBUG
+        [handler] = logger.handlers
+        with patch.object(handler, "emit") as emit:
+            logger.debug("a record")
+        emit.assert_called_once()
 
     def test_infra_logger_hierarchy(self, log_config):
         """Test realistic /infra logger hierarchy."""

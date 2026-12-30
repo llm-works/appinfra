@@ -237,14 +237,12 @@ def _add_default_console_handler(
     registry: HandlerRegistry,
     config_overrides: dict[str, Any],
     log_config: LogConfig,
-    global_level: int,
 ) -> None:
     """Add default console handler when no handlers are configured."""
     # Build default handler config
     default_config = {
         "type": "console",
         "enabled": True,
-        "level": config_overrides.get("level", "info"),
         "format": "json" if config_overrides.get("log_json") else "text",
         "stream": "stdout",
     }
@@ -255,7 +253,7 @@ def _add_default_console_handler(
             default_config[key] = config_overrides[key]
 
     # Add to registry and logger
-    registry.add_handler_from_config(default_config, global_level)
+    registry.add_handler_from_config(default_config)
     default_handler_config = list(registry.iter_enabled_handlers())[-1]
     actual_handler = default_handler_config.create_handler(log_config, logger=logger)
     logger.addHandler(actual_handler)
@@ -319,13 +317,6 @@ def _load_topic_levels(config: Any, args_dict: dict[str, Any] | None) -> None:
         manager.set_default_level(config.logging.level)
 
 
-def _resolve_log_level(level: str | int) -> int:
-    """Resolve log level to integer, handling both string and int inputs."""
-    if isinstance(level, int):
-        return level
-    return getattr(logging, level.upper(), logging.INFO)
-
-
 def _apply_cli_overrides_to_handler(
     cfg: dict[str, Any], force_json: bool, force_no_colors: bool
 ) -> None:
@@ -368,7 +359,7 @@ def _load_handlers_from_config(
 
         cfg["_handler_name"] = handler_name
         _apply_cli_overrides_to_handler(cfg, force_json, force_no_colors)
-        registry.add_handler_from_config(cfg, registry.global_level)
+        registry.add_handler_from_config(cfg)
 
 
 def setup_logging_from_config(
@@ -380,7 +371,7 @@ def setup_logging_from_config(
     Set up logging from the provided configuration object with command-line overrides.
 
     This helper function handles the common pattern of:
-    1. Creating handler registry with global level consideration
+    1. Creating handler registry
     2. Setting up logger with command-line level overrides
     3. Adding handlers from configuration
 
@@ -408,8 +399,7 @@ def setup_logging_from_config(
     _load_topic_levels(config, args_dict)
 
     # Create handler registry and load handlers from config
-    global_level = _resolve_log_level(config_overrides["level"])
-    registry = HandlerRegistry(global_level)
+    registry = HandlerRegistry()
     _load_handlers_from_config(config, registry, config_overrides)
 
     # Create logger without default handlers
@@ -421,8 +411,6 @@ def setup_logging_from_config(
 
     # Add default handler if none configured
     if handler_count == 0:
-        _add_default_console_handler(
-            logger, registry, config_overrides, log_config, global_level
-        )
+        _add_default_console_handler(logger, registry, config_overrides, log_config)
 
     return logger, registry

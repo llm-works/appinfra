@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+import yaml
 
 from appinfra.cli.tools.scaffold_tool import (
     ScaffoldTool,
@@ -280,6 +281,14 @@ class TestConfigLoggingSection:
         assert "level: info" in content
         assert "console_text:" in content
         assert "database:" not in content
+
+    def test_the_console_handler_follows_the_global_level(self):
+        """Test that it has no level, so logging.level: debug is enough."""
+        lines = ScaffoldTool()._config_logging_section(with_logging_db=False)
+
+        config = yaml.safe_load("\n".join(lines))
+
+        assert "level" not in config["logging"]["handlers"]["console_text"]
 
     def test_logging_config_with_database(self):
         """Test generates logging config with database handler."""

@@ -4,11 +4,10 @@
 """
 Comprehensive tests for the logging system.
 
-Tests Logger, LogConfig, and CallbackRegistry functionality including:
+Tests Logger and LogConfig functionality including:
 - Logger initialization and configuration
 - Custom log levels (trace, trace2)
 - Extra field handling
-- Callback system
 - Location tracking
 - Microsecond timestamps
 - Disabled logging
@@ -20,13 +19,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from appinfra.log.callback import CallbackRegistry, listens_for
 from appinfra.log.config import LogConfig
-from appinfra.log.errors import (
-    CallbackError,
-    InvalidLogLevelError,
-    ReservedKeyError,
-)
+from appinfra.log.errors import InvalidLogLevelError, ReservedKeyError
 from appinfra.log.logger import Logger
 
 # =============================================================================
@@ -41,17 +35,9 @@ def basic_config():
 
 
 @pytest.fixture
-def callback_registry():
-    """Create empty CallbackRegistry."""
-    return CallbackRegistry()
-
-
-@pytest.fixture
-def basic_logger(basic_config, callback_registry):
+def basic_logger(basic_config):
     """Create basic Logger instance."""
-    return Logger(
-        "test_logger", config=basic_config, callback_registry=callback_registry
-    )
+    return Logger("test_logger", config=basic_config)
 
 
 @pytest.fixture
@@ -265,176 +251,6 @@ class TestLogConfig:
 
 
 # =============================================================================
-# Test CallbackRegistry
-# =============================================================================
-
-
-class TestCallbackRegistry:
-    """Test CallbackRegistry functionality."""
-
-    def test_init_creates_empty_registry(self):
-        """Test initialization creates empty registry."""
-        registry = CallbackRegistry()
-        assert not registry.has_callbacks(logging.INFO)
-
-    def test_register_callback(self):
-        """Test registering a callback."""
-        registry = CallbackRegistry()
-        callback = Mock()
-        registry.register(logging.INFO, callback, inherit=False)
-        assert registry.has_callbacks(logging.INFO)
-        assert registry.get_callback_count(logging.INFO) == 1
-
-    def test_register_non_callable_raises_error(self):
-        """Test registering non-callable raises CallbackError."""
-        registry = CallbackRegistry()
-        with pytest.raises(CallbackError, match="must be callable"):
-            registry.register(logging.INFO, "not_callable")
-
-    def test_register_multiple_callbacks_same_level(self):
-        """Test multiple callbacks for same level."""
-        registry = CallbackRegistry()
-        callback1 = Mock()
-        callback2 = Mock()
-        registry.register(logging.INFO, callback1)
-        registry.register(logging.INFO, callback2)
-        assert registry.get_callback_count(logging.INFO) == 2
-
-    def test_trigger_callbacks(self):
-        """Test triggering callbacks."""
-        registry = CallbackRegistry()
-        callback = Mock()
-        registry.register(logging.INFO, callback)
-
-        mock_logger = Mock()
-        registry.trigger(logging.INFO, mock_logger, "test message", (), {})
-
-        callback.assert_called_once_with(mock_logger, logging.INFO, "test message", ())
-
-    def test_trigger_no_callbacks_does_nothing(self):
-        """Test triggering level with no callbacks."""
-        registry = CallbackRegistry()
-        mock_logger = Mock()
-        # Should not raise
-        registry.trigger(logging.INFO, mock_logger, "test", (), {})
-
-    def test_trigger_callback_error_does_not_break_logging(self):
-        """Test callback errors don't break logging."""
-        registry = CallbackRegistry()
-        callback = Mock(side_effect=Exception("callback error"))
-        registry.register(logging.INFO, callback)
-
-        mock_logger = Mock()
-        # Should not raise
-        registry.trigger(logging.INFO, mock_logger, "test", (), {})
-
-    def test_inherit_to_copies_inheritable_callbacks(self):
-        """Test inheriting callbacks to another registry."""
-        source = CallbackRegistry()
-        target = CallbackRegistry()
-
-        callback1 = Mock()
-        callback2 = Mock()
-        source.register(logging.INFO, callback1, inherit=True)
-        source.register(logging.DEBUG, callback2, inherit=False)
-
-        source.inherit_to(target)
-
-        # Inheritable callback should be copied
-        assert target.has_callbacks(logging.INFO)
-        assert target.get_callback_count(logging.INFO) == 1
-
-        # Non-inheritable callback should not be copied
-        assert not target.has_callbacks(logging.DEBUG)
-
-    def test_has_callbacks_false_for_unregistered_level(self):
-        """Test has_callbacks returns False for unregistered level."""
-        registry = CallbackRegistry()
-        assert not registry.has_callbacks(logging.INFO)
-
-    def test_get_callback_count_zero_for_unregistered_level(self):
-        """Test get_callback_count returns 0 for unregistered level."""
-        registry = CallbackRegistry()
-        assert registry.get_callback_count(logging.INFO) == 0
-
-    def test_clear_removes_all_callbacks(self):
-        """Test clear removes all callbacks."""
-        registry = CallbackRegistry()
-        callback = Mock()
-        registry.register(logging.INFO, callback)
-        registry.register(logging.DEBUG, callback)
-
-        registry.clear()
-
-        assert not registry.has_callbacks(logging.INFO)
-        assert not registry.has_callbacks(logging.DEBUG)
-
-    def test_remove_callback_removes_specific_callback(self):
-        """Test removing a specific callback."""
-        registry = CallbackRegistry()
-        callback1 = Mock()
-        callback2 = Mock()
-        registry.register(logging.INFO, callback1)
-        registry.register(logging.INFO, callback2)
-
-        result = registry.remove_callback(logging.INFO, callback1)
-
-        assert result is True
-        assert registry.get_callback_count(logging.INFO) == 1
-
-    def test_remove_callback_returns_false_if_not_found(self):
-        """Test remove_callback returns False if callback not found."""
-        registry = CallbackRegistry()
-        callback = Mock()
-
-        result = registry.remove_callback(logging.INFO, callback)
-
-        assert result is False
-
-    def test_remove_callback_cleans_up_empty_level(self):
-        """Test removing last callback removes level from registry."""
-        registry = CallbackRegistry()
-        callback = Mock()
-        registry.register(logging.INFO, callback)
-
-        registry.remove_callback(logging.INFO, callback)
-
-        assert not registry.has_callbacks(logging.INFO)
-
-
-# =============================================================================
-# Test listens_for decorator
-# =============================================================================
-
-
-class TestListensForDecorator:
-    """Test listens_for decorator."""
-
-    def test_decorator_registers_callback(self, basic_logger):
-        """Test decorator registers callback with logger."""
-
-        @listens_for(basic_logger, logging.INFO)
-        def my_callback(logger, level, msg, args, **kwargs):
-            pass
-
-        assert basic_logger._callbacks.has_callbacks(logging.INFO)
-
-    def test_decorator_with_inherit(self, basic_logger):
-        """Test decorator with inherit parameter."""
-
-        @listens_for(basic_logger, logging.INFO, inherit=True)
-        def my_callback(logger, level, msg, args, **kwargs):
-            pass
-
-        assert basic_logger._callbacks.has_callbacks(logging.INFO)
-
-    def test_decorator_on_non_callable_raises_error(self, basic_logger):
-        """Test decorator on non-callable raises error."""
-        with pytest.raises(CallbackError):
-            listens_for(basic_logger, logging.INFO)("not_callable")
-
-
-# =============================================================================
 # Test Logger Initialization
 # =============================================================================
 
@@ -442,20 +258,16 @@ class TestListensForDecorator:
 class TestLoggerInitialization:
     """Test Logger initialization."""
 
-    def test_init_with_config_and_registry(self, basic_config, callback_registry):
-        """Test initialization with explicit config and registry."""
-        logger = Logger(
-            "test", config=basic_config, callback_registry=callback_registry
-        )
+    def test_init_with_config(self, basic_config):
+        """Test initialization with explicit config."""
+        logger = Logger("test", config=basic_config)
         assert logger.name == "test"
         assert logger.config == basic_config
-        assert logger._callbacks == callback_registry
 
     def test_init_with_none_creates_defaults(self):
-        """Test initialization with None creates default config and registry."""
-        logger = Logger("test", config=None, callback_registry=None)
+        """Test initialization with None creates default config."""
+        logger = Logger("test", config=None)
         assert isinstance(logger.config, LogConfig)
-        assert isinstance(logger._callbacks, CallbackRegistry)
         assert logger.config.level == logging.INFO  # default
 
     def test_init_with_disabled_logging(self):
@@ -692,27 +504,7 @@ class TestLoggerCustomLevels:
 
 
 class TestLoggerLogMethod:
-    """Test Logger _log method with callback support."""
-
-    def test_log_triggers_callbacks(self, basic_logger):
-        """Test _log triggers registered callbacks."""
-        callback = Mock()
-        basic_logger._callbacks.register(logging.INFO, callback)
-
-        basic_logger.info("test message")
-
-        callback.assert_called_once()
-
-    def test_log_with_disabled_logging_doesnt_call_callbacks(self):
-        """Test _log doesn't trigger callbacks when disabled."""
-        config = LogConfig.from_params(False, location=0)
-        logger = Logger("test", config=config)
-        callback = Mock()
-        logger._callbacks.register(logging.INFO, callback)
-
-        logger.info("test message")
-
-        callback.assert_not_called()
+    """Test Logger _log method."""
 
     def test_log_handles_logging_errors_gracefully(self, basic_logger, capsys):
         """Test _log handles logging errors without crashing."""
@@ -799,54 +591,6 @@ class TestLoggerFindCaller:
 class TestIntegrationScenarios:
     """Test real-world logger usage scenarios."""
 
-    def test_logger_with_callbacks_and_extra_fields(self):
-        """Test logger with both callbacks and extra fields."""
-        callback_called = []
-
-        def callback(logger, level, msg, args, **kwargs):
-            callback_called.append((level, msg))
-
-        extra = {"request_id": "req-123"}
-        logger = Logger("test", extra=extra)
-        logger._callbacks.register(logging.INFO, callback)
-        logger.addHandler(logging.NullHandler())
-
-        logger.info("test message")
-
-        assert len(callback_called) == 1
-        assert callback_called[0][0] == logging.INFO
-        assert callback_called[0][1] == "test message"
-
-    def test_logger_inheritance_of_callbacks(self):
-        """Test callback inheritance to child loggers."""
-        parent_registry = CallbackRegistry()
-        child_registry = CallbackRegistry()
-
-        callback = Mock()
-        parent_registry.register(logging.INFO, callback, inherit=True)
-        parent_registry.inherit_to(child_registry)
-
-        # Child should have inherited callback
-        assert child_registry.has_callbacks(logging.INFO)
-
-    def test_multiple_loggers_with_separate_registries(self):
-        """Test multiple loggers with separate callback registries."""
-        callback1 = Mock()
-        callback2 = Mock()
-
-        logger1 = Logger("logger1")
-        logger2 = Logger("logger2")
-
-        logger1._callbacks.register(logging.INFO, callback1)
-        logger2._callbacks.register(logging.INFO, callback2)
-
-        logger1.info("message 1")
-        logger2.info("message 2")
-
-        # Each logger should only trigger its own callback
-        callback1.assert_called_once()
-        callback2.assert_called_once()
-
     def test_logger_from_config_dict_integration(self):
         """Test creating logger from config dictionary."""
         config_dict = {
@@ -878,30 +622,6 @@ class TestEdgeCases:
         """Test logger with empty extra dict."""
         logger = Logger("test", extra={})
         assert logger._extra == {}
-
-    def test_callback_with_extra_kwargs(self):
-        """Test callback receives extra kwargs."""
-        callback = Mock()
-        logger = Logger("test")
-        logger._callbacks.register(logging.INFO, callback)
-
-        logger.info("message", extra={"key": "value"})
-
-        # Callback should be called (exact args depend on implementation)
-        callback.assert_called_once()
-
-    def test_multiple_callbacks_same_level_all_triggered(self):
-        """Test all callbacks for same level are triggered."""
-        callbacks = [Mock(), Mock(), Mock()]
-        logger = Logger("test")
-
-        for cb in callbacks:
-            logger._callbacks.register(logging.INFO, cb)
-
-        logger.info("test message")
-
-        for cb in callbacks:
-            cb.assert_called_once()
 
     def test_logger_name_preserved(self):
         """Test logger name is preserved correctly."""

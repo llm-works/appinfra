@@ -320,7 +320,7 @@ class TestRuntimeUpdates:
         assert test_logger.level == logging.DEBUG
 
     def test_runtime_updates_with_handler(self, manager):
-        """Test that runtime updates also update handler levels."""
+        """Test that runtime updates leave a handler its own level."""
         # Create a test logger with a handler
         test_logger = logging.getLogger("/infra/handler/test")
         test_logger.setLevel(logging.INFO)
@@ -333,9 +333,8 @@ class TestRuntimeUpdates:
             manager.enable_runtime_updates()
             manager.add_rule("/infra/handler/*", "debug", source="api", priority=10)
 
-            # Both logger and handler should be updated
             assert test_logger.level == logging.DEBUG
-            assert handler.level == logging.DEBUG
+            assert handler.level == logging.INFO
         finally:
             test_logger.removeHandler(handler)
 

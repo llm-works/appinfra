@@ -397,7 +397,6 @@ class JSONLoggingBuilder(LoggingBuilder):
     def _add_regular_console_handler(self, logger: Logger, config: LogConfig) -> None:
         """Add regular (non-JSON) console handler."""
         console_handler = logging.StreamHandler(sys.stdout)
-        console_handler.setLevel(config.level)
 
         from ..formatters import LogFormatter
 
@@ -406,16 +405,15 @@ class JSONLoggingBuilder(LoggingBuilder):
         logger.addHandler(console_handler)
 
     def _add_json_console_handler(
-        self, logger: Logger, config: LogConfig, json_formatter: JSONFormatter
+        self, logger: Logger, json_formatter: JSONFormatter
     ) -> None:
         """Add JSON console handler."""
         json_console_handler = logging.StreamHandler(sys.stdout)
-        json_console_handler.setLevel(config.level)
         json_console_handler.setFormatter(json_formatter)
         logger.addHandler(json_console_handler)
 
     def _add_json_file_handler(
-        self, logger: Logger, config: LogConfig, json_formatter: JSONFormatter
+        self, logger: Logger, json_formatter: JSONFormatter
     ) -> None:
         """Add JSON file handler with directory creation."""
         assert self._json_file is not None  # Only called when _json_file is set
@@ -426,7 +424,6 @@ class JSONLoggingBuilder(LoggingBuilder):
             path.parent.mkdir(parents=True, exist_ok=True)
 
         json_file_handler = logging.FileHandler(self._json_file, **self._file_kwargs)
-        json_file_handler.setLevel(config.level)
         json_file_handler.setFormatter(json_formatter)
         logger.addHandler(json_file_handler)
 
@@ -444,10 +441,10 @@ class JSONLoggingBuilder(LoggingBuilder):
             self._add_regular_console_handler(logger, config)
 
         if self._json_console:
-            self._add_json_console_handler(logger, config, json_formatter)
+            self._add_json_console_handler(logger, json_formatter)
 
         if self._json_file:
-            self._add_json_file_handler(logger, config, json_formatter)
+            self._add_json_file_handler(logger, json_formatter)
 
 
 def create_json_logger(name: str) -> JSONLoggingBuilder:

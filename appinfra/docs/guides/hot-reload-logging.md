@@ -113,6 +113,9 @@ app = (
 | File handlers | No | Requires restart |
 | Handler paths | No | Requires restart |
 
+A handler with a `level` of its own keeps it: with `level: error` it gets errors only, whatever the
+global `level` becomes. A handler that is to follow the global `level` is configured without one.
+
 ## How It Works
 
 1. **File Watcher**: Uses `watchdog` to monitor config files for changes
@@ -228,8 +231,8 @@ process task (`spawn(..., target=Target.ISOLATED)`) or Scheduler worker logs thr
 runtime's logger, which crosses to the child as it starts:
 
 - formatting follows a reload: the child's records are formatted by the parent's handlers
-- the parent's handler levels follow a reload too, and apply to the child's records: raising
-  the level filters a running child's records as well
+- the level of the runtime's logger follows a reload too, and applies to the child's records:
+  raising it filters a running child's records as well
 - the child's own level and topic rules are the ones it started with: a record below its
   starting level, the lowest level the runtime's logger let through when the child started, is
   dropped in the child, so lowering the level, or a topic rule, reaches only the children

@@ -354,8 +354,8 @@ class TestConfigWatcherIntegration:
         assert l3.isEnabledFor(logging.DEBUG)
         assert l4.isEnabledFor(logging.DEBUG)
 
-    def test_reload_updates_handler_levels(self, tmp_path):
-        """Test hot-reload also updates handler levels."""
+    def test_reload_reaches_the_handler(self, tmp_path):
+        """Test the handler gets debug records after a hot-reload to debug."""
         import logging
 
         from appinfra.log.config import LogConfig
@@ -375,16 +375,17 @@ class TestConfigWatcherIntegration:
         watcher = ConfigWatcher(lg=root, etc_dir=tmp_path)
         watcher.configure("test.yaml", on_change=reloader)
 
-        # Check initial handler level
-        assert len(root.handlers) > 0
-        assert root.handlers[0].level == logging.INFO
+        [handler] = root.handlers
+        handler.emit = MagicMock()
+        root.debug("before")
+        handler.emit.assert_not_called()
 
         # Hot-reload to DEBUG
         config_file.write_text("logging:\n  level: debug\n")
         watcher.reload_now()
 
-        # Handler level should also be updated
-        assert root.handlers[0].level == logging.DEBUG
+        root.debug("after")
+        assert handler.emit.call_args.args[0].msg == "after"
 
     def test_reload_now_calls_on_change(self, tmp_path, mock_logger):
         """Test reload_now calls on_change callback with config dict."""

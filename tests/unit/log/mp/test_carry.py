@@ -178,6 +178,18 @@ class TestHandleRecord:
         handle_record(lg, record(logging.INFO))
         lg.handlers[0].handle.assert_not_called()
 
+    def test_one_below_the_loggers_level_by_now_is_dropped(self) -> None:
+        """The child goes on logging from the level it started with."""
+        lg = parent("info")
+        root = lg._root_logger
+        root.handlers = [MagicMock(spec=logging.Handler, level=logging.NOTSET)]
+
+        root.setLevel(logging.WARNING)
+        handle_record(lg, record(logging.INFO))
+        handle_record(lg, passed := record(logging.WARNING))
+
+        root.handlers[0].handle.assert_called_once_with(passed)
+
     def test_a_view_hands_it_to_its_roots_handlers(self) -> None:
         root, rec = a_logger(logging.DEBUG), record()
         view = a_logger()

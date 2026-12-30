@@ -296,6 +296,9 @@ For API stability guarantees and deprecation policy, see
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.
+- A library's plain stdlib child logger with a level of its own, under a logger that
+  `LoggerFactory.create()` took over, now logs from that level on, also below the config's. A
+  level on the handler holds it.
 - Dependency ceilings raised: the `fastapi` extra allows FastAPI below 0.169 (was 0.163) and
   uvicorn below 0.58 (was 0.55); the `check` extra allows pylint below 4.3 (was 4.2).
 
@@ -320,11 +323,22 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `appinfra.observability` (`ObservabilityHooks`, `HookEvent`, `HookContext`) and
   `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
+- **Breaking:** `CallbackRegistry`, `listens_for` and `CallbackError` of `appinfra.log`, and with
+  them the third parameter of `Logger`; `extra` and `suppress_format_errors` are now given by name.
+  Add a `logging.Handler` to the root logger instead (see "Reacting to Log Records" in the logging
+  docs).
+- **Breaking:** the `global_level` parameters of `appinfra.log.handler_factory`. A handler's config
+  keeps the level it was given; the logger's level applies in the logger.
 - **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and
   `APPINFRA_PG_DATABASES`. Set `user` and `host` under `pgserver` (or `INFRA_PGSERVER_USER` and
   `INFRA_PGSERVER_HOST`), and `create_db: true` on the `dbs` entries `make pg.clean` is to drop.
 
 ### Fixed
+- A reload of the logging config, `LoggerFactory.reconfigure()` and a runtime topic level no longer
+  overwrite a handler's own level. One with `level: info` now stays at info as the logger goes to
+  debug; without a `level` it follows the logger, and its own `level` attribute is `NOTSET`.
+- In a new project, `logging.level: debug` shows debug records on the console: the scaffolded config
+  also had `level: info` on the console handler. Remove that line in projects already created.
 - A signal during a `with Ticker(...)` block could hang the program: its handler set a
   `threading.Event`. It now only notes the signal, and the loop ends once the tick is done. See
   `docs/api/interrupt.md`.

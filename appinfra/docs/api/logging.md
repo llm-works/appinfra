@@ -143,9 +143,11 @@ creates its own root only when none was passed.
 A library's own logger under the name does not block `create()`: a plain stdlib logger (or one
 `logging.getLogger()` made with appinfra's logger class) is taken over in place. The library keeps
 logging through the same object, and through its child loggers, now with the given config and
-appinfra's format; its own handlers and filters are dropped. A library's own `Logger` subclass is
-not taken over, since rewriting its class would break the library's calls to it, so `create()`
-raises `LoggerExistsError` for it.
+appinfra's format; its own handlers and filters are dropped. A child logger that has a level of its
+own keeps it: a plain stdlib one logs from that level on, also below the config's; one made with
+appinfra's class does not log below the config's. A library's own `Logger` subclass is not taken
+over, since rewriting its class would break the library's calls to it, so `create()` raises
+`LoggerExistsError` for it.
 
 A logger belongs to the process that created it. A forked child inherits its parent's loggers
 but may create their names anew; the inherited objects keep working for code that holds them. An
@@ -275,23 +277,34 @@ logger = LoggingBuilder("my_app").with_level(False).build()
 # INFRA_LOGGING_LEVEL=false
 ```
 
-## CallbackRegistry
+## Reacting to Log Records
 
-Register callbacks for log events:
+A `logging.Handler` on the root logger, `app.lg` in an app, runs code for each record at its level
+or above:
 
 ```python
-from appinfra.log import CallbackRegistry, listens_for
+import logging
 
 
-@listens_for("error")
-def on_error(record):
-    # Handle error log events
-    send_alert(record.getMessage())
+class Alert(logging.Handler):
+    """Sends an alert for each error."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            send_alert(record.getMessage())
+        except Exception:  # raised, the handlers after it would miss the record
+            self.handleError(record)
 
 
-# Or manually
-CallbackRegistry.register("error", my_callback)
+app.lg.addHandler(Alert())
 ```
+
+It also gets the records of the loggers derived from the root logger, and those of
+[process tasks](#process-tasks-centralized). On a derived logger a handler gets nothing: derived
+loggers use the root logger's handlers. For the records of one of them, check `record.name`.
 
 ## ConfigReloader
 
