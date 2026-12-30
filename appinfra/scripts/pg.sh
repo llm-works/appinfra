@@ -735,19 +735,38 @@ _pg_info_databases() {
             FROM pg_database d WHERE datistemplate = false ORDER BY pg_database_size(datname) DESC;" 2>/dev/null
 }
 
+# The 10 largest tables of database $1, each as SQL: ", (bytes, database, table)".
+# A table dropped meanwhile has no size: NULL. In UTF-8, as the last query reads them.
+_pg_largest_tables() {
+    PGCLIENTENCODING=UTF8 psql -X -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" -d "$1" \
+        -t -A -c "SELECT format(', (%L, %L, %L)', pg_total_relation_size(c.oid), \
+                current_database(), n.nspname || '.' || c.relname) \
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+            WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+            ORDER BY pg_total_relation_size(c.oid) DESC NULLS LAST LIMIT 10;"
+}
+
+# The 10 largest tables of all databases but postgres. A query reaches one database
+# only, so each is asked for its own and a last query sorts them. If a query fails,
+# psql says why and the report goes on.
 _pg_info_tables() {
-    local db
-    for db in $(psql -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-                -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres';" 2>/dev/null); do
-        echo ""
-        echo -e "${UI_YELLOW}Database: ${db}${UI_RESET}"
-        psql -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" -d "${db}" \
-            -c "SELECT schemaname || '.' || tablename AS table, \
-                pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) AS size \
-                FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
-                ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC LIMIT 10;" 2>/dev/null \
-            || echo "  (no tables or access denied)"
-    done
+    local db dbs unread="" rows="(NULL::bigint, NULL, NULL)"
+    dbs="$(psql -X -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
+        -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres';")" || return 0
+    while IFS= read -r db; do
+        [ -n "${db}" ] || continue
+        rows+="$(_pg_largest_tables "${db}")" || unread+="${unread:+, }${db}"
+    done <<< "${dbs}"
+
+    # On stdin: the rows of many databases are too long for an argument
+    PGCLIENTENCODING=UTF8 psql -X -v ON_ERROR_STOP=1 \
+        -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
+        <<< "SELECT database, \"table\", pg_size_pretty(bytes) AS size \
+            FROM (VALUES ${rows}) t (bytes, database, \"table\") WHERE bytes IS NOT NULL \
+            ORDER BY bytes DESC, database, \"table\" LIMIT 10;" || true
+    if [ -n "${unread}" ]; then
+        echo "not read: ${unread}"
+    fi
 }
 
 _pg_info_connections() {
