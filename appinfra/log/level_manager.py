@@ -434,10 +434,6 @@ class LogLevelManager:
                 if hasattr(logger, "setLevel"):
                     logger.setLevel(numeric_level)
 
-                    # Also update handlers
-                    for handler in logger.handlers:
-                        handler.setLevel(numeric_level)
-
     # -------------------------------------------------------------------------
     # Serialization for multiprocessing
     # -------------------------------------------------------------------------

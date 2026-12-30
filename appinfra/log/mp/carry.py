@@ -62,11 +62,13 @@ class Carried:
 
 
 def handle_record(lg: Logger, record: logging.LogRecord) -> None:
-    """Dispatch *record*, logged in another process, to *lg*'s handlers: not
-    lg.handle(), as the other process filtered it by level already. A view
-    logger's are its root's. A handler above the record's level skips it; one
-    that fails reports it itself (handleError()), and the others still get
-    the record."""
+    """Dispatch *record*, logged in another process, to *lg*'s handlers, if *lg*
+    lets its level through. A view logger's are its root's. A handler above the
+    record's level skips it; one that fails reports it itself (handleError()),
+    and the others still get the record."""
+    # The other process filtered by the level it started with
+    if not lg.isEnabledFor(record.levelno):
+        return
     root = getattr(lg, "_root_logger", None)
     handlers = list(root.handlers if root is not None else lg.handlers)
     for handler in handlers:

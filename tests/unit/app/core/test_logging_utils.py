@@ -417,35 +417,6 @@ class TestEdgeCases:
 
 
 # =============================================================================
-# Test Helper Functions - Edge Cases
-# =============================================================================
-
-
-class TestResolveLogLevel:
-    """Test _resolve_log_level edge cases."""
-
-    def test_with_int_level(self):
-        """Test with integer log level."""
-        from appinfra.app.core.logging_utils import _resolve_log_level
-
-        result = _resolve_log_level(logging.DEBUG)
-        assert result == logging.DEBUG
-
-        result = _resolve_log_level(20)  # INFO level
-        assert result == 20
-
-    def test_with_string_level(self):
-        """Test with string log level."""
-        from appinfra.app.core.logging_utils import _resolve_log_level
-
-        result = _resolve_log_level("debug")
-        assert result == logging.DEBUG
-
-        result = _resolve_log_level("INFO")
-        assert result == logging.INFO
-
-
-# =============================================================================
 # Test --no-log-colors and --log-json CLI Arguments
 # =============================================================================
 

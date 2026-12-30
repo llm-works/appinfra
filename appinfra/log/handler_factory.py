@@ -68,30 +68,16 @@ def _filter_metadata_fields(handler_config: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in handler_config.items() if k not in metadata_fields}
 
 
-def _resolve_log_level(
-    filtered_config: dict[str, Any], global_level: int | None
-) -> None:
-    """
-    Resolve and adjust handler log level.
-
-    Modifies filtered_config in place to set numeric level.
-    """
+def _resolve_log_level(filtered_config: dict[str, Any]) -> None:
+    """Make the handler's log level, if it has one, a number, in place."""
     if "level" not in filtered_config or filtered_config["level"] is None:
         return
 
     level = filtered_config["level"]
     if isinstance(level, str):
-        handler_level = getattr(logging, level.upper(), logging.INFO)
+        filtered_config["level"] = getattr(logging, level.upper(), logging.INFO)
     elif isinstance(level, bool):
-        handler_level = logging.INFO if level else 1000
-    else:
-        handler_level = level
-
-    # Use global level if more restrictive
-    if global_level is not None and global_level > handler_level:
-        filtered_config["level"] = global_level
-    else:
-        filtered_config["level"] = handler_level
+        filtered_config["level"] = logging.INFO if level else 1000
 
 
 def _preserve_special_fields(
@@ -251,10 +237,7 @@ class HandlerFactory:
 
     @classmethod
     def create_handler_config(
-        cls,
-        handler_type: str,
-        handler_config: dict[str, Any],
-        global_level: int | None = None,
+        cls, handler_type: str, handler_config: dict[str, Any]
     ) -> HandlerConfig:
         """
         Create a handler configuration instance from type and config dict.
@@ -262,7 +245,6 @@ class HandlerFactory:
         Args:
             handler_type: The type string from the configuration
             handler_config: The handler configuration dictionary
-            global_level: The global logger level to consider when adjusting handler levels
 
         Returns:
             A handler configuration instance
@@ -377,20 +359,16 @@ class HandlerRegistry:
     list-based configuration structure.
     """
 
-    def __init__(self, global_level: int | None = None):
+    def __init__(self) -> None:
         """Initialize the handler registry."""
         self.handlers: list[HandlerConfig] = []
-        self.global_level = global_level
 
-    def add_handler_from_config(
-        self, handler_config: dict[str, Any], global_level: int | None = None
-    ) -> None:
+    def add_handler_from_config(self, handler_config: dict[str, Any]) -> None:
         """
         Add a handler from configuration dictionary.
 
         Args:
             handler_config: Handler configuration from YAML (must include 'type')
-            global_level: The global logger level to consider when adjusting handler levels
 
         Raises:
             LogConfigError: If configuration is invalid
@@ -404,7 +382,7 @@ class HandlerRegistry:
 
         # Prepare configuration
         filtered_config = _filter_metadata_fields(handler_config)
-        _resolve_log_level(filtered_config, global_level)
+        _resolve_log_level(filtered_config)
         _preserve_special_fields(handler_type, handler_config, filtered_config)
 
         # Handle console-specific transformations
@@ -413,9 +391,8 @@ class HandlerRegistry:
             _extract_json_format_options(filtered_config)
 
         # Create handler config instance
-        effective_global_level = global_level or self.global_level
         handler_config_instance = HandlerFactory.create_handler_config(
-            handler_type, filtered_config, effective_global_level
+            handler_type, filtered_config
         )
 
         _set_handler_name(handler_config_instance, handler_config)
@@ -505,9 +482,7 @@ class HandlerRegistry:
                 else:
                     handler_config_with_name = dict(handler_config)
                 handler_config_with_name["_handler_name"] = handler_name
-                self.add_handler_from_config(
-                    handler_config_with_name, self.global_level
-                )
+                self.add_handler_from_config(handler_config_with_name)
         else:
             raise LogConfigError(
                 f"Handlers configuration must be a dictionary, got {type(handlers_config)}"

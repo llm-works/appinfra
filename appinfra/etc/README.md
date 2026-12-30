@@ -24,6 +24,8 @@ Controls logging behavior with support for multiple handlers and formats.
 **Global Settings:** Apply to all handlers by default
 **Handler Settings:** Can override global settings for specific handlers
 **Inheritance:** Handlers inherit global settings when not explicitly specified
+**Handler Level:** A handler's `level` narrows what the global level lets through, and never adds to
+it. Without one, a handler follows the global level, also when `--log-level` or a reload changes it
 
 ```yaml
 logging:
@@ -37,7 +39,6 @@ logging:
     console_text:              # Arbitrary handler name chosen by user
       type: console            # Handler type (console, file, database, rotating_file, timed_rotating_file)
       enabled: true           # Enable console logging
-      level: info             # Override global level (inherits if not specified)
       format: text            # Format: text, json
       stream: stdout          # Output stream: stdout, stderr
       colors: true            # Enable colored output
@@ -47,7 +48,7 @@ logging:
     file_logger:               # Arbitrary handler name chosen by user
       type: rotating_file      # Handler type: file, rotating_file or timed_rotating_file
       enabled: true            # Enable file logging
-      level: debug            # Override global level - log more details
+      level: debug            # No trace records, also with the global level at trace
       format: text            # Format: text, json (set to json for JSON output)
       file: "logs/app.log"    # Output file path (same for both text and JSON)
       max_bytes: !size 50MB   # Rotate past this size

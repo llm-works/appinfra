@@ -143,7 +143,8 @@ creates its own root only when none was passed.
 A library's own logger under the name does not block `create()`: a plain stdlib logger (or one
 `logging.getLogger()` made with appinfra's logger class) is taken over in place. The library keeps
 logging through the same object, and through its child loggers, now with the given config and
-appinfra's format; its own handlers and filters are dropped. A library's own `Logger` subclass is
+appinfra's format; its own handlers and filters are dropped. A child logger that has a level of its
+own keeps it, also below the config's, as with plain `logging`. A library's own `Logger` subclass is
 not taken over, since rewriting its class would break the library's calls to it, so `create()`
 raises `LoggerExistsError` for it.
 

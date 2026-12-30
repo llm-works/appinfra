@@ -323,11 +323,18 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `CallbackRegistry`, `listens_for` and `CallbackError` of `appinfra.log`, and with
   them the third parameter of `Logger`, whose `extra` is now given by name. Add a `logging.Handler`
   to the root logger instead (see "Reacting to Log Records" in the logging docs).
+- **Breaking:** the `global_level` parameters of `appinfra.log.handler_factory`. A handler's config
+  keeps the level it was given; the logger's level applies in the logger.
 - **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and
   `APPINFRA_PG_DATABASES`. Set `user` and `host` under `pgserver` (or `INFRA_PGSERVER_USER` and
   `INFRA_PGSERVER_HOST`), and `create_db: true` on the `dbs` entries `make pg.clean` is to drop.
 
 ### Fixed
+- A reload of the logging config, `LoggerFactory.reconfigure()` and a runtime topic level no longer
+  overwrite a handler's own level. One with `level: info` now stays at info as the logger goes to
+  debug; without a `level` it follows the logger, and its own `level` attribute is `NOTSET`.
+- In a new project, `logging.level: debug` shows debug records on the console: the scaffolded config
+  also had `level: info` on the console handler. Remove that line in projects already created.
 - A signal during a `with Ticker(...)` block could hang the program: its handler set a
   `threading.Event`. It now only notes the signal, and the loop ends once the tick is done. See
   `docs/api/interrupt.md`.

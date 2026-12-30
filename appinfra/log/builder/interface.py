@@ -23,6 +23,15 @@ class HandlerConfig(ABC):
     def __init__(self, level: str | int | None = None) -> None:
         self.level = level
 
+    def apply_level(self, handler: logging.Handler) -> None:
+        """Give *handler* the configured level. Without one it gets every
+        record its logger lets through, also after the logger's level changes."""
+        level = self.level
+        if isinstance(level, str):
+            level = getattr(logging, level.upper(), logging.INFO)
+        if level:
+            handler.setLevel(level)
+
     @abstractmethod
     def create_handler(self, config: LogConfig, logger: Any = None) -> logging.Handler:
         """Create the actual handler instance.

@@ -194,7 +194,6 @@ class ScaffoldTool(Tool):
             "  handlers:",
             "    console_text:",
             "      type: console",
-            "      level: info",
         ]
 
         if with_logging_db:
