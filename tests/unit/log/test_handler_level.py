@@ -89,6 +89,13 @@ def test_a_level_equal_to_the_loggers_is_kept_too() -> None:
     assert lowest(lg) == [INFO]
 
 
+@pytest.mark.parametrize(("level", "expected"), [(False, None), (True, INFO)])
+def test_a_bool_is_off_or_info(level: bool, expected: int | None) -> None:
+    builder = LoggingBuilder(NAME).with_level("debug").with_console_handler(level=level)
+
+    assert lowest(builder.build()) == [expected]
+
+
 def test_a_config_files_handlers_keep_their_levels() -> None:
     """Also one below the logger's, for when the logger's is lowered."""
     handlers: dict[str, Any] = {

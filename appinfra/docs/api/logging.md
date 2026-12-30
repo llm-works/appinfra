@@ -144,9 +144,10 @@ A library's own logger under the name does not block `create()`: a plain stdlib 
 `logging.getLogger()` made with appinfra's logger class) is taken over in place. The library keeps
 logging through the same object, and through its child loggers, now with the given config and
 appinfra's format; its own handlers and filters are dropped. A child logger that has a level of its
-own keeps it, also below the config's, as with plain `logging`. A library's own `Logger` subclass is
-not taken over, since rewriting its class would break the library's calls to it, so `create()`
-raises `LoggerExistsError` for it.
+own keeps it: a plain stdlib one logs from that level on, also below the config's; one made with
+appinfra's class does not log below the config's. A library's own `Logger` subclass is not taken
+over, since rewriting its class would break the library's calls to it, so `create()` raises
+`LoggerExistsError` for it.
 
 A logger belongs to the process that created it. A forked child inherits its parent's loggers
 but may create their names anew; the inherited objects keep working for code that holds them. An

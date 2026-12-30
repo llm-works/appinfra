@@ -8,7 +8,6 @@ This module provides a factory system that maps handler type strings
 to their corresponding handler configuration classes.
 """
 
-import logging
 import sys
 from collections.abc import Mapping
 from typing import Any, cast
@@ -66,18 +65,6 @@ def _filter_metadata_fields(handler_config: dict[str, Any]) -> dict[str, Any]:
     """Remove metadata fields that are not constructor parameters."""
     metadata_fields = {"type", "enabled"}
     return {k: v for k, v in handler_config.items() if k not in metadata_fields}
-
-
-def _resolve_log_level(filtered_config: dict[str, Any]) -> None:
-    """Make the handler's log level, if it has one, a number, in place."""
-    if "level" not in filtered_config or filtered_config["level"] is None:
-        return
-
-    level = filtered_config["level"]
-    if isinstance(level, str):
-        filtered_config["level"] = getattr(logging, level.upper(), logging.INFO)
-    elif isinstance(level, bool):
-        filtered_config["level"] = logging.INFO if level else 1000
 
 
 def _preserve_special_fields(
@@ -382,7 +369,6 @@ class HandlerRegistry:
 
         # Prepare configuration
         filtered_config = _filter_metadata_fields(handler_config)
-        _resolve_log_level(filtered_config)
         _preserve_special_fields(handler_type, handler_config, filtered_config)
 
         # Handle console-specific transformations

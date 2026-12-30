@@ -288,7 +288,7 @@ class Logger(logging.Logger):
             self._log(trace2_level, msg, args, **kwargs)
 
     def _log(self, level: int, msg: str, args: tuple[Any, ...], **kwargs: Any) -> None:  # type: ignore[override]
-        """Log it; a failure goes to stderr, only a reserved key in extra raises."""
+        """Log it; a failure does not raise, except for a reserved key in extra."""
         if self._logging_disabled:
             return
 

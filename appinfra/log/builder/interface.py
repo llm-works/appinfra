@@ -29,7 +29,9 @@ class HandlerConfig(ABC):
         level = self.level
         if isinstance(level, str):
             level = getattr(logging, level.upper(), logging.INFO)
-        if level:
+        elif isinstance(level, bool):
+            level = logging.INFO if level else 1000  # False: off
+        if level is not None:
             handler.setLevel(level)
 
     @abstractmethod

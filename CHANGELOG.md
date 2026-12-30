@@ -296,6 +296,9 @@ For API stability guarantees and deprecation policy, see
 - Console and file logs show an exception logged as `extra={"exception": e}` the way Python
   prints it, the traceback above the error; they now include its notes, causes and, for a group,
   its members.
+- A library's plain stdlib child logger with a level of its own, under a logger that
+  `LoggerFactory.create()` took over, now logs from that level on, also below the config's. A
+  level on the handler holds it.
 - Dependency ceilings raised: the `fastapi` extra allows FastAPI below 0.169 (was 0.163) and
   uvicorn below 0.58 (was 0.55); the `check` extra allows pylint below 4.3 (was 4.2).
 
@@ -321,8 +324,9 @@ For API stability guarantees and deprecation policy, see
   `ObservabilityError`: nothing in appinfra triggered its events. There is no replacement: a
   project that drives these hooks itself stays on 0.15 or keeps a callback registry of its own.
 - **Breaking:** `CallbackRegistry`, `listens_for` and `CallbackError` of `appinfra.log`, and with
-  them the third parameter of `Logger`, whose `extra` is now given by name. Add a `logging.Handler`
-  to the root logger instead (see "Reacting to Log Records" in the logging docs).
+  them the third parameter of `Logger`; `extra` and `suppress_format_errors` are now given by name.
+  Add a `logging.Handler` to the root logger instead (see "Reacting to Log Records" in the logging
+  docs).
 - **Breaking:** the `global_level` parameters of `appinfra.log.handler_factory`. A handler's config
   keeps the level it was given; the logger's level applies in the logger.
 - **Breaking:** the Make settings `APPINFRA_PG_USER`, `APPINFRA_PG_HOST` and

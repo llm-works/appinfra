@@ -10,7 +10,6 @@ Tests key functionality including:
 - HandlerRegistry class
 """
 
-import logging
 import sys
 from unittest.mock import Mock
 
@@ -28,7 +27,6 @@ from appinfra.log.handler_factory import (
     _filter_metadata_fields,
     _is_handler_enabled,
     _preserve_special_fields,
-    _resolve_log_level,
     _set_handler_name,
     _validate_handler_type,
 )
@@ -98,36 +96,6 @@ class TestFilterMetadataFields:
         assert "enabled" not in result
         assert result["level"] == "info"
         assert result["format"] == "text"
-
-
-class TestResolveLogLevel:
-    """Test _resolve_log_level helper."""
-
-    def test_does_nothing_when_no_level(self):
-        """Test does nothing when level not in config."""
-        config = {}
-
-        _resolve_log_level(config)
-
-        assert "level" not in config
-
-    def test_converts_string_level(self):
-        """Test converts string level to int."""
-        config = {"level": "debug"}
-
-        _resolve_log_level(config)
-
-        assert config["level"] == logging.DEBUG
-
-    def test_converts_bool_level(self):
-        """Test converts bool level."""
-        config = {"level": True}
-        _resolve_log_level(config)
-        assert config["level"] == logging.INFO
-
-        config = {"level": False}
-        _resolve_log_level(config)
-        assert config["level"] == 1000  # Disabled
 
 
 class TestPreserveSpecialFields:

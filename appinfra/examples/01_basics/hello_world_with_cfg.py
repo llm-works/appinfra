@@ -12,7 +12,7 @@ This example demonstrates:
   loaded into ``self.config`` before ``_run``
 - Automatic logging argument parsing with add_log_default_args()
 - Command-line overrides for all config options (level, location, colors, micros)
-- Proper handler level adjustment - handlers use global level when it's more restrictive
+- Handler levels, which narrow what the global level lets through
 - Multiple console handlers producing structured log output
 - Clean, minimal output with no print statements
 
