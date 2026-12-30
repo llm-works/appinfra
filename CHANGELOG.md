@@ -277,6 +277,9 @@ For API stability guarantees and deprecation policy, see
   the `pgserver`, where it dropped none without `APPINFRA_PG_DATABASES`; it lists them, then asks.
   `appinfra pg clean --db` takes the name of such an entry, not of a database. Both work inside
   the server's container, which has to be running.
+- `make pg.info` and `appinfra pg info` list the 10 largest tables of all databases but `postgres`
+  together, where they listed 10 for each, and name a database they cannot read. A table with a
+  capital letter in its name no longer hides the others of its database.
 - **Breaking:** `cq spdx` requires the `[project] license` expression of `pyproject.toml`
   (`Apache-2.0` without one), matched whole, instead of always `Apache-2.0`; `--license`
   overrides it. `--fix` leaves files declaring another license unchanged and exits 1.

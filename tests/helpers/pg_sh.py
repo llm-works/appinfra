@@ -84,10 +84,18 @@ esac
 
 # Stands in for the host's psql (info, psql): records the password and database
 # it was given and reports the server as down, so no test reaches a real server.
+# Unless PG_STUB_PSQL names the real psql: it runs that, but answers the query for
+# the databases to read with PG_STUB_DATABASES, so a test finds only its own.
 _PSQL = """#!/usr/bin/env bash
 printf 'PGPASSWORD=%s PGDATABASE=%s\\n' "${PGPASSWORD-<unset>}" "${PGDATABASE-<unset>}" \\
   >> "$PG_STUB_DIR/psql.log"
-exit 2
+if [[ "$*" == *"SELECT datname FROM pg_database"* ]]; then
+  printf '%s\\n' "${PG_STUB_DATABASES:-}"
+elif [ -n "${PG_STUB_PSQL:-}" ]; then
+  exec "$PG_STUB_PSQL" "$@"
+else
+  exit 2
+fi
 """
 
 # Waiting costs no time: pg.sh pauses between two readiness probes
