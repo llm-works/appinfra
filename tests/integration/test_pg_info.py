@@ -71,7 +71,9 @@ def _largest_tables(tmp_path: Path, url: str, databases: list[str]) -> str:
 def test_the_ten_largest_of_all_databases(
     tmp_path: Path, pg_config, databases: list[str]
 ) -> None:
-    section = _largest_tables(tmp_path, pg_config.url, [*databases, "no such one"])
+    # A name that starts with a line break is listed as an empty line and its rest
+    listed = [databases[0], "", "no such one", databases[1]]
+    section = _largest_tables(tmp_path, pg_config.url, listed)
     rows = [[c.strip() for c in x.split("|")] for x in section.splitlines()]
     assert [row[:2] for row in rows if len(row) == 3] == [
         ["database", "table"],

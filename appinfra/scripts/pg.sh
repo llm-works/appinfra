@@ -753,7 +753,8 @@ _pg_info_tables() {
     local db dbs unread="" rows="(NULL::bigint, NULL, NULL)"
     dbs="$(psql -X -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
         -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres';")" || return 0
-    while IFS= read -r db && [ -n "${db}" ]; do
+    while IFS= read -r db; do
+        [ -n "${db}" ] || continue
         rows+="$(_pg_largest_tables "${db}")" || unread+="${unread:+, }${db}"
     done <<< "${dbs}"
 
