@@ -56,7 +56,7 @@ For API stability guarantees and deprecation policy, see
   `runtime().with_service()` or a `Services`, on a thread or, with IPC, in a subprocess.
 - A FastAPI server runs the `workers` configured, on one port: `.uvicorn.with_workers(4)` in
   processes, `target=Target.LOCAL` on threads. Each is restarted on its own while the others serve.
-  Before, more than one was ignored, or refused in subprocess mode.
+  Before, a server with more than one did not start.
 - `Services.tasks`: the services' runs still running.
 - `IPCConfig.max_unread` (`with_max_unread()`, 16 MB): the bytes of one answer a FastAPI client may
   leave unread before its request is ended; `None` for no limit.

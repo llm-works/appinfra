@@ -171,7 +171,7 @@ class TestServerSubprocessMode:
 
         server = Server(MagicMock(), name="test", config=ApiConfig(), steps=[])
 
-        with pytest.raises(RuntimeError, match="subprocess mode"):
+        with pytest.raises(RuntimeError, match="needs IPC"):
             server.start_subprocess()
 
     def test_start_subprocess_raises_if_running(self, runtime_deps):
@@ -646,7 +646,7 @@ class TestServerValidation:
 
         server = Server(MagicMock(), name="test", config=ApiConfig(), steps=[])
 
-        with pytest.raises(RuntimeError, match="subprocess mode"):
+        with pytest.raises(RuntimeError, match="needs IPC"):
             server._validate_subprocess_mode()
 
     def test_validate_subprocess_mode_passes(self, runtime_deps):

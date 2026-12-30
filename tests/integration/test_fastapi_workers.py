@@ -23,7 +23,7 @@ import pytest
 import requests
 
 from appinfra.log import Logger
-from appinfra.runtime import Runtime, Target
+from appinfra.runtime import Runtime, Target, TaskState
 from appinfra.service import Service, Services
 from tests.helpers.crash import crash
 from tests.helpers.runtime import local_config
@@ -35,6 +35,7 @@ pytest.importorskip("fastapi")
 from fastapi import Request  # noqa: E402  # after the skip
 
 from appinfra.app.fastapi import ServerBuilder, StartError  # noqa: E402
+from appinfra.app.fastapi.runtime import workers as runtime_workers  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("uvicorn_loggers")
 
@@ -79,6 +80,12 @@ async def _start_unless_broken(place: Path, _app: Any) -> None:
         starts.write("x")
     if (place / "broken").exists():
         raise RuntimeError("no database")
+
+
+async def _start_held(port: Path, _app: Any) -> None:
+    """Once the test has written a port to the file, start only as it lets go."""
+    if port.exists():
+        _hold(int(port.read_text()))
 
 
 @pytest.fixture
@@ -229,6 +236,18 @@ class TestServing:
         with pytest.raises(requests.ConnectionError):
             requests.get(url, timeout=DUE)
 
+    def test_retired_it_ends(self, rt: Runtime, free_port: int) -> None:
+        """A retire() is no cancel: the workers are not told by it."""
+        server = _builder(2, port=free_port).build_service()
+        run = Services.start(rt).spawn(server)
+        run.wait_ready(DUE)
+
+        server.retire()
+
+        assert run.join(DUE) and run.state is TaskState.SUCCEEDED
+        with pytest.raises(requests.ConnectionError):
+            requests.get(f"http://{HOST}:{free_port}/ping", timeout=DUE)
+
 
 class TestRestarts:
     def test_the_others_serve_while_one_is_down(self) -> None:
@@ -241,6 +260,31 @@ class TestRestarts:
 
             assert _ping_of(server) == "pong"
             assert pids_of(server) == {other.detail().pid}
+        finally:
+            server.stop()
+
+    def test_the_others_serve_while_one_starts_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The socket they share stays non-blocking: another's event loop would
+        hang in its next accept()."""
+        shared: list[socket.socket] = []
+        opens = runtime_workers._open  # Private
+        monkeypatch.setattr(
+            runtime_workers, "_open", lambda c: shared.extend(opens(c)) or shared
+        )
+        port = tmp_path / "port"
+        startup = functools.partial(_start_held, port)
+        server = _builder(2).with_on_startup(startup, name="startup").build()
+        server.start_subprocess()
+        try:
+            with socket.create_server((HOST, 0)) as listener:
+                listener.settimeout(DUE)
+                port.write_text(str(listener.getsockname()[1]))
+                crash(server.processes[0])
+                with listener.accept()[0]:  # its replacement, in its startup
+                    assert not any(os.get_blocking(s.fileno()) for s in shared)
+                    assert _ping_of(server) == "pong"
         finally:
             server.stop()
 
@@ -351,3 +395,39 @@ class TestStop:
             server.stop()
             assert started.result(DUE) is None
         assert server.processes == []
+
+    @pytest.fixture
+    def interruptible(self) -> Iterator[None]:
+        """Ctrl-C raises, as at a terminal: a background job, as make check
+        runs the tests, ignores it."""
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        yield
+        signal.signal(signal.SIGINT, before)
+
+    @pytest.mark.usefixtures("interruptible")
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_ctrl_c_ends_a_blocking_start(self, workers: int) -> None:
+        """A terminal sends it to the server's processes too: a worker it ends
+        is not started again as the program stops."""
+        builder = _builder(workers)
+        if workers == 1:
+            builder.subprocess.with_ipc()
+        server, ended = builder.build(), threading.Event()
+
+        def ctrl_c() -> None:
+            assert wait_until(lambda: server._follower is not None, DUE)  # Private
+            for pid in pids_of(server):
+                os.kill(pid, signal.SIGINT)
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            if not ended.wait(DUE):
+                server.stop()  # else start() would block for good
+
+        with ThreadPoolExecutor(1) as terminal:
+            sent = terminal.submit(ctrl_c)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    server.start()
+            finally:
+                ended.set()
+            sent.result(DUE)
+        assert server.processes == [] and not server.is_running

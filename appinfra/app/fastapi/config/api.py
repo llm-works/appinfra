@@ -23,9 +23,9 @@ class ApiConfig:
     port 0 lets the OS pick one, as Server.port gives. A docs_url, redoc_url
     or openapi_url of None does not serve that page. max_restarts counts
     restarts in a row, 0 for no limit; a run that serves starts it again.
-    start_timeout is the seconds a run has to serve. ipc None runs no
-    subprocess. telemetry is FastAPI's OpenTelemetry options, over
-    TELEMETRY_DEFAULT.
+    start_timeout is the seconds a run has to serve. ipc holds IPC's settings,
+    for a server built with_ipc(). telemetry is FastAPI's OpenTelemetry
+    options, over TELEMETRY_DEFAULT.
     """
 
     host: str = "0.0.0.0"

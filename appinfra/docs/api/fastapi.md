@@ -208,7 +208,7 @@ from appinfra.app.fastapi.config import IPCConfig
 server = (
     ServerBuilder(lg, "myapi")
     .subprocess
-    # IPC (required for subprocess mode): server.inbox
+    # A subprocess, its routes' requests in server.inbox
     .with_ipc()
     # Run on the application's started Runtime (optional)
     .with_runtime(rt)
@@ -235,10 +235,10 @@ In subprocess mode the server runs uvicorn as a process task of an `appinfra.run
 `start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
 process ends first, or `StartTimeoutError` (a `StartError` and a `TimeoutError`) if it does not
 bind in time. A run that fails is started again under the [restart settings](#restarts); one
-that ends cleanly is not. `stop(timeout)` calls off a restart not made yet, stops the task, and
-kills a process still running at the timeout. Without `with_runtime()`, `start_subprocess()`
-starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
-runtime running.
+that ends cleanly is not, unless it is one of several [workers](#workers). `stop(timeout)` calls
+off a restart not made yet, stops the task, and kills a process still running at the timeout.
+Without `with_runtime()`, `start_subprocess()` starts a runtime of the server's own, which `stop()`
+stops; with one, `stop()` leaves the runtime running.
 
 A server started from inside a runtime task runs on once that task ends, until `stop()` or its
 runtime's shutdown. A stop of a task blocked in `start()` stops the server. An application starts
@@ -702,8 +702,8 @@ server.is_running  # True while one of them is alive, or worker threads serve
 
 # Methods
 server.start()  # Blocking; subprocess mode: until it ends for good, raising its failure
-server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
-server.stop()  # Stop subprocess
+server.start_subprocess()  # Start the subprocess, or the workers (returns once serving)
+server.stop()  # Stop what start_subprocess() started
 ```
 
 `start()` in the caller's process raises `StartError` if the server does not come up: its port is
@@ -724,7 +724,7 @@ The server subprocess exits when:
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and
-  is not restarted.
+  is not restarted, unless it is one of several workers.
 
 Handlers waiting in `ipc.submit()` or `ipc.stream()` do not hold the shutdown for the response
 timeout. A stop and the parent's death both stop the subprocess's run, failing their wait at once
@@ -1020,7 +1020,7 @@ config = ApiConfig(
     start_timeout=30.0,  # Seconds each run has to serve, app build included
     # Nested configs
     uvicorn=UvicornConfig(...),
-    ipc=IPCConfig(...),  # None = direct mode
+    ipc=IPCConfig(...),  # IPC's settings; with_ipc() turns it on
     # FastAPI's native OpenTelemetry options, over appinfra's default
     telemetry={"tracing": False},
 )

@@ -197,6 +197,12 @@ class Server:
         return self._config.uvicorn.workers != 1
 
     @property
+    def _supervised(self) -> bool:
+        """Whether its runs are started and restarted by a Services: with IPC,
+        or by several workers."""
+        return self._inbox is not None or self._has_workers
+
+    @property
     def subprocess_name(self) -> str:
         """The name of the subprocess's task: it names its errors and logs.
         Several workers have it with -1, -2, ..."""
@@ -241,7 +247,7 @@ class Server:
                 failure, once no restart is left.
             StoppedError: If the calling task is stopped before it serves.
         """
-        if self._inbox is None and not self._has_workers:
+        if not self._supervised:
             self._run_direct()
             return
         self.start_subprocess()
@@ -261,10 +267,10 @@ class Server:
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
-        if self._inbox is None and not self._has_workers:
+        if not self._supervised:
             raise RuntimeError(
-                "start_subprocess() requires subprocess mode. Configure IPC with "
-                ".subprocess.with_ipc(), or several workers, first."
+                "start_subprocess() needs IPC (.subprocess.with_ipc()) or several "
+                "workers: use start()"
             )
         follower = self._follower
         # Running, or waiting out a restart's delay

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import socket
 from dataclasses import replace
 
@@ -81,8 +82,8 @@ class Workers(Service):
                 failure = self._outlast(services, runs)
             finally:
                 self._bound = ()
-                if not self.stopping.is_set():
-                    services.cancel()  # else under way, with the time it was given
+                # After a cancel its time stands, the earlier; a retire() sets none
+                services.cancel(math.inf if self.stopping.is_set() else None)
                 services.join()
         finally:
             for sock in sockets:
@@ -142,6 +143,8 @@ class _Worker(Uvicorn):
 
     def _listeners(self) -> list[socket.socket]:
         """Its own handles of the sockets: uvicorn closes those it is given."""
+        for sock in self._sockets:  # else dup() makes the one all share block
+            sock.setblocking(False)
         return [sock.dup() for sock in self._sockets]
 
 

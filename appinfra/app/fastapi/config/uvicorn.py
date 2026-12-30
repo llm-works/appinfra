@@ -20,7 +20,8 @@ class UvicornConfig:
     access_log: bool = False
     ssl_keyfile: str | None = None
     ssl_certfile: str | None = None
-    # Within what a stop gives: 5 s of stop(), 2.9 s as the runtime shuts down
+    # Within what a stop gives: 5 s of stop(), 2.9 s as the runtime shuts down,
+    # but 1 s to each of several workers there, unless its stop_share is 1.0
     timeout_graceful_shutdown: int | None = 2
 
     def to_uvicorn_kwargs(self) -> dict[str, Any]:
