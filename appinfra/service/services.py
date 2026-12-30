@@ -165,8 +165,11 @@ class Services(Task):
     @property
     def tasks(self) -> tuple[ServiceTask, ...]:
         """The services' runs still running, in spawn order; also those of a
-        Services started in one of them."""
-        return tuple(t for t in self._services.tasks if isinstance(t, ServiceTask))
+        Services started in one of them, in this process."""
+        tasks = (t for t in self._services.tasks if isinstance(t, ServiceTask))
+        # Without a readiness: a task that a service spawned, or a run that
+        # another process did
+        return tuple(task for task in tasks if task._ready is not None)
 
     def wait_ready(
         self, name: str, timeout: float | None = None, *, stop: StopSignal | None = None
