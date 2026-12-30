@@ -208,7 +208,7 @@ from appinfra.app.fastapi.config import IPCConfig
 server = (
     ServerBuilder(lg, "myapi")
     .subprocess
-    # IPC (required for subprocess mode): server.inbox
+    # A subprocess, its routes' requests in server.inbox
     .with_ipc()
     # Run on the application's started Runtime (optional)
     .with_runtime(rt)
@@ -235,10 +235,10 @@ In subprocess mode the server runs uvicorn as a process task of an `appinfra.run
 `start_subprocess()` returns once uvicorn has bound its port, and raises `StartError` if the
 process ends first, or `StartTimeoutError` (a `StartError` and a `TimeoutError`) if it does not
 bind in time. A run that fails is started again under the [restart settings](#restarts); one
-that ends cleanly is not. `stop(timeout)` calls off a restart not made yet, stops the task, and
-kills a process still running at the timeout. Without `with_runtime()`, `start_subprocess()`
-starts a runtime of the server's own, which `stop()` stops; with one, `stop()` leaves the
-runtime running.
+that ends cleanly is not, unless it is one of several [workers](#workers). `stop(timeout)` calls
+off a restart not made yet, stops the task, and kills a process still running at the timeout.
+Without `with_runtime()`, `start_subprocess()` starts a runtime of the server's own, which `stop()`
+stops; with one, `stop()` leaves the runtime running.
 
 A server started from inside a runtime task runs on once that task ends, until `stop()` or its
 runtime's shutdown. A stop of a task blocked in `start()` stops the server. An application starts
@@ -262,9 +262,10 @@ context`.
 
 The current run is read live: `server.port` (with port 0, the one the OS picked; the first
 socket's where the host resolves to several addresses, each bound on a port of its own),
-`server.pid`, `server.is_running`, and `server.process`, the run's `TaskProcess` (see
-[runtime](runtime/processes.md#process-tasks)). A restart runs a new process, so read them when
-needed. An interrupt (SIGINT) reaching the server's process ends it cleanly, without a restart.
+`server.is_running`, and `server.processes`, a `TaskProcess` for each [worker](#workers) running
+now (see [runtime](runtime/processes.md#process-tasks)): the pid of one is `process.detail().pid`.
+A restart runs a new process, so read them when needed. An interrupt (SIGINT) reaching the
+server's process ends it cleanly, without a restart unless it is one of several workers.
 
 ### Restarts
 
@@ -312,6 +313,8 @@ services.wait_ready("api", timeout=30.0)
   `api.inbox`, which outlives a restart. In an app, build it in the tool's `run()` then, and spawn
   it on `self.app.services`: a function given to `with_service()` is called again for each restart,
   and would make a new inbox.
+- With several [workers](#workers) it is still one service, which runs them: what depends on it
+  starts once all of them serve. They need a `stop_share` of 1.0 for the time to stop it has.
 - A stop while it starts cancels the startup callbacks. Work one has put on a thread
   (`asyncio.to_thread()`) cannot be cancelled: the stop waits for it, up to its timeout.
 - A configuration it cannot serve by raises `ConfigError` in `build_service()`.
@@ -622,7 +625,7 @@ Access via `.uvicorn`:
 ```python
 server = (
     ServerBuilder(lg, "myapi")
-    .uvicorn.with_workers(1)  # must be 1
+    .uvicorn.with_workers(4)  # see Workers
     .with_log_level("info")
     .with_access_log(True)
     .with_ssl("/path/to/key.pem", "/path/to/cert.pem")
@@ -638,8 +641,47 @@ server = (
 )
 ```
 
-`workers` must be 1: a server runs one uvicorn. Other values make `start()`, `start_subprocess()` or
-`build_service()` raise `ConfigError` before anything starts.
+### Workers
+
+`with_workers(N)`, or `workers: N` in the config, serves one port by N uvicorn workers. Each is a
+service of its own, `api-1` to `api-N` for a service named `api`, in a process of its own as
+uvicorn's workers are. `start()`, `start_subprocess()` and `build_service()` all run them.
+
+| Load | Setup |
+|------|-------|
+| One uvicorn keeps up | the default, one worker |
+| Routes that compute | `with_workers(4)`: four processes, four requests computed at a time |
+| Routes that share the program's objects | `with_workers(4, target=Target.LOCAL)`: four threads of the program, each with an event loop of its own. Computing, they are no faster than one |
+| Heavy work for a number of workers of its own, such as one that holds a large model | `with_workers(4)` and `.subprocess.with_ipc()`: every worker's routes send to the one `server.inbox`, and the program has a [`Pool`](runtime/scopes.md#pool) of M workers do what comes to it |
+
+`examples/07_fastapi/workers.py` runs the last three, for any N and M.
+
+- The server is ready, and `start_subprocess()` returns, once all of them serve. If one does not
+  come up at first, the start fails and none is left running.
+- A worker that ends is started again while the others serve: after a crash, and after a clean end
+  too, such as at `limit_max_requests`. The [restart settings](#restarts) count for each. One with
+  no restart left is given up; the server ends once the last one is.
+- From two workers on, unless on threads, the routes share nothing with the program: a module's
+  variable it sets is not set for them, an object it passes them arrives as a copy, and neither
+  raises an error. They reach the program by IPC.
+- Counted for each worker, so N times as much for the server: the limits of `with_rate_limiter()`,
+  `limit_concurrency`, `limit_max_requests` and IPC's `max_pending`. Startup and shutdown callbacks
+  run in each.
+- `server.stop(timeout)` gives each worker the whole timeout. A stop of the `Services` or runtime
+  they run in, as an app's shutdown is, leaves less to each level down (see
+  [A cancel's timeout](runtime/stopping.md#a-cancels-timeout)), and the workers are one level
+  further down than a single server: at the defaults an open request is cut off after 1 s instead
+  of `timeout_graceful_shutdown`'s 2 s, and its worker killed. A `stop_share` of 1.0 leaves them the
+  time a single server has.
+- Threads with IPC, fewer workers than 1, or another target raise `ConfigError`.
+
+An app with a server of several workers among its services sets it in its config:
+
+```yaml
+runtime:
+  default:
+    stop_share: 1.0
+```
 
 ## Server
 
@@ -652,17 +694,16 @@ server = ServerBuilder(lg, "myapi").build()
 server.name  # Server name
 server.config  # ApiConfig
 server.app  # An app to test against, built on first access; each start serves its own
-server.is_subprocess_mode  # True if IPC is configured
-server.inbox  # A runtime Inbox: requests by key, answered from any thread (subprocess mode)
+server.is_subprocess_mode  # True with IPC, or several workers in processes
+server.inbox  # A runtime Inbox: requests by key, answered from any thread (with IPC)
 server.port  # Port served on; in subprocess mode, the current run's (its first socket's)
-server.process  # Current run's TaskProcess, or None (subprocess mode)
-server.pid  # Current run's pid, or None (subprocess mode)
-server.is_running  # True while the current run's subprocess is alive
+server.processes  # TaskProcess of each worker running now (subprocess mode)
+server.is_running  # True while one of them is alive, or worker threads serve
 
 # Methods
 server.start()  # Blocking; subprocess mode: until it ends for good, raising its failure
-server.start_subprocess()  # Start in subprocess (non-blocking, returns once serving)
-server.stop()  # Stop subprocess
+server.start_subprocess()  # Start the subprocess, or the workers (returns once serving)
+server.stop()  # Stop what start_subprocess() started
 ```
 
 `start()` in the caller's process raises `StartError` if the server does not come up: its port is
@@ -683,7 +724,7 @@ The server subprocess exits when:
 - The parent process exits, including by SIGKILL. The subprocess checks for this every 0.1s, so an
   orphaned server releases its port instead of running on.
 - It receives SIGTERM or SIGINT (uvicorn's own signal handling). After SIGINT it ends cleanly and
-  is not restarted.
+  is not restarted, unless it is one of several workers.
 
 Handlers waiting in `ipc.submit()` or `ipc.stream()` do not hold the shutdown for the response
 timeout. A stop and the parent's death both stop the subprocess's run, failing their wait at once
@@ -951,7 +992,7 @@ if __name__ == "__main__":
     main()
 ```
 
-See `examples/07_fastapi/fastapi_server.py` for a complete working implementation.
+`examples/07_fastapi/process_server.py` is a small one that runs as it is.
 
 ## Configuration Classes
 
@@ -979,7 +1020,7 @@ config = ApiConfig(
     start_timeout=30.0,  # Seconds each run has to serve, app build included
     # Nested configs
     uvicorn=UvicornConfig(...),
-    ipc=IPCConfig(...),  # None = direct mode
+    ipc=IPCConfig(...),  # IPC's settings; with_ipc() turns it on
     # FastAPI's native OpenTelemetry options, over appinfra's default
     telemetry={"tracing": False},
 )
@@ -1000,7 +1041,7 @@ Uvicorn server settings:
 from appinfra.app.fastapi import UvicornConfig
 
 config = UvicornConfig(
-    workers=1,  # Worker processes; must be 1
+    workers=1,  # uvicorn workers on the port; 2 or more run in processes
     timeout_keep_alive=5,  # Keep-alive timeout
     timeout_graceful_shutdown=2,  # Seconds open requests have at shutdown; None = no limit
     limit_concurrency=None,  # Max concurrent connections

@@ -429,6 +429,38 @@ class TestUvicornConfigurer:
 
         assert builder._api.uvicorn.workers == 4
 
+    @pytest.mark.parametrize(
+        "workers, target, apart",
+        [(1, "isolated", False), (2, "isolated", True), (2, "local", False)],
+    )
+    def test_where_the_workers_run(self, mock_lg, workers, target, apart):
+        """Several run in processes of their own, unless on threads."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api")
+        builder.uvicorn.with_workers(workers, target=Target(target)).done()
+
+        assert builder.build().is_subprocess_mode is apart
+        name = "Uvicorn" if workers == 1 else "Workers"
+        assert type(builder.build_service()).__name__ == name
+
+    def test_workers_run_isolated_or_local_only(self, mock_lg):
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        with pytest.raises(ConfigError, match="isolated or local"):
+            ServerBuilder(mock_lg, "a").uvicorn.with_workers(2, target=Target.SCHED)
+
+    @pytest.mark.parametrize("build", ["build", "build_service"])
+    def test_worker_threads_with_ipc_are_refused(self, mock_lg, build):
+        """A thread's routes reach the program's objects without it."""
+        from appinfra.app.fastapi.builder.server import ServerBuilder
+
+        builder = ServerBuilder(mock_lg, "test-api").subprocess.with_ipc().done()
+        builder.uvicorn.with_workers(2, target=Target.LOCAL).done()
+
+        with pytest.raises(ConfigError, match="processes of their own"):
+            getattr(builder, build)()
+
     def test_keyword_form_sets_fields_and_returns_parent(self, mock_lg):
         """Calling the block with keywords sets fields and returns the ServerBuilder."""
         from appinfra.app.fastapi.builder.server import ServerBuilder

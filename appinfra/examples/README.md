@@ -65,7 +65,9 @@ Advanced topics and utilities:
 
 ### 7. FastAPI → [07_fastapi/](07_fastapi/)
 HTTP server framework with FastAPI:
-- `fastapi_server.py` - Direct, subprocess, and CLI modes
+- `simple_server.py` - An App with a server of one route, which it calls every second
+- `process_server.py` - The same with the server in a process of its own
+- `workers.py` - An App with N uvicorn workers, and M workers behind them for the heavy work
 
 ### 8. Decorators → [08_decorators/](08_decorators/)
 Decorator-based tool definitions:
@@ -157,7 +159,7 @@ Note: For direct execution, ensure `python3` resolves to your venv. See
 
 ### Network
 - TCP server: `06_advanced/tcp_server.py`
-- FastAPI server: `07_fastapi/fastapi_server.py`
+- FastAPI server: `07_fastapi/simple_server.py`
 
 ### Decorators
 - Simple decorator: `08_decorators/simple_decorator.py`

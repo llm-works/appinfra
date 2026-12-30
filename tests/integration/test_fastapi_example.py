@@ -1,23 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""The FastAPI example's subprocess mode, as it ships: its server and the
-loop that answers the server's requests."""
+"""The example process_server.py: its route, and the coroutine that answers what
+the route sends."""
 
 from __future__ import annotations
 
 import importlib
-import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 import requests
 
+from appinfra.app.fastapi import Server, ServerBuilder
+from appinfra.log import Logger
+from appinfra.runtime import Runtime
 from tests.helpers.crash import crash
 from tests.helpers.http import wait_ready
+from tests.helpers.server import pids_of
 
 
 def _fastapi_available() -> bool:
@@ -43,7 +47,7 @@ def example(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
     """The example as a module its server's children import by name: they
     start with this process's sys.path."""
     monkeypatch.syspath_prepend(str(EXAMPLE))
-    yield importlib.import_module("fastapi_server")
+    yield importlib.import_module("process_server")
 
 
 def _until(condition: Callable[[], bool]) -> bool:
@@ -57,31 +61,40 @@ def _until(condition: Callable[[], bool]) -> bool:
     return True
 
 
+def _server(rt: Runtime, shout: Callable[..., Any]) -> Server:
+    """The example's server, on a port of its own and restarted at once."""
+    return (
+        ServerBuilder(Logger("test"), "api")
+        .with_port(0)
+        .with_restart_delay(0.0)
+        .subprocess.with_ipc()
+        .with_runtime(rt)
+        .done()
+        .routes.with_route("/shout/{text}", shout)
+        .done()
+        .build()
+    )
+
+
 def test_the_example_answers_across_a_restart(example: ModuleType) -> None:
     """Auto-restart is on: a crashed server comes back, and its routes are
     answered as before."""
-    server = example.create_subprocess_server(port=0)
-    # Read as the subprocess starts; the example's is the default, a second
-    server.config.restart_delay = 0.0
-    server.start_subprocess()
-    serving = threading.Thread(target=example.serve_requests, args=(server,))
-    serving.start()
-    try:
-        url = f"http://127.0.0.1:{server.port}"
-        assert requests.get(f"{url}/work/hi", timeout=DUE).json() == {"result": "HI"}
+    with Runtime(Logger("test")) as rt:
+        server = _server(rt, example.shout)
+        rt.spawn(example.answer, server.inbox)
+        server.start_subprocess()
+        try:
+            url = f"http://127.0.0.1:{server.port}"
+            answer = requests.get(f"{url}/shout/hi", timeout=DUE).json()
+            assert answer == {"answer": "HI"}
 
-        crashed = server.pid
-        crash(server.process)
-        # The new run's port reads 0 until it has bound
-        assert _until(lambda: server.pid not in (None, crashed) and server.port)
-        url = f"http://127.0.0.1:{server.port}"
-        wait_ready(f"{url}/health", deadline_secs=DUE)
-
-        resp = requests.get(f"{url}/work/again", timeout=DUE * 2)
-        assert resp.status_code == 200, resp.text
-        assert resp.json() == {"result": "AGAIN"}
-    finally:
-        server.stop(timeout=5.0)
-        server.inbox.close()
-        serving.join(DUE)
-    assert not serving.is_alive()
+            crashed = pids_of(server)
+            crash(server.processes[0])
+            # The new run's port reads 0 until it has bound
+            assert _until(lambda: pids_of(server) - crashed and server.port)
+            url = f"http://127.0.0.1:{server.port}"
+            wait_ready(f"{url}/shout/again", deadline_secs=DUE)
+            answer = requests.get(f"{url}/shout/again", timeout=DUE).json()
+            assert answer == {"answer": "AGAIN"}
+        finally:
+            server.stop(timeout=5.0)

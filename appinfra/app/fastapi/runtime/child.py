@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import socket
 import time
 from threading import current_thread, main_thread
 from typing import Any
@@ -87,11 +88,19 @@ class Uvicorn(Service):
         server = WatchedServer(
             self._uvicorn_config(), self.stopping, self._serving, deadline
         )
+        sockets = self._listeners()
         try:
-            server.run()
+            server.run(sockets=sockets)
         except SystemExit as e:  # it would end the program waiting for the run
             error = RuntimeError if server.started else StartError
             raise error(f"{self._name}: exited with status {e.code}") from e
+        finally:
+            for sock in sockets or ():
+                sock.close()
+
+    def _listeners(self) -> list[socket.socket] | None:
+        """The sockets to serve on; None: uvicorn opens its own."""
+        return None
 
     def _uvicorn_config(self) -> Any:
         """The uvicorn.Config of a run, its app built here."""
@@ -99,13 +108,14 @@ class Uvicorn(Service):
 
         from .server import _build_uvicorn_log_config
 
-        config = self._config
-        ipc, log_config = None, None
-        if self._client is None:  # this process: its logging is the program's
+        config, log_config = self._config, None
+        ipc = None if self._client is None else IPCChannel(self._client)
+        # On its main thread the process is the run's own: see setup()
+        to_file = bool(config.log_file) and current_thread() is main_thread()
+        if ipc is None and not to_file:  # its logging is the program's
             add_uvicorn_handlers()
         else:
             setup_subprocess_logging(config.log_file, config.uvicorn.log_level)
-            ipc = IPCChannel(self._client)
             log_config = _build_uvicorn_log_config(config)
         return uvicorn.Config(
             build_app(config, self._steps, Child(ipc, self._lg)),
@@ -162,18 +172,16 @@ def _restart_policy(config: ApiConfig) -> RestartPolicy | None:
 
 def check_config(config: ApiConfig) -> None:
     """Raise ConfigError for a config a server cannot run: a port outside
-    0-65535, no host, workers other than 1, a telemetry the installed FastAPI
+    0-65535, no host, fewer workers than 1, a telemetry the installed FastAPI
     cannot take, or a start_timeout of 0 or less."""
     check_telemetry(config)
     if config.port < 0 or config.port > 65535:
         raise ConfigError(f"Invalid port: {config.port}")
     if not config.host:
         raise ConfigError("Host is required")
-    if config.uvicorn.workers != 1:
-        raise ConfigError(
-            f"uvicorn workers must be 1, not {config.uvicorn.workers}: "
-            "a server runs one uvicorn"
-        )
+    workers = config.uvicorn.workers
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ConfigError(f"uvicorn workers must be 1 or more, not {workers!r}")
     if not config.start_timeout > 0:  # NaN too
         raise ConfigError(
             f"start_timeout must be more than 0, not {config.start_timeout}"

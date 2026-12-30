@@ -30,6 +30,7 @@ from appinfra.runtime import (
     Target,
     TaskKind,
     TaskState,
+    this_task,
 )
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.runtime.core.thread import _ThreadTask
@@ -37,6 +38,7 @@ from appinfra.service import (
     DuplicateServiceError,
     NotReadyError,
     RestartPolicy,
+    Service,
     Services,
 )
 from appinfra.service.messages import READY
@@ -353,6 +355,35 @@ def test_a_services_is_a_task_of_the_scope_it_is_started_in(lg: Logger) -> None:
         assert services in scope.tasks
         assert scope.cancel().join(DUE)
         assert not services.alive() and not service.alive()
+
+
+class Nests(Service):
+    """Spawns a task of its own, and runs *inner* in a Services of its own."""
+
+    announces_ready = True
+    default_target = Target.LOCAL
+
+    def __init__(self, lg: Logger, name: str, inner: Service) -> None:
+        self._lg, self._name, self._inner = lg, name, inner
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def run(self) -> None:
+        me = this_task()
+        me.spawn(lambda: this_task().stop.wait(DUE), name="task", target=Target.LOCAL)
+        inner = Services.start(me).spawn(self._inner, target=Target.LOCAL)
+        inner.wait_ready(DUE)
+        self.ready()
+        self.stopping.wait(DUE)
+
+
+def test_its_tasks_are_the_services_runs_alone(services: Services, lg: Logger) -> None:
+    """Not a task a service spawned; those of a Services in one of them too."""
+    inner = Tier(lg, "inner", Chan[str](None))
+    services.spawn(Nests(lg, "outer", inner)).wait_ready(DUE)
+    assert [task.name for task in services.tasks] == ["outer", "inner"]
 
 
 def test_a_start_on_a_spawner_that_owns_nothing_needs_a_scope(rt: Runtime) -> None:

@@ -57,8 +57,8 @@ class SubprocessConfigurer(Generic[P]):
         return self
 
     def with_log_file(self, path: str) -> Self:
-        """Send the subprocess's logs, stdout and stderr to *path*; without
-        with_ipc() there is none, and this does nothing."""
+        """Send the server's logs, stdout and stderr to *path*, if it runs in
+        processes of its own; in the program's process this does nothing."""
         self._parent._api.log_file = path
         return self
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Generic, Self, TypedDict, TypeVar, Unpack
 
+from ....runtime import Target
 from ..config.uvicorn import UvicornConfig
+from ..errors import ConfigError
 
 if TYPE_CHECKING:
     from .server import ServerBuilder
@@ -45,9 +47,14 @@ class UvicornConfigurer(Generic[P]):
         self._parent: P = parent
         self._config = parent._api.uvicorn  # the parent's, mutated in place
 
-    def with_workers(self, workers: int) -> Self:
-        """Set number of worker processes; must be 1."""
+    def with_workers(self, workers: int, target: Target = Target.ISOLATED) -> Self:
+        """Set the number of uvicorn workers that share the port. Two or more
+        run each in a process of its own, as uvicorn's do, or with Target.LOCAL
+        on threads of this one; a single one where the server does without."""
+        if target not in (Target.ISOLATED, Target.LOCAL):
+            raise ConfigError(f"workers run isolated or local, not {target.value}")
         self._config.workers = workers
+        self._parent._workers_target = target
         return self
 
     def with_timeout_keep_alive(self, timeout: int) -> Self:

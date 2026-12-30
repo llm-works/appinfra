@@ -177,7 +177,7 @@ def _run_parent(
     a request waits on IPC, then idle."""
     server = _build_server()
     server.start_subprocess()
-    started_q.put((server.pid, server.port))
+    started_q.put((server.processes[0].detail().pid, server.port))
     server.inbox.recv(timeout=60.0)
     waiting.set()
     time.sleep(120)
@@ -233,8 +233,7 @@ class TestSubprocessExit:
         """stop() returns well before its timeout and the child exits cleanly."""
         server = _build_server()
         server.start_subprocess()
-        process = server.process
-        assert process is not None
+        [process] = server.processes
         _wait_ready(server.port)
 
         started = time.monotonic()
@@ -249,8 +248,7 @@ class TestSubprocessExit:
             marker = Path(tmp) / "shutdown_marker"
             server = _build_server_with_shutdown_callback(marker)
             server.start_subprocess()
-            process = server.process
-            assert process is not None
+            [process] = server.processes
             try:
                 _wait_ready(server.port)
                 assert not marker.exists(), "marker should not exist before shutdown"
@@ -268,8 +266,7 @@ class TestSubprocessExit:
         """It is cancelled once timeout_graceful_shutdown is over."""
         server = _build_server_with_shutdown_callback(tmp_path / "marker")
         server.start_subprocess()
-        process = server.process
-        assert process is not None
+        [process] = server.processes
         try:
             _wait_ready(server.port)
             _start_pending_request(
@@ -285,8 +282,7 @@ class TestSubprocessExit:
         """A request waiting on IPC fails at once instead of blocking stop()."""
         server = _build_server()
         server.start_subprocess()
-        process = server.process
-        assert process is not None
+        [process] = server.processes
         try:
             _wait_ready(server.port)
             thread, result = _start_pending_request(

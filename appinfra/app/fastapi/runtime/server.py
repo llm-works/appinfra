@@ -15,6 +15,7 @@ from ....net.address import reaches_listener
 from ....runtime import (
     Chan,
     Config,
+    FlatTimeout,
     Inbox,
     Runtime,
     RuntimeFailedError,
@@ -33,6 +34,7 @@ from ..errors import StartError, StartTimeoutError
 from .app import Step, build_app
 from .child import Bound, Run, ServerRun, check_config
 from .logging import add_uvicorn_handlers
+from .workers import Workers
 
 # Seconds the follower of the runs is given to end once no run follows
 FOLLOWER_GRACE = 1.0
@@ -74,7 +76,8 @@ def _build_uvicorn_log_config(config: ApiConfig) -> dict[str, Any]:
 
 class Server:
     """A FastAPI server, as ServerBuilder builds it: uvicorn in this process,
-    or, given an *inbox*, in a subprocess restarted as configured.
+    or, given an *inbox* or configured with several workers, in subprocesses
+    restarted as configured.
 
     Example:
         server = ServerBuilder(lg, "myapi").subprocess.with_ipc().done().build()
@@ -91,9 +94,11 @@ class Server:
         steps: list[Step],
         inbox: Inbox | None = None,
         runtime: Runtime | None = None,
+        workers_target: Target = Target.ISOLATED,
     ) -> None:
         """Set up the server. *inbox*, which takes its routes' requests, puts it
-        in subprocess mode; *runtime* None: it runs one of its own."""
+        in subprocess mode; *runtime* None: it runs one of its own;
+        *workers_target* is where several workers run, as Workers has it."""
         if not FASTAPI_AVAILABLE:
             raise ImportError(
                 "FastAPI is not installed. Install with: pip install appinfra[fastapi]"
@@ -107,6 +112,8 @@ class Server:
         self._runtime = runtime
         # The runtime start_subprocess() started, when none was given
         self._own_runtime: Runtime | None = None
+        self._workers_target = workers_target
+        self._workers: Workers | None = None  # the latest start's, if several
         self._services: Services | None = None  # the latest start's
         self._starts = 0  # each start's runs stamp their addresses with it
         self._run: ServiceTask | None = None  # the current run, or the last
@@ -140,6 +147,8 @@ class Server:
         """The current run's (ip, port) per socket; empty while none has reported."""
         if self._bound_here:
             return self._bound_here
+        if self._workers is not None:
+            return self._workers.bound
         with contextlib.suppress(TimeoutError):
             while True:
                 self._bound = self._ports.recv(timeout=0)
@@ -177,32 +186,45 @@ class Server:
 
     @property
     def is_subprocess_mode(self) -> bool:
-        """Check if configured for subprocess mode."""
-        return self._inbox is not None
+        """Whether it is to serve in processes of its own: with IPC, or by
+        several workers, unless on threads."""
+        apart = self._workers_target is Target.ISOLATED
+        return self._inbox is not None or (self._has_workers and apart)
+
+    @property
+    def _has_workers(self) -> bool:
+        """Whether several workers are configured."""
+        return self._config.uvicorn.workers != 1
+
+    @property
+    def _supervised(self) -> bool:
+        """Whether its runs are started and restarted by a Services: with IPC,
+        or by several workers."""
+        return self._inbox is not None or self._has_workers
 
     @property
     def subprocess_name(self) -> str:
-        """The name of the subprocess's task: it names its errors and logs."""
+        """The name of the subprocess's task: it names its errors and logs.
+        Several workers have it with -1, -2, ..."""
         return f"uvicorn-{self._name}"
 
     @property
-    def process(self) -> TaskProcess | None:
-        """The current run's subprocess; None while none runs. A restart runs a
-        new one; one held on to still gives its ended child's detail."""
+    def processes(self) -> list[TaskProcess]:
+        """The subprocesses running now, one per worker; empty while none runs.
+        A restart runs a new one; one held on to still gives its ended child's
+        detail."""
+        if self._workers is not None:
+            return self._workers.processes
         run = self._live()
-        return None if run is None else run.process
-
-    @property
-    def pid(self) -> int | None:
-        """The pid of the current run's subprocess, or None while none runs."""
-        process = self.process
-        return None if process is None else process.detail().pid
+        process = None if run is None else run.process
+        return [] if process is None else [process]
 
     @property
     def is_running(self) -> bool:
-        """True while the current run's subprocess is alive."""
-        process = self.process
-        return process is not None and process.detail().alive
+        """True while a subprocess, or a server of worker threads, is alive."""
+        if self._workers is not None and not self.is_subprocess_mode:
+            return self._live() is not None
+        return any(process.detail().alive for process in self.processes)
 
     def _live(self) -> ServiceTask | None:
         """The current run while it is alive."""
@@ -215,16 +237,17 @@ class Server:
         return self._inbox
 
     def start(self) -> None:
-        """Serve until stopped; in subprocess mode, until no run follows.
+        """Serve until stopped; in subprocess mode or by several workers, until
+        no run follows.
 
         Raises:
             ConfigError: For a configuration it cannot run.
             StartError: If it ended before it served.
-            Exception: In subprocess mode, the last run's failure, once no
-                restart is left.
+            Exception: In subprocess mode or of several workers, a last run's
+                failure, once no restart is left.
             StoppedError: If the calling task is stopped before it serves.
         """
-        if not self.is_subprocess_mode:
+        if not self._supervised:
             self._run_direct()
             return
         self.start_subprocess()
@@ -244,10 +267,10 @@ class Server:
 
     def _validate_subprocess_mode(self) -> None:
         """Validate that subprocess mode can be started."""
-        if not self.is_subprocess_mode:
+        if not self._supervised:
             raise RuntimeError(
-                "start_subprocess() requires subprocess mode. "
-                "Configure IPC with .subprocess.with_ipc() first."
+                "start_subprocess() needs IPC (.subprocess.with_ipc()) or several "
+                "workers: use start()"
             )
         follower = self._follower
         # Running, or waiting out a restart's delay
@@ -266,7 +289,8 @@ class Server:
         return self._own_runtime
 
     def start_subprocess(self) -> None:
-        """Start the subprocess and return once it serves; not in a coroutine.
+        """Start the subprocess, or the configured workers, and return once it
+        serves, by all of them; not in a coroutine.
 
         Raises:
             ConfigError: For a configuration a subprocess cannot run.
@@ -278,15 +302,16 @@ class Server:
         _refuse_on_a_loop("start_subprocess")
         self._validate_subprocess_mode()
         check_config(self._config)
-        if self._config.ipc is None:
+        if self._inbox is not None and self._config.ipc is None:
             self._config.ipc = IPCConfig()
+        self._workers = self._new_workers() if self._has_workers else None
         self._stop_asked = False
         try:
             self._supervise(self._start_runtime())
+            self._log_started()
         except BaseException as e:  # Ctrl-C included: nothing is left running
             self._stop_after_failure(e)
             raise
-        self._log_started()
 
     def _stop_after_failure(self, exc: BaseException) -> None:
         """Stop as *exc* propagates, logging a stop that fails. A failed
@@ -312,7 +337,6 @@ class Server:
 
     def _supervise(self, rt: Runtime) -> None:
         """Start the first run on *rt*, return once it serves, follow the runs."""
-        assert self._inbox is not None  # in subprocess mode
         name, timeout = self.subprocess_name, self._config.start_timeout
         services = Services.start(rt)
         self._starts += 1
@@ -321,11 +345,8 @@ class Server:
         self._services = services
         if self._stop_asked:
             services.cancel()
-        service = ServerRun(
-            name, self._steps, self._config, self._inbox, self._ports, self._starts
-        )
         try:
-            run = self._run = services.spawn(service)
+            run = self._run = services.spawn(self._workers or self._new_run())
             run.wait_ready(timeout, stop=_current_stop())
         except (TimeoutError, NotReadyError, RuntimeError) as e:
             self._raise_start_error(e, name)
@@ -335,6 +356,17 @@ class Server:
         self._follower = rt.spawn(
             self._follow, services, run, name=follow, target=Target.LOCAL
         )
+
+    def _new_run(self) -> ServerRun:
+        """The service of a start of one uvicorn in a subprocess."""
+        assert self._inbox is not None  # else it runs in this process
+        name, ports, start = self.subprocess_name, self._ports, self._starts
+        return ServerRun(name, self._steps, self._config, self._inbox, ports, start)
+
+    def _new_workers(self) -> Workers:
+        """The service of a start of several workers."""
+        name, target = self.subprocess_name, self._workers_target
+        return Workers(name, self._steps, self._config, self._inbox, (), target)
 
     def _raise_start_error(self, e: Exception, name: str) -> NoReturn:
         """Raise what *e*, from the first run's start, means for the server."""
@@ -366,12 +398,13 @@ class Server:
             run.wait()
 
     def _log_started(self) -> None:
-        """Log that the server serves in its subprocess, and where."""
+        """Log that the server serves, in which subprocesses, and where."""
+        apart = self.is_subprocess_mode
         self._lg.info(
-            "server started in subprocess",
+            "server started in subprocess" if apart else "server started",
             extra={
                 "server": self._name,
-                "pid": self.pid,
+                "pids": [process.detail().pid for process in self.processes],
                 "host": self._config.host,
                 "port": self.port,
             },
@@ -406,7 +439,11 @@ class Server:
 
     def _stop_runs(self, services: Services, deadline: float) -> None:
         """End the current run by *deadline*, killed past it, then *services*."""
-        run = services.remove(self.subprocess_name, timeout=_left(deadline))
+        if self._workers is None:
+            run = services.remove(self.subprocess_name, timeout=_left(deadline))
+        else:  # each of them has the time whole, not the share of a level down
+            run = self._live()
+            services.cancel(FlatTimeout(_left(deadline)))
         try:
             if run is not None:
                 _end(run, _left(deadline))
