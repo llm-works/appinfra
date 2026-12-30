@@ -736,31 +736,33 @@ _pg_info_databases() {
 }
 
 # The 10 largest tables of database $1, each as SQL: ", (bytes, database, table)".
-# A table dropped meanwhile has no size: NULL.
+# A table dropped meanwhile has no size: NULL. In UTF-8, as the last query reads them.
 _pg_largest_tables() {
-    psql -X -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" -d "$1" \
+    PGCLIENTENCODING=UTF8 psql -X -w -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" -d "$1" \
         -t -A -c "SELECT format(', (%L, %L, %L)', pg_total_relation_size(c.oid), \
                 current_database(), n.nspname || '.' || c.relname) \
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
             WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-            ORDER BY pg_total_relation_size(c.oid) DESC NULLS LAST LIMIT 10;" 2>/dev/null
+            ORDER BY pg_total_relation_size(c.oid) DESC NULLS LAST LIMIT 10;"
 }
 
 # The 10 largest tables of all databases but postgres. A query reaches one database
-# only, so each is asked for its own and a last query sorts them.
+# only, so each is asked for its own and a last query sorts them. If a query fails,
+# psql says why and the report goes on.
 _pg_info_tables() {
     local db dbs unread="" rows="(NULL::bigint, NULL, NULL)"
     dbs="$(psql -X -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
-        -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres';")"
+        -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres';")" || return 0
     while IFS= read -r db && [ -n "${db}" ]; do
         rows+="$(_pg_largest_tables "${db}")" || unread+="${unread:+, }${db}"
     done <<< "${dbs}"
 
     # On stdin: the rows of many databases are too long for an argument
-    psql -X -v ON_ERROR_STOP=1 -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
+    PGCLIENTENCODING=UTF8 psql -X -v ON_ERROR_STOP=1 \
+        -h "${_APPINFRA_PG_HOST}" -p "${_APPINFRA_PG_PORT}" -U "${_APPINFRA_PG_USER}" \
         <<< "SELECT database, \"table\", pg_size_pretty(bytes) AS size \
             FROM (VALUES ${rows}) t (bytes, database, \"table\") WHERE bytes IS NOT NULL \
-            ORDER BY bytes DESC, database, \"table\" LIMIT 10;"
+            ORDER BY bytes DESC, database, \"table\" LIMIT 10;" || true
     if [ -n "${unread}" ]; then
         echo "not read: ${unread}"
     fi
