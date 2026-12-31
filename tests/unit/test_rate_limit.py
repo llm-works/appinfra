@@ -12,9 +12,10 @@ Tests key rate limiter features including:
 """
 
 import asyncio
+import contextlib
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from unittest.mock import Mock, patch
 
 import pytest
@@ -139,6 +140,21 @@ class TestRateLimiterNext:
         # The second call waits for the next slot, one interval after the first
         _paced_calls(per_minute=120, calls=2)
 
+    def test_waking_late_does_not_add_up(self, clock, monkeypatch):
+        """Each slot counts from the one before, not from when that was taken."""
+        wait = appinfra.rate_limit.wait
+
+        def wait_and_wake_late(event, secs, stop):
+            wait(event, secs, stop)
+            time.sleep(0.1)
+
+        monkeypatch.setattr(appinfra.rate_limit, "wait", wait_and_wake_late)
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        for _ in range(5):
+            limiter.next()
+        assert limiter.last_t == pytest.approx(slot + 5.0)
+
     def test_sufficient_delay_no_wait(self, clock):
         """Test sufficient delay between calls doesn't cause waiting."""
         mock_logger = Mock()
@@ -261,6 +277,28 @@ class TestRateLimiterStop:
         assert len(ended) == 1 and isinstance(ended[0], float)
 
 
+@contextlib.contextmanager
+def _stuck_in_line(
+    limiter: RateLimiter,
+) -> Iterator[tuple[asyncio.AbstractEventLoop, asyncio.Task[float]]]:
+    """An anext() in line on a loop that then stands still, as a blocked one does."""
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)  # for the task left pending
+    try:
+        stuck = loop.create_task(limiter.anext())
+        loop.call_soon(loop.stop)  # one pass, which takes the task up to its wait
+        loop.run_forever()
+        assert not stuck.done()
+        yield loop, stuck
+    finally:
+        loop.close()
+
+
+def _gives_up() -> Mock:
+    """A stop that comes after ten looks, should a wait never end by itself."""
+    return Mock(is_set=Mock(side_effect=[False] * 10 + [True]))
+
+
 class TestRateLimiterAnext:
     """anext(): next(), for a coroutine."""
 
@@ -317,6 +355,28 @@ class TestRateLimiterAnext:
 
         limiter = RateLimiter(Mock(), per_minute=60)
         assert asyncio.run(run()) >= 2.0 - 1e-9
+
+    @pytest.mark.parametrize("closed", [False, True], ids=["blocked", "closed"])
+    def test_one_stuck_with_its_loop_holds_up_nobody(self, clock, closed):
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        with _stuck_in_line(limiter) as (loop, _):
+            if closed:
+                loop.close()
+            for _ in range(3):
+                limiter.next(stop=_gives_up())
+        assert limiter.last_t == pytest.approx(slot + 4.0)  # the stuck one's is lost
+
+    def test_one_stuck_goes_an_interval_after_the_others(self, clock):
+        """Once its loop runs again, its own slot being long past."""
+        limiter = RateLimiter(Mock(), per_minute=60)
+        with _stuck_in_line(limiter) as (loop, stuck):
+            for _ in range(3):
+                limiter.next(stop=_gives_up())
+            free = limiter.last_t
+            loop.run_until_complete(asyncio.wait_for(stuck, LONG))
+        assert time.monotonic() >= free
+        assert limiter.last_t >= free + 1.0 - 1e-9
 
     def test_waiting_takes_no_thread_and_cancelling_leaves_nothing(self):
         async def run() -> None:

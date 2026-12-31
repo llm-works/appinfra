@@ -29,12 +29,13 @@ Example:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import importlib
 import inspect
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
@@ -115,6 +116,9 @@ _APPINFRA_CLOCKED_MODULES = (
 _THREADING_MODULES = ("appinfra.time.ticker", "appinfra.rate_limit", "appinfra.stop")
 # The one that waits in a coroutine
 _ASYNCIO_MODULE = "appinfra.rate_limit"
+# Passes of an event loop before the clock goes on: a coroutine that another one wakes runs
+# within them, at the time it was woken
+_PASSES = 3
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -143,7 +147,8 @@ class FakeClock:
     sleep``, which binds the real function when the module is imported. Code on the clock
     runs in one thread: the threading.Event waits of the Ticker, the RateLimiter and
     appinfra.stop advance the clock instead of blocking, so a wait that is not already set
-    runs out its full timeout. The RateLimiter's anext() does the same on an event loop.
+    runs out its full timeout. On an event loop, the clock goes from one waiting anext() of a
+    RateLimiter to the next one due.
     """
 
     def __init__(self, start: float = 1000.0, modules: Iterable[str] = ()) -> None:
@@ -320,13 +325,37 @@ class _AsyncioProxy:
     def __init__(self, clock: FakeClock) -> None:
         """Advance ``clock``."""
         self._clock = clock
+        # Per loop, the time each timeout under way is due
+        self._due: dict[asyncio.AbstractEventLoop, dict[asyncio.Timeout, float]] = {}
 
-    def timeout(self, delay: float | None) -> asyncio.Timeout:
-        """Advance the clock by ``delay``; what then still waits has timed out."""
-        if delay is None:
-            return asyncio.timeout(None)
-        self._clock.sleep(delay)
-        return asyncio.timeout(0)
+    @contextlib.asynccontextmanager
+    async def timeout(self, delay: float) -> AsyncGenerator[asyncio.Timeout, None]:
+        """asyncio.timeout() on the clock, which goes to the earliest one due."""
+        loop = asyncio.get_running_loop()
+        due = self._due.setdefault(loop, {})
+        async with asyncio.timeout(None) as timeout:
+            due[timeout] = self._clock.monotonic() + delay
+            loop.call_soon(self._expire, loop, timeout, _PASSES)
+            try:
+                yield timeout
+            finally:
+                del due[timeout]
+
+    def _expire(
+        self, loop: asyncio.AbstractEventLoop, timeout: asyncio.Timeout, passes: int
+    ) -> None:
+        """Advance the clock to *timeout* and end it, once it has been the earliest
+        due for *passes* of the loop."""
+        due = self._due[loop]
+        if timeout not in due:
+            return
+        if timeout is not min(due, key=due.__getitem__):
+            loop.call_soon(self._expire, loop, timeout, _PASSES)
+        elif passes:
+            loop.call_soon(self._expire, loop, timeout, passes - 1)
+        else:
+            self._clock.sleep(due[timeout] - self._clock.monotonic())
+            timeout.reschedule(loop.time())
 
     def __getattr__(self, name: str) -> Any:
         """Any other attribute from the real ``asyncio`` module."""

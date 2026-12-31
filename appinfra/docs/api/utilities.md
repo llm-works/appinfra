@@ -263,9 +263,10 @@ Cancelling the coroutine ends the wait. `next()` raises `RuntimeError` where it 
 event loop, and `asyncio.to_thread(limiter.next)` is no way around it: a cancel does not reach the
 thread, which keeps its slot and waits on.
 
-Threads and coroutines can share one limiter. Each gets its slot in the order it came. One that is
-stopped or cancelled gives its slot up, and those behind it move up. One that takes its slot late,
-as on a blocked event loop, holds up those behind it; they then go an interval apart, not at once.
+Threads and coroutines can share one limiter. Each gets a slot of its own, in the order they came.
+One that is stopped or cancelled gives its slot up, and those behind it move up. One that misses
+its slot, as on a blocked event loop, holds up nobody: it goes once it can, an interval after the
+last, and several of them go an interval apart, not at once.
 
 **Non-Blocking Mode (`try_next()`):**
 
