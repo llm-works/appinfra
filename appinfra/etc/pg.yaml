@@ -11,7 +11,7 @@
 # never in this file: the server then requires it on the port, and the dbs URLs
 # below carry it.
 pgserver:
-  version: 18                  # PostgreSQL major version (used for compatibility checks)
+  version: 18                  # PostgreSQL major version, 18 or later; the image overrides it
   image: docker.io/pgvector/pgvector:pg18  # pgvector superset — shared container supports vector
                                            # workloads across llm-works domain
   name: llm-works-pg           # Container name and identifier — shared across llm-works packages so

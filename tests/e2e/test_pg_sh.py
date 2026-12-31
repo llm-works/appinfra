@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.pg_sh import CONTAINER, PORT, ROLE, run_pg_sh
+from tests.helpers.pg_sh import CONTAINER, IMAGE, PORT, ROLE, run_pg_sh
 
 MODES = ["single", "repl"]
+UNNAMED = "a" * 64  # a volume that the image declares and nobody named
 
 
 def _mounted_files(compose: dict) -> list[Path]:
@@ -333,6 +334,86 @@ def test_erase_is_complete_only_without_the_data(tmp_path: Path, error: str) -> 
     assert error in run.result.stderr
     removed = (run.stub_dir / "volume.log").read_text()
     assert removed == "volume rm stub-pg_pgdata\n"
+
+
+def test_erase_also_removes_the_volumes_the_image_declares(tmp_path: Path) -> None:
+    """They have no name of their own, only 64 hex digits."""
+    mounts = f"stub-pg_pgdata shared {UNNAMED}"
+    env = {"PG_STUB_RUNNING": CONTAINER, "PG_STUB_MOUNTS": mounts}
+    env["PG_STUB_VOLUMES"] = f"{mounts} {'b' * 64}"
+    run = run_pg_sh(tmp_path, "erase", env=env)
+    assert run.result.returncode == 0, run.result.stderr
+    removed = (run.stub_dir / "volume.log").read_text().split("volume rm ")
+    assert [name.strip() for name in removed[1:]] == ["stub-pg_pgdata", UNNAMED]
+
+
+def test_erase_with_an_argument_removes_nothing(tmp_path: Path) -> None:
+    """`--list` is not taken for an erase."""
+    env = {"PG_STUB_VOLUMES": "stub-pg_pgdata"}
+    run = run_pg_sh(tmp_path, "erase", "--list", env=env)
+    assert run.result.returncode == 2
+    assert not (run.stub_dir / "volume.log").exists()
+
+
+class TestVersion:
+    """The server needs PostgreSQL 18: older images keep the data in a volume that
+    the next container does not get."""
+
+    _OLD_SERVER = {
+        "PG_STUB_CONTAINER_MAJOR": "16",
+        "PG_STUB_MOUNTS": f"stub-pg_pgdata {UNNAMED}",
+    }
+
+    def _refused(self, tmp_path: Path, verb: str, **env: str) -> str:
+        run = run_pg_sh(tmp_path, verb, env=env)
+        assert run.result.returncode == 2, run.result.stdout
+        assert not run.compose_calls
+        return run.result.stdout + run.result.stderr
+
+    @pytest.mark.parametrize("major", ["17", "9.6"])
+    def test_up_refuses_an_older_image(self, tmp_path: Path, major: str) -> None:
+        output = self._refused(tmp_path, "up", PG_STUB_IMAGE_MAJOR=major)
+        assert f"PostgreSQL {major.partition('.')[0]}" in output
+        assert "18 or later" in output
+
+    @pytest.mark.parametrize("major", ["18", "19", ""])
+    def test_up_takes_any_other(self, tmp_path: Path, major: str) -> None:
+        """An image that does not state its version is taken too."""
+        _up(tmp_path, "single", PG_STUB_IMAGE_MAJOR=major)
+
+    @pytest.mark.parametrize("verb", ["up", "reboot"])
+    @pytest.mark.parametrize(
+        "names", [CONTAINER, f"{CONTAINER}-primary {CONTAINER}-standby"], ids=MODES
+    )
+    def test_an_older_server_is_left_alone(
+        self, tmp_path: Path, verb: str, names: str
+    ) -> None:
+        """Also with a newer image configured: its data would not come along."""
+        env = {"PG_STUB_RUNNING": names, "PG_STUB_IMAGE_MAJOR": "18"}
+        output = self._refused(tmp_path, verb, **env, **self._OLD_SERVER)
+        assert f"{names.split()[0]} runs PostgreSQL 16" in output
+        assert "pg_dumpall" in output
+
+    @pytest.mark.parametrize("missing", ["", "1"])
+    def test_an_image_is_pulled_only_if_missing(
+        self, tmp_path: Path, missing: str
+    ) -> None:
+        run = _up(tmp_path, "single", PG_STUB_NO_IMAGE=missing)
+        pulled = run.stub_dir / "pull.log"
+        assert pulled.exists() is bool(missing)
+        assert not missing or pulled.read_text() == f"pull {IMAGE}\n"
+
+    @pytest.mark.parametrize("major", ["16", "18"])
+    def test_down_names_the_volume_that_keeps_the_data(
+        self, tmp_path: Path, major: str
+    ) -> None:
+        """Of an older server; a newer one has it in the named volume."""
+        env = {**self._OLD_SERVER, "PG_STUB_CONTAINER_MAJOR": major}
+        env |= {"PG_STUB_RUNNING": CONTAINER, "_APPINFRA_PG_WAIT": "0"}
+        run = run_pg_sh(tmp_path, "down", env=env)
+        assert run.result.returncode == 0, run.result.stderr
+        assert any("down" in call for call in run.compose_calls)
+        assert (UNNAMED in run.result.stdout) is (major == "16")
 
 
 @pytest.mark.parametrize(

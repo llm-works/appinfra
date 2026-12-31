@@ -498,7 +498,7 @@ Defines the Docker-based PostgreSQL server for local development.
 
 ```yaml
 pgserver:
-  version: 18                      # PostgreSQL version (required unless image is specified)
+  version: 18                      # PostgreSQL version, 18 or later (required unless image is specified)
   name: llm-works-pg               # Server name/identifier (shared across llm-works packages)
   port: 25432                      # PostgreSQL port
   user: postgres                   # Database user
@@ -517,6 +517,10 @@ Use the `image` field to run PostgreSQL with extensions like pgvector, Timescale
 | `version` only | Standard PostgreSQL | `postgres:VERSION` |
 | `image` only | Custom image with extensions | Your specified image |
 | Both | Custom image with explicit version for documentation | Your specified image |
+
+The server needs PostgreSQL 18 or later: `make pg.server.up` refuses an older image, and does not
+replace an existing older server, whose data a new container would not get. The guide to the config
+files has the [steps to move one](../../etc/README.md#moving-an-older-server-to-postgresql-18).
 
 **Examples:**
 

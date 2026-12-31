@@ -126,7 +126,7 @@ Defines PostgreSQL server connection settings.
 
 ```yaml
 pgserver:
-  version: 18                   # PostgreSQL version (required unless image is specified)
+  version: 18                   # PostgreSQL version, 18 or later (required unless image is specified)
   name: llm-works-pg           # Server name/identifier (shared across llm-works packages)
   host: 127.0.0.1              # Address the dbs URLs and the pg tools connect to (not where the server listens: see bind)
   port: 25432                  # PostgreSQL port
@@ -158,6 +158,11 @@ Either `version` or `image` must be specified:
 | `image` only | Custom image with extensions (version inferred from image) |
 | Both | Custom image with explicit version for documentation |
 
+The server needs PostgreSQL 18 or later, whichever of the two is set. `make pg.server.up` and
+`pg.server.reboot` read the version from the image and refuse an older one, and leave an existing
+older server as it is. The steps to move one are
+[below](#moving-an-older-server-to-postgresql-18).
+
 **Examples:**
 
 ```yaml
@@ -184,6 +189,42 @@ pgserver:
 image). Images that extend the official postgres image (like `pgvector/pgvector`,
 `timescale/timescaledb`, `postgis/postgis`) work correctly. Non-PostgreSQL databases or heavily
 modified images will fail to start.
+
+#### Moving an Older Server to PostgreSQL 18
+
+Images older than PostgreSQL 18 keep the data in a volume of their own, without a name, and not in
+the server's named volume (`<name>_pgdata`). A new container does not get that volume, so the data
+has to be dumped and loaded. With a server named `my-pg` and the user `postgres` (under Docker,
+`docker` in place of `podman`):
+
+1. Dump the data while the old container exists; `podman start my-pg` starts a stopped one:
+
+   ```bash
+   podman exec my-pg pg_dumpall -h 127.0.0.1 -U postgres > my-pg.sql
+   ```
+
+2. Set PostgreSQL 18 in the config, then run `make pg.server.down` and `make pg.server.up`. The
+   first prints the id of the volume that keeps the old data.
+3. Load the dump. The errors that the user and its database already exist are expected:
+
+   ```bash
+   podman exec -i my-pg psql -h 127.0.0.1 -U postgres -d postgres < my-pg.sql
+   ```
+
+With replication, the container is `my-pg-primary`.
+
+When the old container is already gone, its volume is still on disk, but nothing says which server
+it belonged to, so `make pg.server.clean` cannot remove it either. `podman volume ls` lists it
+among the volumes named by 64 hex digits, and `podman volume inspect` shows when each was created.
+A plain container of the old version reads it for a dump:
+
+```bash
+podman run -d --name old-pg -v <volume>:/var/lib/postgresql/data docker.io/library/postgres:16
+podman exec old-pg pg_dumpall -h 127.0.0.1 -U postgres > my-pg.sql
+podman rm -f old-pg
+```
+
+Once the data is loaded, `podman volume rm <volume>` removes the old copy.
 
 #### PostgreSQL Configuration (`postgres_conf`)
 

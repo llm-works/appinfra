@@ -97,11 +97,13 @@ pg.server.logs: ## tails postgres server logs (auto-detects mode)
 	@$(_APPINFRA_PG) logs
 .PHONY: pg.server.logs
 
-pg.server.clean: areyousure ## removes the postgres server: containers, volumes and network (WARNING: deletes all data)
+pg.server.clean: ## removes the postgres server: containers, volumes and network (WARNING: deletes all data)
+	@$(_APPINFRA_PG) erase --list
+	@$(MAKE) areyousure
 	@$(MAKE) pg.server.clean.internal
 .PHONY: pg.server.clean
 
-pg.server.clean.internal:: # Internal: cleanup without confirmation (used by clean.full)
+pg.server.clean.internal:: # Internal: cleanup without confirmation (for downstream chaining)
 	@$(_APPINFRA_PG) erase
 .PHONY: pg.server.clean.internal
 

@@ -41,6 +41,9 @@ ROLE = "app_owner"
 # hosts; one without stdin fails with PG_STUB_EXEC_ERROR, if set.
 # Lists the volumes named in PG_STUB_VOLUMES and records each other volume
 # command, which fails with PG_STUB_VOLUME_ERROR, if set.
+# Answers `inspect` with the PostgreSQL version PG_STUB_CONTAINER_MAJOR of a container
+# or PG_STUB_IMAGE_MAJOR of an image (none if unset), or with the volumes named in
+# PG_STUB_MOUNTS; with PG_STUB_NO_IMAGE the image is there only after a `pull`.
 # With PG_STUB_RUNTIME_ERROR every command fails, as without a daemon.
 _RUNTIME = """#!/usr/bin/env bash
 if [ -n "${PG_STUB_RUNTIME_ERROR:-}" ]; then
@@ -51,6 +54,19 @@ case "$1" in
   ps)
     for name in ${PG_STUB_RUNNING:-}; do printf '%s\\n' "$name"; done
     for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
+    exit 0 ;;
+  inspect)
+    case "$*" in
+      *.Mounts*) printf '%s\\n' ${PG_STUB_MOUNTS:-} ;;
+      *"--type image"*) printf 'A=1\\nPG_MAJOR=%s\\n' "${PG_STUB_IMAGE_MAJOR:-}" ;;
+      *) printf 'A=1\\nPG_MAJOR=%s\\n' "${PG_STUB_CONTAINER_MAJOR:-}" ;;
+    esac
+    exit 0 ;;
+  image)
+    [ -z "${PG_STUB_NO_IMAGE:-}" ] || [ -e "$PG_STUB_DIR/pull.log" ]
+    exit ;;
+  pull)
+    printf '%s\\n' "$*" >> "$PG_STUB_DIR/pull.log"
     exit 0 ;;
   volume)
     if [ "$2" = "ls" ]; then
@@ -102,8 +118,9 @@ fi
 # Waiting costs no time: pg.sh pauses between two readiness probes
 _SLEEP = "#!/bin/sh\n"
 
-# Records its arguments and the wire variables of each call that starts services.
+# Records each call, and the arguments and wire variables of one that starts services.
 _COMPOSE = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$PG_STUB_DIR/compose.log"
 for arg in "$@"; do
   if [ "$arg" = "up" ]; then
     printf '%s\\n' "$@" > "$PG_STUB_DIR/compose.args"
@@ -137,6 +154,12 @@ class PgShRun:
         """The password and database each run of the host's psql was given."""
         path = self.stub_dir / "psql.log"
         return path.read_text() if path.exists() else ""
+
+    @property
+    def compose_calls(self) -> list[str]:
+        """The arguments of every call of the compose command."""
+        path = self.stub_dir / "compose.log"
+        return path.read_text().splitlines() if path.exists() else []
 
     def compose_file(self) -> dict[str, Any]:
         """The compose file pg.sh chose, with its variables substituted."""

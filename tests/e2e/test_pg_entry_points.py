@@ -29,6 +29,15 @@ dbs:
 # container runtime no container
 RECORDER = '#!/bin/sh\necho "$*" >> "$CALL_LOG"\nexit 2\n'
 
+# A container runtime with the server's volume and nothing else; records the rest
+ONE_VOLUME = """#!/bin/sh
+case "$1 $2" in
+  "volume ls") echo stub-pg_pgdata ;;
+  ps* | "network ls") ;;
+  *) echo "$*" >> "$CALL_LOG" ;;
+esac
+"""
+
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
@@ -114,3 +123,39 @@ def test_make_clean_names_the_databases_before_asking(
     assert asked, output
     assert "'stub-pg'" in shown and "app app_test" in shown
     assert log.exists() is goes_on  # the container runtime, asked for the server
+
+
+@pytest.mark.parametrize(
+    ("target", "answers", "goes_on"),
+    [
+        ("pg.server.clean", "n\n", False),
+        ("pg.server.clean", "y\n", True),
+        ("clean.full", "y\nn\n", False),
+        ("clean.full", "y\ny\n", True),
+    ],
+)
+def test_make_names_what_an_erase_removes_before_asking(
+    project: Path, target: str, answers: str, goes_on: bool
+) -> None:
+    """clean.full asks for the server on its own, after the files."""
+    runtime = project / "bin" / "stub-runtime"
+    runtime.write_text(ONE_VOLUME)
+    with (project / "Makefile").open("a") as makefile:
+        makefile.write(f"include {MAKE_DIR / 'Makefile.clean'}\n")
+    log = project / "runtime.log"
+    settings = {"APPINFRA_CONTAINER_CMD": "stub-runtime"}
+    output = _run(project, log, "make", target, answer=answers, **settings)
+    *before, _ = output.split("Are you sure?")
+    assert len(before) == answers.count("\n"), output
+    assert "volumes:    stub-pg_pgdata" in before[-1]
+    removed = log.exists() and "volume rm stub-pg_pgdata" in log.read_text()
+    assert removed is goes_on, output
+
+
+def test_make_answered_yes_beforehand_still_names_it(project: Path) -> None:
+    (project / "bin" / "stub-runtime").write_text(ONE_VOLUME)
+    log = project / "runtime.log"
+    settings = {"APPINFRA_CONTAINER_CMD": "stub-runtime", "APPINFRA_YES": "1"}
+    output = _run(project, log, "make", "pg.server.clean", **settings)
+    assert "volumes:    stub-pg_pgdata" in output
+    assert "volume rm stub-pg_pgdata" in log.read_text()

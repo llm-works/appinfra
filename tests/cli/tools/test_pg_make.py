@@ -119,6 +119,28 @@ class TestMain:
         assert pg_make.main([str(path), "pgserver", "clean"]) == 0
         assert pg_sh.env["_APPINFRA_PG_DATABASES"] == "app app_test"
 
+    @pytest.mark.parametrize("volume", ["stub-pg_pgdata", ""])
+    def test_erase_list_only_shows_what_goes(
+        self,
+        tmp_path: Path,
+        pg_sh: _Calls,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        volume: str,
+    ) -> None:
+        """With the key's server, and the file it comes from."""
+        tool = "appinfra.cli.tools.pg_tool"
+        monkeypatch.setattr(f"{tool}._resolve_preview_runtime", lambda: "podman")
+        monkeypatch.setattr(
+            f"{tool}._run_query", lambda cmd: [volume] if cmd[1] == "volume" else []
+        )
+        path = _config(tmp_path, f"db_server:\n{SERVER}")
+        assert pg_make.main([str(path), "db_server", "erase", "--list"]) == 0
+        shown = capsys.readouterr().out
+        assert "'stub-pg'" in shown
+        assert not volume or (volume in shown and str(path) in shown)
+        assert pg_sh.calls == []
+
     def test_clean_without_sqlalchemy_names_the_extra(
         self,
         tmp_path: Path,

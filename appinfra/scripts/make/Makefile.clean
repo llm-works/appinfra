@@ -36,9 +36,9 @@ clean:: areyousure ## restores project to original post-clone state (preserves .
 	@echo "* cleanup complete - project restored to original state (.data/, .logs/, .GRADING.md preserved)"
 .PHONY: clean
 
-clean.full:: clean ## Complete cleanup: local files + Docker resources (if available)
+clean.full:: clean ## Complete cleanup: local files, then the postgres server with all its data (asks for each)
 ifdef _APPINFRA_PG_INCLUDED
-	@$(MAKE) pg.server.clean.internal
+	@$(MAKE) pg.server.clean
 	@echo "* full cleanup complete - all files and Docker resources removed"
 else
 	@echo "* full cleanup complete - all files removed (Docker not included, resources skipped)"
