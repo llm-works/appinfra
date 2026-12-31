@@ -151,6 +151,10 @@ Limits:
 - Code on the clock runs in one thread. The waits of appinfra's classes on a `threading.Event` of
   their own advance the clock instead of blocking, so one that is not already set runs out its full
   timeout.
+- On an event loop, the clock goes from one waiting `RateLimiter.anext()` to the next one due. It
+  does not wait for a coroutine still busy with something else, such as I/O: that one calls late,
+  and may lose its turn to another. The order of callers is that of the real clock only if each
+  gets to its `anext()` without another wait first.
 - Objects that capture time functions when created, such as a `Ticker`'s scheduler, must be
   created after the clock is active.
 

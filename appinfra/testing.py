@@ -150,7 +150,8 @@ class FakeClock:
     runs in one thread: the waits of these classes on a threading.Event of their own advance
     the clock instead of blocking, so one that is not already set runs out its full timeout.
     On an event loop, the clock goes from one waiting anext() of a RateLimiter to the next one
-    due.
+    due. It does not wait for a coroutine still busy with something else, such as I/O: that
+    one calls late, and may lose its turn to another.
     """
 
     def __init__(self, start: float = 1000.0, modules: Iterable[str] = ()) -> None:
