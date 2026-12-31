@@ -295,7 +295,8 @@ For API stability guarantees and deprecation policy, see
   in a volume a new container does not get. `appinfra/etc/README.md` has the steps to move it.
 - **Breaking:** `make clean.full` asks a second time before it removes the postgres server, and
   `make pg.server.clean` lists what goes before it asks, as `appinfra pg erase` does, now with
-  `--yes` too. `APPINFRA_YES` still answers every question.
+  `--yes` too. `APPINFRA_YES` still answers every question. With no server there, neither asks for
+  it, and steps a project added to `pg.server.clean.internal` do not run.
 - `make pg.info` and `appinfra pg info` list the 10 largest tables of all databases but `postgres`
   together, where they listed 10 for each, and name a database they cannot read. A table with a
   capital letter in its name no longer hides the others of its database.

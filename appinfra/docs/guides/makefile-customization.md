@@ -482,6 +482,9 @@ These targets can be extended by defining them again in your Makefile:
 - `pg.clean.internal::` - The no-confirmation entry point. Use this when composing
   database cleanup into a downstream higher-level target so the user is prompted
   once (at the top level), not once per layer. Mirrors `pg.server.clean.internal::`.
+- `pg.server.clean.internal::` - Add steps that run after the server is removed. `pg.server.clean`
+  and `clean.full` skip them when there is no server. `make pg.server.clean.internal` always runs
+  them, but removes an existing server without asking.
 
 > **Non-interactive use:** Set `APPINFRA_YES=1` (or `true`, `y`, `yes`) to bypass all
 > `areyousure` prompts (intended for CI and scripts). See
@@ -492,7 +495,7 @@ These targets can be extended by defining them again in your Makefile:
 These targets should be used as-is, not extended:
 
 - `help` - Framework controls help generation
-- `pg.server.*` - Server control operations (start/stop/reboot)
+- `pg.server.*` - Server control operations (start/stop/reboot), except `pg.server.clean.internal`
 - `pg.info`, `pg.server.repl.info` - Information display
 - `pg`, `pgr` - Database connections
 - `install` - Package installation
@@ -601,8 +604,9 @@ them. Both work inside the server's container, which has to be running, so they 
 server, and need the `sql` extra (`pip install appinfra[sql]`) to read the URLs.
 
 `pg.server.clean` (`appinfra pg erase`) removes the server with all its databases: it lists the
-containers, volumes and networks that go, then asks. `clean.full` runs it after `clean`, so it asks
-twice, once for the project's files and once for the server.
+containers, volumes and networks that go, then asks. With no server there, it says so and does not
+ask. `clean.full` runs it after `clean`, so it asks for the project's files and, if there is a
+server, a second time for that.
 
 **Container Runtime (PG):**
 

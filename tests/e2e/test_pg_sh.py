@@ -376,6 +376,42 @@ def test_erase_with_an_argument_removes_nothing(tmp_path: Path) -> None:
     assert not (run.stub_dir / "volume.log").exists()
 
 
+_NO_REPLICA_PORT = {"PG_STUB_RUNNING": REPLICATION, "_APPINFRA_PG_PORT_R": ""}
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{"PG_STUB_STOPPED": REPLICATION}, _NO_REPLICA_PORT],
+    ids=["stopped", "no-replica-port"],
+)
+def test_down_removes_replication_containers_compose_would_leave(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    run = run_pg_sh(tmp_path, "down", env={"PG_STUB_CONTAINER_MAJOR": "18", **env})
+    assert run.result.returncode == 0, run.result.stderr
+    assert set((run.stub_dir / "rm.log").read_text().split()) == set(
+        REPLICATION.split()
+    )
+    assert "Server is DOWN" in run.result.stdout
+
+
+def test_up_removes_replication_that_lost_its_port_setting(tmp_path: Path) -> None:
+    """The compose file for replication needs the port, so compose cannot do it."""
+    run = _up(tmp_path, "single", **_NO_REPLICA_PORT)
+    assert set((run.stub_dir / "rm.log").read_text().split()) == set(
+        REPLICATION.split()
+    )
+    assert run.compose_args
+
+
+def test_up_starts_nothing_beside_a_container_it_cannot_remove(tmp_path: Path) -> None:
+    env = {**_NO_REPLICA_PORT, "PG_STUB_RM_ERROR": "device is busy"}
+    run = run_pg_sh(tmp_path, "up", env={"_APPINFRA_PG_MODE": "single", **env})
+    assert run.result.returncode == 1
+    assert "device is busy" in run.result.stderr
+    assert not run.compose_calls
+
+
 class TestVersion:
     """The server needs PostgreSQL 18: older images keep the data in a volume that
     the next container does not get."""

@@ -229,10 +229,13 @@ ends at the first table that needs an extension the image lacks:
 
 ```bash
 podman run -d --name old-pg -v <volume>:/var/lib/postgresql/data docker.io/pgvector/pgvector:pg16
-until podman exec old-pg pg_isready -h 127.0.0.1; do sleep 1; done
+while podman exec old-pg true && ! podman exec old-pg pg_isready -h 127.0.0.1; do sleep 1; done
 podman exec old-pg pg_dumpall -h 127.0.0.1 -U postgres > my-pg.sql
-podman rm -f old-pg
 ```
+
+An error about the container's state means that the server did not start. `podman logs old-pg` says
+why; for an image of a wrong major version below 18, it names the right one. After the dump, or
+before a try with another image, `podman rm -f old-pg` removes the container.
 
 `podman volume rm <volume>` removes the old copy. Run it only after a complete dump is loaded and
 the data is there.
