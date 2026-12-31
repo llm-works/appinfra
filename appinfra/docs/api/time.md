@@ -131,8 +131,8 @@ ticker.run()
 `KeyboardInterrupt` through `run()` instead, without calling it.
 
 It cannot end a tick that still runs, as it comes after it. A tick that waits long takes a
-[stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given, and catches the
-`StoppedError`: the ticker logs what a tick raises as an error.
+[stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given. It need not
+catch the `StoppedError` then. The ticker logs anything else a tick raises as an error, and goes on.
 
 **Running in Background Thread:**
 
@@ -145,7 +145,11 @@ thread.start()
 
 # Later...
 ticker.stop()
+thread.join()
 ```
+
+`stop()` only asks the loop to end. Without the `join()`, a program that exits drops the daemon
+thread, and `ticker_stop()` may never be called.
 
 **With a Stop from Outside:**
 

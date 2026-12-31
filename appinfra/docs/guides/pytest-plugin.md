@@ -150,7 +150,7 @@ Limits:
   `import time` to run on the clock.
 - Code on the clock runs in one thread. The waits of appinfra's classes on a `threading.Event` of
   their own advance the clock instead of blocking, so one that is not already set runs out its full
-  timeout. `appinfra.stop.wait()` on an event made elsewhere blocks for real.
+  timeout.
 - Objects that capture time functions when created, such as a `Ticker`'s scheduler, must be
   created after the clock is active.
 

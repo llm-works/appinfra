@@ -16,8 +16,8 @@ Markers:
 Fixtures:
     destroy_test_loggers (autouse): destroys the loggers a test created with
         LoggerFactory and left registered, so the next test can create the same names.
-    fake_clock: runs appinfra's Ticker, RateLimiter and ETA, and any module the test
-        names with fake_clock.patch("myapp.retry"), on a FakeClock.
+    fake_clock: runs appinfra's Ticker, Sched, RateLimiter, Backoff, ETA and stop.sleep(),
+        and any module the test names with fake_clock.patch("myapp.retry"), on a FakeClock.
 
 Example:
     @pytest.mark.expected_skip
@@ -149,8 +149,8 @@ class FakeClock:
     sleep``, which binds the real function when the module is imported. Code on the clock
     runs in one thread: the waits of these classes on a threading.Event of their own advance
     the clock instead of blocking, so one that is not already set runs out its full timeout.
-    ``appinfra.stop.wait()`` on an event made elsewhere blocks for real. On an event loop, the
-    clock goes from one waiting anext() of a RateLimiter to the next one due.
+    On an event loop, the clock goes from one waiting anext() of a RateLimiter to the next one
+    due.
     """
 
     def __init__(self, start: float = 1000.0, modules: Iterable[str] = ()) -> None:

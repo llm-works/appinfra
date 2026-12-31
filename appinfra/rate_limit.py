@@ -26,9 +26,9 @@ class _Caller:
 
     __slots__ = ("slot", "since", "waited", "_wake", "woken")
 
-    def __init__(self, slot: float, since: float, wake: Callable[[], None]) -> None:
+    def __init__(self, since: float, wake: Callable[[], None]) -> None:
         """A caller come at *since*; *wake* has it look at its slot again."""
-        self.slot = slot
+        self.slot = since  # until it is in line
         self.since = since
         self.waited = 0.0
         self._wake = wake
@@ -52,6 +52,7 @@ class RateLimiter:
 
     Callers get a slot each, in the order they came. One that is stopped or
     cancelled while it waits gives its slot up, and those behind it move up.
+    One an interval or more late for its slot goes to the back of the line.
     """
 
     def __init__(self, lg: Logger, per_minute: float, initial: bool = False) -> None:
@@ -133,11 +134,9 @@ class RateLimiter:
         if the block raises."""
         with self._lock:
             now = time.monotonic()
-            slot = max(self._last_t, now)  # idle time saves up no slots
-            ahead = slot - now
-            caller = _Caller(slot, now, wake)
-            self._line.append(caller)
-            self._last_t = slot + 60.0 / self.per_minute
+            caller = _Caller(now, wake)
+            self._join(caller, now)
+            ahead = caller.slot - now
         try:
             if ahead > 0:
                 self._lg.trace(
@@ -151,16 +150,22 @@ class RateLimiter:
                     self._leave(caller)
             raise
 
+    def _join(self, caller: _Caller, now: float) -> None:
+        """Under the lock: put *caller* at the back of the line."""
+        caller.slot = max(self._last_t, now)  # idle time saves up no slots
+        self._line.append(caller)
+        self._last_t = caller.slot + 60.0 / self.per_minute
+
     def _take(self, caller: _Caller) -> float:
         """Take *caller*'s slot if it has come: 0. Otherwise the seconds until then."""
         with self._lock:
             caller.woken = False
-            now, interval = time.monotonic(), 60.0 / self.per_minute
-            if now - caller.slot >= interval:
-                # Its slot is past, and so may be those of others as late: each
-                # gets a new one, or they would go all at once
-                caller.slot = max(now, self._taken_t + interval)
-                self._move_back(caller, interval)
+            now = time.monotonic()
+            if now - caller.slot >= 60.0 / self.per_minute:
+                # Its slot is lost: others may be as late, and would go all at
+                # once. Those behind it keep theirs, as they may be stuck
+                self._line.remove(caller)
+                self._join(caller, now)
             if now < caller.slot:
                 return caller.slot - now
             caller.waited = max(0.0, caller.slot - caller.since)
@@ -168,22 +173,12 @@ class RateLimiter:
             self._line.remove(caller)
             return 0.0
 
-    def _move_back(self, caller: _Caller, interval: float) -> None:
-        """Under the lock: keep those behind *caller* an interval apart. They need
-        no waking: each looks at its slot again before it takes it."""
-        free = caller.slot + interval
-        for other in self._behind(caller):
-            if other.slot >= free:
-                return
-            other.slot = free
-            free += interval
-        self._last_t = max(self._last_t, free)
-
     def _leave(self, caller: _Caller) -> None:
         """Under the lock: *caller* gives its slot up, and those behind it move up."""
         interval = 60.0 / self.per_minute
         free = max(caller.slot, time.monotonic(), self._taken_t + interval)
-        behind = self._behind(caller)
+        # A copy, as a GC pass may take one out of the line meanwhile
+        behind = self._line[self._line.index(caller) + 1 :]
         self._line.remove(caller)
         for other in behind:
             if other.slot <= free:
@@ -191,11 +186,6 @@ class RateLimiter:
             other.move_up(free)
             free += interval
         self._last_t = min(self._last_t, free)
-
-    def _behind(self, caller: _Caller) -> list[_Caller]:
-        """Under the lock: those in line after *caller*. A copy, as a GC pass may
-        take one out of the line meanwhile."""
-        return self._line[self._line.index(caller) + 1 :]
 
     def try_next(self) -> bool:
         """
@@ -368,12 +358,16 @@ class Backoff:
         """
         Wait for the next delay, that of next_delay(); returns it.
 
+        It blocks an event loop: a coroutine has ``await
+        asyncio.sleep(backoff.next_delay())``.
+
         Args:
             stop: Ends the wait when set. Without one nothing does.
 
         Raises:
-            StoppedError: If *stop* is set while waiting.
+            StoppedError: Once *stop* is set; if it was before, no attempt counts.
         """
+        check_stop(stop, "stopped before a backoff")
         delay = self.next_delay()
         self._lg.trace(
             "backoff wait",

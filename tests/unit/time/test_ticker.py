@@ -26,7 +26,7 @@ import pytest
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import create_lg
 from appinfra.runtime import StopSignal
-from appinfra.stop import StopEvent
+from appinfra.stop import StopEvent, sleep
 from appinfra.time.ticker import Ticker, TickerHandler, TickerMode
 from tests.helpers.ticker import SimpleHandler, spy_on_waits
 
@@ -402,6 +402,30 @@ class TestStopGiven:
         ticker = Ticker(mock_logger, lambda: ticker.stop(), secs=60.0, stop=stop)
         ticker.run()
         assert not stop.is_set()
+
+    @pytest.mark.parametrize(
+        ("secs", "go"),
+        [(60.0, Ticker.run), (None, Ticker.run), (60.0, Ticker.try_tick)],
+        ids=["scheduled", "continuous", "try_tick"],
+    )
+    def test_a_tick_it_ends_is_no_error(self, mock_logger, make, secs, go):
+        """Test a tick that waits on the ticker's stop ends quietly."""
+        stop = make()
+
+        def tick() -> None:
+            stop.set()
+            sleep(5.0, stop)
+
+        go(Ticker(mock_logger, tick, secs=secs, stop=stop))
+        mock_logger.error.assert_not_called()
+
+    def test_a_tick_that_another_stop_ends_is_an_error(self, mock_logger, make):
+        """Test a StoppedError is logged while the ticker goes on."""
+        other = make()
+        other.set()
+        ticker = Ticker(mock_logger, lambda: sleep(5.0, other), stop=make())
+        ticker.try_tick()
+        mock_logger.error.assert_called_once()
 
 
 # =============================================================================
@@ -1215,3 +1239,10 @@ class TestPickling:
         assert copy._lifecycle.acquire(blocking=False)
         assert (copy._sched is None) == (secs is None)
         assert copy._secs == secs
+
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_one_given_a_stop_says_why_it_cannot(self, make):
+        """The stop's copy would never be set."""
+        ticker = Ticker(create_lg("ticker-pickle", "info"), print, stop=make())
+        with pytest.raises(TypeError, match="does not cross to another process"):
+            pickle.dumps(ticker)

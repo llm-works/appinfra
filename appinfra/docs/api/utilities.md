@@ -264,9 +264,13 @@ event loop, and `asyncio.to_thread(limiter.next)` is no way around it: a cancel 
 thread, which keeps its slot and waits on.
 
 Threads and coroutines can share one limiter. Each gets a slot of its own, in the order they came.
-One that is stopped or cancelled gives its slot up, and those behind it move up. One that misses
-its slot, as on a blocked event loop, holds up nobody: it goes once it can, an interval after the
-last, and several of them go an interval apart, not at once.
+One that is stopped or cancelled gives its slot up, and those behind it move up. One that comes an
+interval or more late for its slot, as on a blocked event loop, loses it and goes to the back of the
+line; the others keep theirs. Several late ones go an interval apart, not at once.
+
+An event loop can wake a coroutine a millisecond late, which above some 1000 operations a second is
+an interval or more. Threads that share the limiter then get most of the slots, and at 3000 a second
+a coroutine may get none.
 
 **Non-Blocking Mode (`try_next()`):**
 
@@ -360,6 +364,12 @@ delay = backoff.next_delay()  # Get delay without sleeping
 time.sleep(delay)  # Sleep manually when ready
 ```
 
+In a coroutine, `wait()` would block the event loop:
+
+```python
+await asyncio.sleep(backoff.next_delay())
+```
+
 **Custom Configuration:**
 
 ```python
@@ -403,18 +413,20 @@ except StoppedError:
 
 As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md).
 
+A stop works in its own process only. Pickling one raises `TypeError`, and a forked child has a copy
+that is never set: make the stop in the process that waits on it.
+
 Either kind of stop also ends the runtime's own waits that take `stop=`, on
 [channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal). A channel still hands
 over a value that is there once stopped, so that a task can drain it.
 
-`StopEvent`, `StoppedError` and `StopLike` come from `appinfra` or `appinfra.stop`. The latter also
-has what these classes are built on, for waits of an application's own:
+`StopEvent`, `StoppedError` and `StopLike` come from `appinfra` or `appinfra.stop`. For waits of an
+application's own:
 
 | Name | Meaning |
 |------|---------|
-| `sleep(secs, stop=None)` | `time.sleep()`, ended by the stop with `StoppedError` |
-| `wait(event, secs=None, stop=None)` | wait for a `threading.Event`; `False` on timeout, `StoppedError` on a stop, which sets the event too |
-| `StopLike` | the protocol of what is given as `stop=`: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back |
+| `appinfra.stop.sleep(secs, stop=None)` | `time.sleep()`, ended by the stop with `StoppedError` |
+| `StopLike` | the protocol of what is given as `stop=`: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back. *wake* may run under a lock of the stop, so it only wakes the wait: it calls neither the stop nor what `on_set()` returned |
 
 ## EWMA
 

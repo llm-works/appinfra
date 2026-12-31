@@ -393,6 +393,31 @@ class TestRateLimiterAnext:
         assert time.monotonic() >= free
         assert limiter.last_t >= free + 1.0 - 1e-9
 
+    def test_one_late_gives_no_slots_to_those_stuck_behind_it(self, clock):
+        limiter = RateLimiter(Mock(), per_minute=60)
+        with (
+            _stuck_in_line(limiter) as (loop, late),
+            _stuck_in_line(limiter),
+            _stuck_in_line(limiter),
+        ):
+            time.sleep(10.0)
+            loop.run_until_complete(asyncio.wait_for(late, LONG))
+            assert limiter.last_t <= time.monotonic() + 1.0
+
+    def test_one_late_goes_behind_those_in_line(self, clock):
+        """It does not push them back."""
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        with (
+            _stuck_in_line(limiter) as (loop, late),
+            _stuck_in_line(limiter),
+            _stuck_in_line(limiter),
+        ):
+            time.sleep(2.5)  # the first slot is lost, the third yet to come
+            loop.run_until_complete(asyncio.wait_for(late, LONG))
+            assert time.monotonic() >= slot + 3.0
+            assert limiter.last_t == pytest.approx(slot + 4.0)
+
     def test_waiting_takes_no_thread_and_cancelling_leaves_nothing(self):
         async def run() -> None:
             threads = threading.active_count()
@@ -1078,11 +1103,23 @@ class TestBackoffWait:
         assert kwargs["extra"]["attempt"] == 1
 
     def test_a_stop_ends_the_wait(self):
-        """Test wait() given a stop ends with it."""
-        stop = StopEvent()
-        stop.set()
+        """Test wait() given a stop ends with it; the attempt counts."""
+        lg, stop = Mock(), StopEvent()
+        lg.trace.side_effect = lambda *args, **kwargs: stop.set()  # about to wait
+        backoff = Backoff(lg, base=LONG, jitter=False)
         with pytest.raises(StoppedError):
-            Backoff(Mock(), base=LONG, jitter=False).wait(stop=stop)
+            backoff.wait(stop=stop)
+        assert backoff.attempts == 1
+
+    def test_a_stop_already_set_counts_no_attempt(self):
+        """Test wait() changes and logs nothing once stopped."""
+        lg, stop = Mock(), StopEvent()
+        stop.set()
+        backoff = Backoff(lg, base=LONG, jitter=False)
+        with pytest.raises(StoppedError):
+            backoff.wait(stop=stop)
+        assert backoff.attempts == 0
+        lg.trace.assert_not_called()
 
 
 # =============================================================================

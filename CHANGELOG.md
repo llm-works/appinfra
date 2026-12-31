@@ -164,9 +164,13 @@ For API stability guarantees and deprecation policy, see
 ### Changed
 - **Breaking:** `RateLimiter.next()` raises `RuntimeError` where it would block an event loop;
   `await anext()` there.
+- `RateLimiter.next()` no longer waits in `time.sleep()`: a test that patches that to skip the wait
+  now waits for real, or hangs if the patch moves its own clock. The `fake_clock` fixture of
+  `appinfra.testing` covers the wait, and now `Sched` too.
 - **Breaking:** a `Ticker` calls its handler's `ticker_stop()` as `run()` ends, after the last tick
-  and on its thread, also for a signal in a `with` block. `stop()` no longer calls it at once, so it
-  cannot end a tick that still runs: one that waits long takes a `stop` itself.
+  and on its thread, also for a signal in a `with` block. `stop()` no longer does: join a daemon
+  thread after it, or the exit may skip `ticker_stop()`. Nor can that end a tick that still runs:
+  one that waits long takes a `stop` itself.
 - `make check`'s test runs freeze the collected tests and their results out of the garbage
   collector's reach, which cuts the 2–3s their pytest-xdist workers spent exiting and halves the
   time of the coverage report.

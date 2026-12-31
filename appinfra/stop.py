@@ -13,9 +13,9 @@ import functools
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Protocol
+from typing import Any, Protocol
 
-__all__ = ["StopEvent", "StopLike", "StoppedError", "sleep", "wait"]
+__all__ = ["StopEvent", "StopLike", "StoppedError", "sleep"]
 
 
 class StoppedError(Exception):
@@ -33,8 +33,9 @@ class StopLike(Protocol):
         """Have *wake* called once the stop is set, at once if it is; returns
         what takes that back.
 
-        *wake* runs on the thread that sets the stop: it wakes a wait, and
-        neither blocks nor raises.
+        *wake* runs on the thread that sets the stop, maybe under a lock of the
+        stop: it only wakes a wait. It neither blocks nor raises, nor calls the
+        stop or what on_set() returned.
         """
         ...
 
@@ -51,6 +52,13 @@ class StopEvent(threading.Event):
         super().__init__()
         self._wakes_lock = threading.Lock()
         self._wakes: dict[object, Callable[[], None]] = {}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """TypeError: a copy in another process would never be set."""
+        raise TypeError(
+            "a StopEvent does not cross to another process, where a copy would "
+            "never be set: make one there"
+        )
 
     def set(self) -> None:
         """Set the event and end the waits given it."""
@@ -96,13 +104,13 @@ def check_stop(stop: StopLike | None, message: str) -> None:
         raise StoppedError(message)
 
 
-def wait(
-    event: threading.Event, secs: float | None = None, stop: StopLike | None = None
-) -> bool:
+def wait(event: threading.Event, secs: float, stop: StopLike | None = None) -> bool:
     """Wait up to *secs* seconds for *event*; False if it was not set in time.
 
+    The event is of this wait alone: *stop* sets it to end the wait.
+
     Raises:
-        StoppedError: Once *stop* is set, which sets *event* too.
+        StoppedError: Once *stop* is set.
     """
     with waking(stop, event.set):
         came = event.wait(secs)

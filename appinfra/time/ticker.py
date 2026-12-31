@@ -75,7 +75,7 @@ from appinfra import interrupt
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import Logger
 
-from ..stop import StopLike, waking
+from ..stop import StopLike, StoppedError, waking
 
 
 class TickerMode(Enum):
@@ -270,6 +270,7 @@ class Ticker:
 
         # Stop gracefully
         ticker.stop()
+        thread.join()
 
         # Or iterate over its ticks
         with Ticker(lg, secs=30) as ticker:
@@ -312,7 +313,8 @@ class Ticker:
                   interval from tick start without catch-up. STRICT maintains average
                   rate by catching up. SPACED waits full interval from completion.
             stop: Ends run() and the iterator when set, as stop() does, and for good.
-                  stop() ends this ticker alone, and does not set it.
+                  stop() ends this ticker alone, and does not set it. It does not
+                  reach a ticker run in another process.
         """
         self._validate_init_params(mode, secs)
 
@@ -399,6 +401,7 @@ class Ticker:
             >>>
             >>> # Later, stop gracefully
             >>> ticker.stop()
+            >>> thread.join()
         """
         handler = self._handler_to_run()
         if not self._claim_run():
@@ -435,6 +438,14 @@ class Ticker:
                 "Choose one API mode per Ticker instance."
             )
         return self._handler
+
+    def _call_ticker_tick(self, handler: TickerHandler) -> None:
+        """Call ticker_tick(); log its failure, but not its end by the ticker's stop."""
+        try:
+            handler.ticker_tick()
+        except Exception as e:
+            if not (isinstance(e, StoppedError) and self._stopped()):
+                self._lg.error("error in ticker_tick", extra={"exception": e})
 
     def _call_ticker_stop(self, handler: TickerHandler) -> None:
         """Call the handler's ticker_stop(); its failure is logged."""
@@ -488,11 +499,7 @@ class Ticker:
             # Continuous execution mode
             self._handler.ticker_before_first_tick(*args, **kwargs)
             while not self._stopped():
-                try:
-                    self._handler.ticker_tick()
-                except Exception as e:
-                    # Log error but continue running unless it's a critical error
-                    self._lg.error("error in ticker_tick", extra={"exception": e})
+                self._call_ticker_tick(self._handler)
 
     def _tick_sched(self, *args: Any, **kwargs: Any) -> None:
         """
@@ -517,11 +524,7 @@ class Ticker:
             ):
                 return  # Delayed first tick - return early
 
-            # Execute handler
-            try:
-                self._handler.ticker_tick()
-            except Exception as e:
-                self._lg.error("error in ticker_tick", extra={"exception": e})
+            self._call_ticker_tick(self._handler)
 
             # Calculate and schedule next tick
             tick_end_time = time.monotonic()
@@ -681,6 +684,9 @@ class Ticker:
         This method signals the ticker to stop. The ticker will stop after the
         current tick completes. A stop() while the ticker is not running stays
         pending: the next run() returns without starting.
+
+        Join run()'s thread after it: a program that exits sooner drops a daemon
+        thread, and with it the handler's ticker_stop().
         """
         # One step against run()'s startup and end. In scheduled mode the run()
         # thread wakes on this event and cancels the pending ticks itself
@@ -921,10 +927,7 @@ class Ticker:
 
         # Execute tick via handler if present
         if self._handler is not None:
-            try:
-                self._handler.ticker_tick()
-            except Exception as e:
-                self._lg.error("error in ticker_tick", extra={"exception": e})
+            self._call_ticker_tick(self._handler)
 
     def _update_tick_timing(self, now: float) -> None:
         """Update timing state based on mode after tick execution."""

@@ -576,8 +576,8 @@ class TestTickerControl:
             started = mock_handler.ticker_start.call_count - starts
             assert mock_handler.ticker_stop.call_count - stops == started
 
-    def test_repeated_stop_calls_ticker_stop_once(self, mock_logger):
-        """Test only the first stop() of a run calls ticker_stop()."""
+    def test_ticker_stop_is_called_once_however_often_stop_is(self, mock_logger):
+        """Test ticker_stop() is called once per run, however often stop() is."""
         handler = Mock(spec=TickerHandler)
         ticker = Ticker(mock_logger, handler, secs=10, initial=True)
 

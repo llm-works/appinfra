@@ -85,7 +85,7 @@ class TestWaits:
 def test_what_is_public():
     """The classes also at the top level, beside the RateLimiter that takes them."""
     classes = {"StopEvent", "StopLike", "StoppedError"}
-    assert set(appinfra.stop.__all__) == classes | {"sleep", "wait"}
+    assert set(appinfra.stop.__all__) == classes | {"sleep"}
     assert classes <= set(appinfra.__all__)
     for name in classes:
         assert getattr(appinfra, name) is getattr(appinfra.stop, name)

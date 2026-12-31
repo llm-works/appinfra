@@ -35,7 +35,6 @@ class _Watched:
     [
         pytest.param(lambda stop: sleep(LONG, stop), id="sleep"),
         pytest.param(lambda stop: wait(threading.Event(), LONG, stop), id="wait"),
-        pytest.param(lambda stop: wait(threading.Event(), None, stop), id="for good"),
         pytest.param(lambda stop: Chan[int](0).recv(LONG, stop=stop), id="channel"),
     ],
 )
