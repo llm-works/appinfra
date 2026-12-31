@@ -419,6 +419,45 @@ class TestStopGiven:
         go(Ticker(mock_logger, tick, secs=secs, stop=stop))
         mock_logger.error.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("callback", "secs", "go"),
+        [
+            ("ticker_start", 60.0, Ticker.run),
+            ("ticker_start", None, Ticker.run),
+            ("ticker_before_first_tick", 60.0, Ticker.run),
+            ("ticker_before_first_tick", None, Ticker.run),
+            ("ticker_before_first_tick", 60.0, Ticker.try_tick),
+        ],
+    )
+    def test_a_start_up_it_ends_is_no_error(
+        self, mock_logger, make, callback, secs, go
+    ):
+        """Test a callback before the first tick ends quietly, and run() as ever."""
+        stop = make()
+
+        def wait(*args, **kwargs) -> None:
+            stop.set()
+            sleep(5.0, stop)
+
+        handler = Mock(spec=TickerHandler)
+        getattr(handler, callback).side_effect = wait
+        go(Ticker(mock_logger, handler, secs=secs, stop=stop))
+        mock_logger.error.assert_not_called()
+        assert handler.ticker_stop.call_count == (go is Ticker.run)
+
+    def test_an_error_before_the_first_tick_ends_run(self, mock_logger, make):
+        """Test a failure is not taken for the stop, though that is set too."""
+        stop = make()
+
+        def fail(*args, **kwargs) -> None:
+            stop.set()
+            raise ValueError("no connection")
+
+        handler = Mock(spec=TickerHandler)
+        handler.ticker_before_first_tick.side_effect = fail
+        with pytest.raises(TickerStateError, match="no connection"):
+            Ticker(mock_logger, handler, stop=stop).run()
+
     def test_a_tick_that_another_stop_ends_is_an_error(self, mock_logger, make):
         """Test a StoppedError is logged while the ticker goes on."""
         other = make()

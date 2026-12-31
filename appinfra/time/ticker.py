@@ -64,6 +64,7 @@ Example Usage:
         ticker.try_tick()
 """
 
+import contextlib
 import sched
 import threading
 import time
@@ -408,8 +409,9 @@ class Ticker:
             return
 
         try:
-            handler.ticker_start(*args, **kwargs)
-            self.run_started(*args, **kwargs)
+            with self._stop_is_no_error():
+                handler.ticker_start(*args, **kwargs)
+                self.run_started(*args, **kwargs)
             self._call_ticker_stop(handler)
         except Exception as e:
             raise TickerStateError(f"Ticker execution failed: {e}") from e
@@ -439,13 +441,32 @@ class Ticker:
             )
         return self._handler
 
-    def _call_ticker_tick(self, handler: TickerHandler) -> None:
-        """Call ticker_tick(); log its failure, but not its end by the ticker's stop."""
+    @contextlib.contextmanager
+    def _stop_is_no_error(self) -> Iterator[None]:
+        """End the block quietly at a StoppedError once the ticker itself is stopped."""
         try:
-            handler.ticker_tick()
+            yield
+        except StoppedError:
+            if not self._stopped():
+                raise
+
+    def _call_before_first_tick(
+        self, handler: TickerHandler, /, *args: Any, **kwargs: Any
+    ) -> None:
+        """Call ticker_before_first_tick(); its failure is logged."""
+        try:
+            with self._stop_is_no_error():
+                handler.ticker_before_first_tick(*args, **kwargs)
         except Exception as e:
-            if not (isinstance(e, StoppedError) and self._stopped()):
-                self._lg.error("error in ticker_tick", extra={"exception": e})
+            self._lg.error("error in ticker_before_first_tick", extra={"exception": e})
+
+    def _call_ticker_tick(self, handler: TickerHandler) -> None:
+        """Call ticker_tick(); its failure is logged."""
+        try:
+            with self._stop_is_no_error():
+                handler.ticker_tick()
+        except Exception as e:
+            self._lg.error("error in ticker_tick", extra={"exception": e})
 
     def _call_ticker_stop(self, handler: TickerHandler) -> None:
         """Call the handler's ticker_stop(); its failure is logged."""
@@ -556,10 +577,7 @@ class Ticker:
             bool: True if should return early (delayed first tick), False otherwise
         """
         self._first = False
-        try:
-            self._handler.ticker_before_first_tick(*args, **kwargs)  # type: ignore
-        except Exception as e:
-            self._lg.error("error in ticker_before_first_tick", extra={"exception": e})
+        self._call_before_first_tick(self._handler, *args, **kwargs)  # type: ignore
 
         if not self._initial:
             # Initialize timing for delayed first tick
@@ -918,12 +936,7 @@ class Ticker:
         if self._first:
             self._first = False
             if self._handler is not None:
-                try:
-                    self._handler.ticker_before_first_tick()
-                except Exception as e:
-                    self._lg.error(
-                        "error in ticker_before_first_tick", extra={"exception": e}
-                    )
+                self._call_before_first_tick(self._handler)
 
         # Execute tick via handler if present
         if self._handler is not None:

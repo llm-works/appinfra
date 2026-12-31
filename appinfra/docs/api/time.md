@@ -132,7 +132,8 @@ ticker.run()
 
 It cannot end a tick that still runs, as it comes after it. A tick that waits long takes a
 [stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given. It need not
-catch the `StoppedError` then. The ticker logs anything else a tick raises as an error, and goes on.
+catch the `StoppedError` then, nor need `ticker_start()` and `ticker_before_first_tick()`. The
+ticker logs anything else a tick raises as an error, and goes on.
 
 **Running in Background Thread:**
 

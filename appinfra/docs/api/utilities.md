@@ -268,9 +268,11 @@ One that is stopped or cancelled gives its slot up, and those behind it move up.
 interval or more late for its slot, as on a blocked event loop, loses it and goes to the back of the
 line; the others keep theirs. Several late ones go an interval apart, not at once.
 
-An event loop can wake a coroutine a millisecond late, which above some 1000 operations a second is
-an interval or more. Threads that share the limiter then get most of the slots, and at 3000 a second
-a coroutine may get none.
+A coroutine whose event loop is blocked for an interval or more at a time, which at 100 operations a
+second is 10 ms, can lose its slot again and again, and wait for as long as others use the limiter.
+Keep blocking work off the loop. Above some 1000 operations a second a free loop is late enough, as
+it can wake a coroutine a millisecond late: at 3000, one that shares the limiter with threads may
+get no slot.
 
 **Non-Blocking Mode (`try_next()`):**
 
