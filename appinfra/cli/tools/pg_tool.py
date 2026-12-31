@@ -17,6 +17,7 @@ state.
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -469,6 +470,11 @@ class PgCleanTool(_PgVerbTool):
 _ERASE_CONTAINER_SUFFIXES = ("", "-primary", "-standby")
 _ERASE_VOLUME_SUFFIXES = ("_pgdata", "_pgdata_primary", "_pgdata_standby")
 _ERASE_NETWORK_SUFFIXES = ("_default",)
+# The id a runtime gives a volume nobody named
+_UNNAMED_VOLUME = re.compile(r"[0-9a-f]{64}")
+_VOLUMES_FORMAT = (
+    '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}'
+)
 
 
 def _resolve_preview_runtime() -> str | None:
@@ -516,21 +522,34 @@ def _resource_exists(runtime: str, kind: str, name: str) -> bool:
     return name in _run_query([runtime, kind, "ls", "--format", "{{.Name}}"])
 
 
+def _unnamed_volumes(runtime: str, container: str) -> list[str]:
+    """The volumes of an existing container that nobody named."""
+    query = [runtime, "inspect", "--type", "container", "--format", _VOLUMES_FORMAT]
+    return [v for v in _run_query([*query, container]) if _UNNAMED_VOLUME.fullmatch(v)]
+
+
 def _gather_erase_targets(
     runtime: str, name: str
 ) -> tuple[list[str], list[str], list[str]]:
     """Read-only inventory of what erase would touch for this instance.
     Split from rendering so the caller can short-circuit when everything
     is missing (no point prompting for a no-op)."""
-    containers = [
-        f"{name}{s} ({status})"
-        for s in _ERASE_CONTAINER_SUFFIXES
-        if (status := _container_status(runtime, f"{name}{s}")) is not None
-    ]
+    names = [f"{name}{s}" for s in _ERASE_CONTAINER_SUFFIXES]
+    statuses = {
+        container: status
+        for container in names
+        if (status := _container_status(runtime, container)) is not None
+    }
+    containers = [f"{container} ({status})" for container, status in statuses.items()]
     volumes = [
         f"{name}{s}"
         for s in _ERASE_VOLUME_SUFFIXES
         if _resource_exists(runtime, "volume", f"{name}{s}")
+    ]
+    volumes += [
+        f"{volume} (unnamed, of {container})"
+        for container in statuses
+        for volume in _unnamed_volumes(runtime, container)
     ]
     networks = [
         f"{name}{s}"
@@ -578,6 +597,34 @@ def _append_group(lines: list[str], label: str, items: list[str]) -> None:
         return
     lines.append(f"    {label} {items[0]}")
     lines.extend(f"{pad}{extra}" for extra in items[1:])
+
+
+def _show_erase_preview(cfg: Any, config_src: str, key: str = "pgserver") -> int | None:
+    """Print what an erase of this instance removes. None when there is something
+    to remove, else the exit code to end with: nothing there, or no answer."""
+    if not _pgserver_configured(cfg, key):
+        return _report_no_pgserver("erase")
+    runtime = _resolve_preview_runtime()
+    if runtime is None:
+        # pg.sh reports the missing runtime; asked to list, it never erases
+        return _exec_pg(cfg, "erase", ["--list"], key=key)
+    name = str(cfg.get(f"{key}.name"))
+    try:
+        targets = _gather_erase_targets(runtime, name)
+    except _QueryUnavailableError as e:
+        print(f"appinfra pg erase: no preview, so no erase: {e}", file=sys.stderr)
+        return 1
+    if not any(targets):
+        print(
+            f"\nNothing to erase — pgserver instance '{name}' has no "
+            f"containers, volumes, or networks on {runtime}."
+        )
+        return 0
+    version = cfg.get(f"{key}.version", "") or ""
+    image = _resolve_image(cfg.get(f"{key}.image", ""), version)
+    # Flushed: what pg.sh prints next must not come before it in a log
+    print(_render_erase_preview(name, image, config_src, *targets), flush=True)
+    return None
 
 
 def _prompt_erase_confirm() -> int | None:
@@ -628,59 +675,16 @@ class PgEraseTool(_PgVerbTool):
         parser.add_argument(
             "--yes",
             action="store_true",
-            help="Skip the interactive confirmation (for scripting)",
+            help="Erase without asking, after listing what goes (for scripting)",
         )
 
     def run(self, **kwargs: Any) -> int:
-        """Preview + confirm, then delegate to pg.sh erase."""
+        """Preview, confirm unless --yes, then delegate to pg.sh erase."""
         cfg = self.app.config
-        if not _pgserver_configured(cfg):
-            return _report_no_pgserver(self.VERB)
-        name = str(cfg.get("pgserver.name", ""))
-
-        if self.args.yes:
-            return _exec_pg(cfg, self.VERB)
-
-        gate = self._interactive_gate(cfg, name)
-        if gate is not None:
-            return gate
-        return _exec_pg(cfg, self.VERB)
-
-    def _interactive_gate(self, cfg: Any, name: str) -> int | None:
-        """Render the preview and prompt. Return None to signal 'proceed
-        with erase', or an int exit code to signal the request is fully
-        resolved here (no-op, failed preview, non-tty refusal, aborted
-        confirm). No runtime → return None so pg.sh's own pre-flight fires
-        and reports."""
-        runtime = _resolve_preview_runtime()
-        if runtime is None:
-            return None
-        try:
-            containers, volumes, networks = _gather_erase_targets(runtime, name)
-        except _QueryUnavailableError as e:
-            print(f"appinfra pg erase: no preview, so no erase: {e}", file=sys.stderr)
-            return 1
-        if not (containers or volumes or networks):
-            print(
-                f"\nNothing to erase — pgserver instance '{name}' has no "
-                f"containers, volumes, or networks on {runtime}."
-            )
-            return 0
-        image = _resolve_image(
-            cfg.get("pgserver.image", ""),
-            cfg.get("pgserver.version", "") or "",
-        )
-        print(
-            _render_erase_preview(
-                name,
-                image,
-                _config_source_path(self.app),
-                containers,
-                volumes,
-                networks,
-            )
-        )
-        return _prompt_erase_confirm()
+        code = _show_erase_preview(cfg, _config_source_path(self.app))
+        if code is None and not self.args.yes:
+            code = _prompt_erase_confirm()
+        return _exec_pg(cfg, self.VERB) if code is None else code
 
 
 class PgPsqlTool(_PgVerbTool):

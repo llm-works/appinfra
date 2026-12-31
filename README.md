@@ -41,7 +41,8 @@ See [docs/README.md](appinfra/docs/README.md) for full scope and philosophy.
 ## Requirements
 
 - Python 3.11+
-- PostgreSQL 16+ (18 default; optional, for database features)
+- PostgreSQL 16+ (optional, for database features); the local server that `make pg.server.up` and
+  `appinfra pg up` start needs 18 or later
 
 ## Supported Python versions
 

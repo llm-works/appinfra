@@ -290,6 +290,13 @@ For API stability guarantees and deprecation policy, see
   the `pgserver`, where it dropped none without `APPINFRA_PG_DATABASES`; it lists them, then asks.
   `appinfra pg clean --db` takes the name of such an entry, not of a database. Both work inside
   the server's container, which has to be running.
+- **Breaking:** the local dev server needs PostgreSQL 18 or later. `make pg.server.up` and
+  `pg.server.reboot` refuse an older image, and leave an existing older server as it is: its data is
+  in a volume a new container does not get. `appinfra/etc/README.md` has the steps to move it.
+- **Breaking:** `make clean.full` asks a second time before it removes the postgres server, and
+  `make pg.server.clean` lists what goes before it asks, as `appinfra pg erase` does, now with
+  `--yes` too. `APPINFRA_YES` still answers every question. With no server there, neither asks for
+  it, and steps a project added to `pg.server.clean.internal` do not run.
 - `make pg.info` and `appinfra pg info` list the 10 largest tables of all databases but `postgres`
   together, where they listed 10 for each, and name a database they cannot read. A table with a
   capital letter in its name no longer hides the others of its database.
@@ -422,10 +429,14 @@ For API stability guarantees and deprecation policy, see
 - `make pg.server.down`, `pg.server.wait.down` and `pg.server.clean` fail with the container
   runtime's error when it does not answer, instead of reporting the server as down or erased.
   `pg.server.clean` also fails when a volume of the server cannot be removed.
+- `make pg.server.down` also removes a stopped replication server, and keeps its data. It failed
+  after 30s or, under Podman with PostgreSQL 17 or older, deleted the data with the containers.
 - `make pg.info` no longer reports a running server as down when the shell's `PGDATABASE` names a
   database it does not have.
 - `appinfra pg erase` asks for confirmation after `appinfra pg down` too; under Podman it erased the
-  server's data right away. Without `--yes` it erases nothing when it cannot query the runtime.
+  server's data right away. It erases nothing when it cannot query the runtime.
+- `appinfra pg erase` and `make pg.server.clean` also remove the volumes without a name of the
+  server's containers, where PostgreSQL 17 and older keep the data; it stayed on disk.
 - `make check` no longer fails now and then, with every test passed, in a project whose pytest
   `filterwarnings` makes warnings errors: two pytest runs cleaning up the same old temp folder made
   pytest warn `(rm_rf) error removing`.

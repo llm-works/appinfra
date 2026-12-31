@@ -632,6 +632,7 @@ class TestPgErasePreview:
         with (
             patch("appinfra.cli.tools.pg_tool._container_status") as cs,
             patch("appinfra.cli.tools.pg_tool._resource_exists") as re,
+            patch("appinfra.cli.tools.pg_tool._unnamed_volumes", return_value=[]),
         ):
             cs.side_effect = lambda rt, n: "Up 2 hours" if n == "test-pg" else None
             re.side_effect = lambda rt, kind, n: (
@@ -646,6 +647,23 @@ class TestPgErasePreview:
         assert containers == ["test-pg (Up 2 hours)"]
         assert volumes == ["test-pg_pgdata"]
         assert networks == ["test-pg_default"]
+
+    def test_gather_lists_the_volumes_nobody_named(self):
+        """Those the image declares, 64 hex digits each, with their container."""
+        from appinfra.cli.tools.pg_tool import _gather_erase_targets
+
+        unnamed = "a" * 64
+
+        def query(cmd):
+            if cmd[1] == "ps":
+                return ["Up 2 hours"] if "name=^test-pg$" in cmd else []
+            volumes = ["test-pg_pgdata", "shared", unnamed]
+            return {"inspect": volumes, "volume": volumes}.get(cmd[1], [])
+
+        with patch("appinfra.cli.tools.pg_tool._run_query", side_effect=query):
+            _, volumes, _ = _gather_erase_targets("podman", "test-pg")
+
+        assert volumes == ["test-pg_pgdata", f"{unnamed} (unnamed, of test-pg)"]
 
     def test_render_puts_image_in_separate_section(self):
         """Boundary check: image sits under 'Left in place', not under
@@ -738,13 +756,26 @@ class TestPgEraseConfirmation:
     def teardown_method(self, method):
         patch.stopall()
 
-    def test_yes_flag_skips_prompt_and_calls_exec(self):
+    def test_yes_flag_shows_what_goes_without_asking(self, capsys):
         t = _erase_tool(yes=True)
-        with patch("appinfra.cli.tools.pg_tool._exec_pg", return_value=0) as ex:
+        with (
+            patch(
+                "appinfra.cli.tools.pg_tool._resolve_preview_runtime",
+                return_value="podman",
+            ),
+            patch(
+                "appinfra.cli.tools.pg_tool._gather_erase_targets",
+                return_value=(["c"], ["test-pg_pgdata"], []),
+            ),
+            patch("builtins.input") as inp,
+            patch("appinfra.cli.tools.pg_tool._exec_pg", return_value=0) as ex,
+        ):
             rc = t.run()
         assert rc == 0
+        assert "volumes:    test-pg_pgdata\n" in capsys.readouterr().out
+        inp.assert_not_called()
         ex.assert_called_once()
-        assert ex.call_args.args[1] == "erase"
+        assert ex.call_args.args[1:] == ("erase",)
 
     def test_empty_pgserver_name_returns_2(self, capsys):
         cfg = DotDict({"pgserver": {"name": "", "port": 25432, "user": "p"}})
@@ -842,10 +873,11 @@ class TestPgEraseConfirmation:
         assert "aborted" in capsys.readouterr().err
         ex.assert_not_called()
 
-    def test_no_runtime_available_falls_through_to_pg_sh(self):
-        """When podman/docker missing, preview is skipped and pg.sh runs its
-        own pre-flight — the CLI does not duplicate the install message."""
-        t = _erase_tool(yes=False)
+    @pytest.mark.parametrize("yes", [False, True])
+    def test_no_runtime_available_falls_through_to_pg_sh(self, yes):
+        """When podman/docker missing, pg.sh runs its own pre-flight, asked only
+        to list — the CLI does not duplicate the install message."""
+        t = _erase_tool(yes=yes)
         with (
             patch(
                 "appinfra.cli.tools.pg_tool._resolve_preview_runtime", return_value=None
@@ -855,6 +887,7 @@ class TestPgEraseConfirmation:
             rc = t.run()
         assert rc == 2
         ex.assert_called_once()
+        assert ex.call_args.args[2] == ["--list"]
 
     def test_it_asks_with_the_network_gone(self, capsys):
         """`down` removes the network and leaves the volume with the data."""
@@ -885,11 +918,12 @@ class TestPgEraseConfirmation:
         assert "volumes:    test-pg_pgdata\n" in out
         assert "networks:   (none)" in out
 
-    def test_a_failed_query_erases_nothing(self, capsys):
-        """Without a preview there is nothing to confirm."""
+    @pytest.mark.parametrize("yes", [False, True])
+    def test_a_failed_query_erases_nothing(self, yes, capsys):
+        """Without a preview there is nothing to confirm, or to show."""
         from appinfra.cli.tools.pg_tool import _QueryUnavailableError
 
-        t = _erase_tool(yes=False)
+        t = _erase_tool(yes=yes)
         with (
             patch(
                 "appinfra.cli.tools.pg_tool._resolve_preview_runtime",

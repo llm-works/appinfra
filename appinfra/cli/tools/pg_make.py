@@ -9,7 +9,8 @@ Entry of the ``make pg.*`` targets: run a pg.sh verb from a config file.
 The file loads through ``Config``, so ``!include`` and ``INFRA_*`` overrides
 apply as they do for the application, and ``<key>`` (``APPINFRA_PG_CONFIG_KEY``)
 goes through the projection of the ``appinfra pg`` tools. ``clean`` drops every
-database the project creates on the server.
+database the project creates on the server; ``erase --list`` only shows what an
+erase removes, and exits 3 when that is nothing.
 
 It runs when a pg target runs, not while make parses: loading ``Config``
 costs about 0.1s, which every make invocation would otherwise pay.
@@ -22,11 +23,19 @@ import yaml
 
 from ...config import Config
 from ...errors import ConfigError, DependencyError
-from .pg_tool import _created_databases, _databases_env, _exec_pg
+from .pg_tool import (
+    _created_databases,
+    _databases_env,
+    _exec_pg,
+    _show_erase_preview,
+)
 
 _USAGE = (
     "usage: python -m appinfra.cli.tools.pg_make <config-file> <key> <verb> [args...]"
 )
+
+# Exit code of `erase --list` that ends pg.server.clean before it asks
+_NOTHING_TO_ERASE = 3
 
 
 def main(argv: list[str]) -> int:
@@ -40,6 +49,9 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         cfg = Config.from_path(path)
+        if [verb, *args] == ["erase", "--list"]:
+            code = _show_erase_preview(cfg, path, key)
+            return 0 if code is None else code or _NOTHING_TO_ERASE
         env = {}
         if verb == "clean":
             env = _databases_env(_created_databases(cfg, key).values())
