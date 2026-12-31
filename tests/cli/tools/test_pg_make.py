@@ -119,7 +119,7 @@ class TestMain:
         assert pg_make.main([str(path), "pgserver", "clean"]) == 0
         assert pg_sh.env["_APPINFRA_PG_DATABASES"] == "app app_test"
 
-    @pytest.mark.parametrize("volume", ["stub-pg_pgdata", ""])
+    @pytest.mark.parametrize(("volume", "code"), [("stub-pg_pgdata", 0), ("", 3)])
     def test_erase_list_only_shows_what_goes(
         self,
         tmp_path: Path,
@@ -127,15 +127,16 @@ class TestMain:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
         volume: str,
+        code: int,
     ) -> None:
-        """With the key's server, and the file it comes from."""
+        """With the key's server, and the file it comes from; 3 is nothing."""
         tool = "appinfra.cli.tools.pg_tool"
         monkeypatch.setattr(f"{tool}._resolve_preview_runtime", lambda: "podman")
         monkeypatch.setattr(
             f"{tool}._run_query", lambda cmd: [volume] if cmd[1] == "volume" else []
         )
         path = _config(tmp_path, f"db_server:\n{SERVER}")
-        assert pg_make.main([str(path), "db_server", "erase", "--list"]) == 0
+        assert pg_make.main([str(path), "db_server", "erase", "--list"]) == code
         shown = capsys.readouterr().out
         assert "'stub-pg'" in shown
         assert not volume or (volume in shown and str(path) in shown)

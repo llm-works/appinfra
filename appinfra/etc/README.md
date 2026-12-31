@@ -197,34 +197,45 @@ the server's named volume (`<name>_pgdata`). A new container does not get that v
 has to be dumped and loaded. With a server named `my-pg` and the user `postgres` (under Docker,
 `docker` in place of `podman`):
 
-1. Dump the data while the old container exists; `podman start my-pg` starts a stopped one:
+1. Dump the data while the old container exists; `podman start my-pg` starts a stopped one. `-U` is
+   the user the old server was created with: `postgres` if appinfra 0.15 or older created it, even
+   with another `user` in the config.
 
    ```bash
    podman exec my-pg pg_dumpall -h 127.0.0.1 -U postgres > my-pg.sql
    ```
 
-2. Set PostgreSQL 18 in the config, then run `make pg.server.down` and `make pg.server.up`. The
-   first prints the id of the volume that keeps the old data.
-3. Load the dump. The errors that the user and its database already exist are expected:
+   `tail -3 my-pg.sql` shows `-- PostgreSQL database cluster dump complete` if the dump is complete.
+   One without that line is missing data, and `pg_dumpall` printed the error that ended it.
+
+2. Set PostgreSQL 18 in the config, with an image that has the extensions in use, then run
+   `make pg.server.down` and `make pg.server.up`. The first prints the id of the volume that keeps
+   the old data.
+3. Load the dump, as the `user` in the config. The errors that the user and its database already
+   exist are expected:
 
    ```bash
    podman exec -i my-pg psql -h 127.0.0.1 -U postgres -d postgres < my-pg.sql
    ```
 
-With replication, the container is `my-pg-primary`.
+With replication, both the dump and the load use the container `my-pg-primary`, and
+`make pg.server.up.repl` starts the new server.
 
 When the old container is already gone, its volume is still on disk, but nothing says which server
 it belonged to, so `make pg.server.clean` cannot remove it either. `podman volume ls` lists it
 among the volumes named by 64 hex digits, and `podman volume inspect` shows when each was created.
-A plain container of the old version reads it for a dump:
+A container of the image that the old server ran reads it for a dump. With another image, the dump
+ends at the first table that needs an extension the image lacks:
 
 ```bash
-podman run -d --name old-pg -v <volume>:/var/lib/postgresql/data docker.io/library/postgres:16
+podman run -d --name old-pg -v <volume>:/var/lib/postgresql/data docker.io/pgvector/pgvector:pg16
+until podman exec old-pg pg_isready -h 127.0.0.1; do sleep 1; done
 podman exec old-pg pg_dumpall -h 127.0.0.1 -U postgres > my-pg.sql
 podman rm -f old-pg
 ```
 
-Once the data is loaded, `podman volume rm <volume>` removes the old copy.
+`podman volume rm <volume>` removes the old copy. Run it only after a complete dump is loaded and
+the data is there.
 
 #### PostgreSQL Configuration (`postgres_conf`)
 

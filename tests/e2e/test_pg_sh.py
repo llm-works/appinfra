@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from tests.helpers.pg_sh import CONTAINER, IMAGE, PORT, ROLE, run_pg_sh
 
 MODES = ["single", "repl"]
+REPLICATION = f"{CONTAINER}-primary {CONTAINER}-standby"
 UNNAMED = "a" * 64  # a volume that the image declares and nobody named
 
 
@@ -336,15 +338,34 @@ def test_erase_is_complete_only_without_the_data(tmp_path: Path, error: str) -> 
     assert removed == "volume rm stub-pg_pgdata\n"
 
 
-def test_erase_also_removes_the_volumes_the_image_declares(tmp_path: Path) -> None:
+@pytest.mark.parametrize("names", [CONTAINER, REPLICATION], ids=MODES)
+def test_erase_also_removes_the_volumes_the_image_declares(
+    tmp_path: Path, names: str
+) -> None:
     """They have no name of their own, only 64 hex digits."""
     mounts = f"stub-pg_pgdata shared {UNNAMED}"
-    env = {"PG_STUB_RUNNING": CONTAINER, "PG_STUB_MOUNTS": mounts}
+    env = {"PG_STUB_RUNNING": names, "PG_STUB_MOUNTS": mounts}
     env["PG_STUB_VOLUMES"] = f"{mounts} {'b' * 64}"
     run = run_pg_sh(tmp_path, "erase", env=env)
     assert run.result.returncode == 0, run.result.stderr
-    removed = (run.stub_dir / "volume.log").read_text().split("volume rm ")
-    assert [name.strip() for name in removed[1:]] == ["stub-pg_pgdata", UNNAMED]
+    gone = (run.stub_dir / "rm.log").read_text().split()
+    assert set(names.split()) <= set(gone)
+    removed = (run.stub_dir / "volume.log").read_text().splitlines()
+    assert set(removed) == {f"volume rm {UNNAMED}", "volume rm stub-pg_pgdata"}
+
+
+def test_erase_tries_every_volume_and_names_those_left(tmp_path: Path) -> None:
+    """Once the container is gone, nothing else tells the unnamed one was its."""
+    volumes = f"stub-pg_pgdata {UNNAMED}"
+    env = {"PG_STUB_RUNNING": CONTAINER, "PG_STUB_MOUNTS": volumes}
+    env |= {"PG_STUB_VOLUMES": volumes, "PG_STUB_VOLUME_ERROR": "volume is being used"}
+    run = run_pg_sh(tmp_path, "erase", env=env)
+    assert run.result.returncode == 1
+    tried = (run.stub_dir / "volume.log").read_text()
+    assert tried == f"volume rm {UNNAMED}\nvolume rm stub-pg_pgdata\n"
+    left = run.result.stderr.partition("not removed")[2]
+    assert UNNAMED in left and "stub-pg_pgdata" in left
+    assert "Erase complete" not in run.result.stdout
 
 
 def test_erase_with_an_argument_removes_nothing(tmp_path: Path) -> None:
@@ -394,6 +415,46 @@ class TestVersion:
         assert f"{names.split()[0]} runs PostgreSQL 16" in output
         assert "pg_dumpall" in output
 
+    @pytest.mark.parametrize("user", ["", "old_owner"])
+    def test_the_dump_is_made_by_the_user_the_old_server_has(
+        self, tmp_path: Path, user: str
+    ) -> None:
+        """postgres where the container names none; the new server has the config's."""
+        env = {"PG_STUB_RUNNING": CONTAINER, "PG_STUB_CONTAINER_USER": user}
+        output = self._refused(tmp_path, "up", **env, **self._OLD_SERVER)
+        assert f"pg_dumpall -h 127.0.0.1 -U {user or 'postgres'} >" in output
+        assert f"psql -h 127.0.0.1 -U {ROLE} -d postgres <" in output
+
+    @pytest.mark.parametrize(
+        ("verb", "old", "new"),
+        [
+            ("up", "single", "single"),
+            ("up", "single", "repl"),
+            ("up", "repl", "single"),
+            ("up", "repl", "repl"),
+            ("reboot", "single", "single"),
+            ("reboot", "repl", "repl"),
+        ],
+    )
+    def test_the_dump_is_loaded_into_the_server_asked_for(
+        self, tmp_path: Path, verb: str, old: str, new: str
+    ) -> None:
+        """The mode of an up need not be the old server's; a reboot keeps it."""
+        primary, standby = f"{CONTAINER}-primary", f"{CONTAINER}-standby"
+        env = {
+            "PG_STUB_RUNNING": f"{primary} {standby}" if old == "repl" else CONTAINER
+        }
+        if verb == "up":
+            env["_APPINFRA_PG_MODE"] = new
+        output = self._refused(tmp_path, verb, **env, **self._OLD_SERVER)
+        source = primary if old == "repl" else CONTAINER
+        target = primary if new == "repl" else CONTAINER
+        make, cli = (".repl", " --repl") if new == "repl" else ("", "")
+        assert re.search(rf"exec {source} pg_dumpall .* > {source}\.sql", output)
+        assert f"make pg.server.up{make}\n" in output
+        assert f"appinfra pg up{cli})" in output
+        assert re.search(rf"exec -i {target} psql .* < {source}\.sql", output)
+
     @pytest.mark.parametrize("missing", ["", "1"])
     def test_an_image_is_pulled_only_if_missing(
         self, tmp_path: Path, missing: str
@@ -414,6 +475,30 @@ class TestVersion:
         assert run.result.returncode == 0, run.result.stderr
         assert any("down" in call for call in run.compose_calls)
         assert (UNNAMED in run.result.stdout) is (major == "16")
+
+    @pytest.mark.parametrize("state", ["PG_STUB_RUNNING", "PG_STUB_STOPPED"])
+    @pytest.mark.parametrize("names", [CONTAINER, REPLICATION], ids=MODES)
+    def test_down_removes_an_old_server_before_compose_runs(
+        self, tmp_path: Path, state: str, names: str
+    ) -> None:
+        """podman-compose removes the pod, and with a container the unnamed volumes."""
+        run = run_pg_sh(tmp_path, "down", env={state: names, **self._OLD_SERVER})
+        assert run.result.returncode == 0, run.result.stderr
+        assert (run.stub_dir / "down.log").read_text() == ""
+        assert "Server is DOWN" in run.result.stdout
+        assert UNNAMED in run.result.stdout
+
+    @pytest.mark.parametrize("state", ["PG_STUB_RUNNING", "PG_STUB_STOPPED"])
+    def test_down_ends_at_an_old_container_it_cannot_remove(
+        self, tmp_path: Path, state: str
+    ) -> None:
+        env = {state: REPLICATION, "PG_STUB_RM_ERROR": "device is busy"}
+        run = run_pg_sh(tmp_path, "down", env={**env, **self._OLD_SERVER})
+        assert run.result.returncode == 1
+        assert "device is busy" in run.result.stderr
+        assert UNNAMED in run.result.stderr
+        assert not run.compose_calls
+        assert "Server is DOWN" not in run.result.stdout
 
 
 @pytest.mark.parametrize(

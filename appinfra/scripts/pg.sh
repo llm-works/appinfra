@@ -222,6 +222,23 @@ _pg_detect_running_mode() {
     fi
 }
 
+_pg_remove_containers() {
+    # Remove the server's containers by name, in either mode; their volumes stay.
+    # Tries every one and fails if one is left, after the runtime's error. The
+    # standby goes first: podman keeps a primary that a standby depends on.
+    local runtime name="${_APPINFRA_PG_CONTAINER_NAME}" there container status=0
+    runtime="$(_pg_container_runtime)"
+    there="$(_pg_containers "${runtime}")" || exit 1
+    for container in "${name}-standby" "${name}-primary" "${name}"; do
+        if grep -qxF "${container}" <<<"${there}"; then
+            ui_running "Removing container ${container}..."
+            ${runtime} stop "${container}" >/dev/null 2>&1 || true
+            ${runtime} rm -f "${container}" >/dev/null || status=1
+        fi
+    done
+    return "${status}"
+}
+
 # ---------------------------------------------------------------------------
 # Shared: PostgreSQL version of the server, and the volumes nobody named
 # ---------------------------------------------------------------------------
@@ -242,12 +259,20 @@ _pg_containers() {
     done
 }
 
+_pg_env_value() {
+    # A variable in the environment of a container or image; empty when unset.
+    # $1 = runtime, $2 = container|image, $3 = its name, $4 = the variable
+    local env
+    env="$("$1" inspect --type "$2" --format '{{range .Config.Env}}{{println .}}{{end}}' "$3")" || exit 1
+    sed -n "s/^$4=//p" <<<"${env}"
+}
+
 _pg_major() {
     # The major version a container or image states; empty when it states none.
     # $1 = runtime, $2 = container|image, $3 = its name
-    local env
-    env="$("$1" inspect --type "$2" --format '{{range .Config.Env}}{{println .}}{{end}}' "$3")" || exit 1
-    sed -n 's/^PG_MAJOR=\([0-9][0-9]*\).*$/\1/p' <<<"${env}"
+    local version
+    version="$(_pg_env_value "$1" "$2" "$3" PG_MAJOR)" || exit 1
+    grep -oE '^[0-9]+' <<<"${version}" || true
 }
 
 _pg_too_old() {
@@ -265,17 +290,23 @@ _pg_unnamed_volumes() {
 }
 
 _pg_refuse_old_server() {
-    # $1 = container, $2 = its major version
-    local runtime psql_args="-h 127.0.0.1 -U ${_APPINFRA_PG_USER:-postgres}"
+    # $1 = container, $2 = its major version, $3 = mode of the server to load into
+    local runtime old_user new="${_APPINFRA_PG_CONTAINER_NAME}" make_up="up" cli_up="up"
     runtime="$(_pg_container_runtime)"
+    if [ "$3" = "repl" ]; then
+        new+="-primary" make_up="up.repl" cli_up="up --repl"
+    fi
+    # Its superuser, which pgserver.user need not be: appinfra 0.15 and older
+    # named none, so the image made it postgres
+    old_user="$(_pg_env_value "${runtime}" container "$1" POSTGRES_USER)" || exit 1
     ui_fail "$1 runs PostgreSQL $2; pgserver needs ${_PG_MIN_MAJOR} or later"
     cat >&2 <<MSG
   Nothing was changed: a new container would start without its data. To keep the data, dump it
   (start the container first if it is stopped):
-    ${runtime} exec $1 pg_dumpall ${psql_args} > $1.sql
-  Set PostgreSQL ${_PG_MIN_MAJOR} in the config, run make pg.server.down and make pg.server.up
-  (appinfra pg down, appinfra pg up), and load it:
-    ${runtime} exec -i $1 psql ${psql_args} -d postgres < $1.sql
+    ${runtime} exec $1 pg_dumpall -h 127.0.0.1 -U ${old_user:-postgres} > $1.sql
+  Set PostgreSQL ${_PG_MIN_MAJOR} in the config, run make pg.server.down and make pg.server.${make_up}
+  (appinfra pg down, appinfra pg ${cli_up}), and load it:
+    ${runtime} exec -i ${new} psql -h 127.0.0.1 -U ${_APPINFRA_PG_USER:-postgres} -d postgres < $1.sql
 MSG
     exit 2
 }
@@ -283,13 +314,14 @@ MSG
 _pg_require_version() {
     # Refuse a server that is too old, before anything is stopped or replaced:
     # the containers there are, then the image a new one would run.
+    # $1 = mode of the server to start, single|repl
     local runtime containers container major image="${_APPINFRA_PG_IMAGE:-}"
     runtime="$(_pg_container_runtime)"
     containers="$(_pg_containers "${runtime}")" || exit 1
     for container in ${containers}; do
         major="$(_pg_major "${runtime}" container "${container}")" || exit 1
         if _pg_too_old "${major}"; then
-            _pg_refuse_old_server "${container}" "${major}"
+            _pg_refuse_old_server "${container}" "${major}" "$1"
         fi
     done
 
@@ -348,7 +380,7 @@ _pg_up() {
 
     local running_mode
     running_mode="$(_pg_detect_running_mode)"
-    _pg_require_version
+    _pg_require_version "${_APPINFRA_PG_MODE}"
 
     # Toggle: stop conflicting mode first to free the port.
     if [ "${_APPINFRA_PG_MODE}" = "single" ] && [ "${running_mode}" = "repl" ]; then
@@ -356,10 +388,7 @@ _pg_up() {
         if [ -n "${_APPINFRA_PG_PORT_R:-}" ]; then
             _pg_compose_run repl down
         else
-            # PORT_R unavailable (replica disabled after prior use); stop containers directly.
-            local runtime; runtime="$(_pg_container_runtime)"
-            ${runtime} stop "${_APPINFRA_PG_CONTAINER_NAME}-primary" "${_APPINFRA_PG_CONTAINER_NAME}-standby" 2>/dev/null || true
-            ${runtime} rm -f "${_APPINFRA_PG_CONTAINER_NAME}-primary" "${_APPINFRA_PG_CONTAINER_NAME}-standby" 2>/dev/null || true
+            _pg_remove_containers || exit 1  # the replica was disabled after prior use
         fi
     elif [ "${_APPINFRA_PG_MODE}" = "repl" ] && [ "${running_mode}" = "single" ]; then
         ui_running "Stopping single instance..."
@@ -409,16 +438,27 @@ _pg_down() {
     # Asked first: once a container is gone, nothing tells which volume it had
     left_behind="$(_pg_data_left_behind)" || exit 1
 
+    # By name and before compose runs, which would leave stopped replication
+    # containers there. With an old server it would even delete the data: at the
+    # end podman-compose removes the pod, and podman then takes the containers
+    # still in it along with their unnamed volumes.
+    if [ -n "${left_behind}" ] || [ "${running_mode}" = "none" ]; then
+        if _pg_remove_containers; then
+            running_mode="none"
+        elif [ -n "${left_behind}" ]; then
+            ui_fail "a container could not be removed; the data is still in these volumes:"
+            echo "${left_behind}" >&2
+            exit 1
+        fi
+    fi
+
     case "${running_mode}" in
         repl)
             ui_running "Stopping pgserver '${_APPINFRA_PG_CONTAINER_NAME}' (repl mode)"
             if [ -n "${_APPINFRA_PG_PORT_R:-}" ]; then
                 _pg_compose_run repl down || true
             else
-                # PORT_R unavailable (replica disabled after prior use); stop containers directly.
-                local runtime; runtime="$(_pg_container_runtime)"
-                ${runtime} stop "${_APPINFRA_PG_CONTAINER_NAME}-primary" "${_APPINFRA_PG_CONTAINER_NAME}-standby" 2>/dev/null || true
-                ${runtime} rm -f "${_APPINFRA_PG_CONTAINER_NAME}-primary" "${_APPINFRA_PG_CONTAINER_NAME}-standby" 2>/dev/null || true
+                _pg_remove_containers || true  # the replica was disabled after prior use
             fi
             ;;
         single)
@@ -466,7 +506,7 @@ _pg_reboot() {
 
     # A reboot recreates the containers from the current config, as up does
     if [ "${running_mode}" != "none" ]; then
-        _pg_require_version
+        _pg_require_version "${running_mode}"
         _pg_warn_open_bind
     fi
     case "${running_mode}" in
@@ -542,7 +582,7 @@ _pg_erase() {
         exit 2
     fi
 
-    local runtime name volumes vol containers container unnamed=""
+    local runtime name volumes vol containers container unnamed="" left=""
     runtime="$(_pg_container_runtime)"
     name="${_APPINFRA_PG_CONTAINER_NAME}"
     # Before any removal, so that a runtime that does not answer ends it here,
@@ -553,22 +593,27 @@ _pg_erase() {
         unnamed+=" $(_pg_unnamed_volumes "${runtime}" "${container}")" || exit 1
     done
 
-    # Containers: explicit names, single-mode + replication-mode. Errors are
-    # ignored, as most don't exist; one that stays keeps its volume in use.
-    ui_running "Stopping containers..."
-    ${runtime} stop "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
-    ${runtime} rm -f "${name}" "${name}-primary" "${name}-standby" 2>/dev/null || true
+    # One that stays keeps its volumes in use, so erase fails below
+    _pg_remove_containers || true
 
     # Volumes: enumerate the exact set compose creates for this instance
     # (project=${name}, volumes pgdata / pgdata_primary / pgdata_standby).
     # Substring filters could catch unrelated volumes like ${name}-backup.
-    # They hold the data: one that cannot be removed ends erase with the error.
+    # The unnamed ones go first: no later erase finds them. They all hold data,
+    # so erase fails if one stays, after trying the others.
     ui_running "Removing volumes..."
-    for vol in "${name}_pgdata" "${name}_pgdata_primary" "${name}_pgdata_standby" ${unnamed}; do
+    for vol in ${unnamed} "${name}_pgdata" "${name}_pgdata_primary" "${name}_pgdata_standby"; do
         if grep -qxF "${vol}" <<<"${volumes}"; then
-            ${runtime} volume rm "${vol}" || exit 1
+            ${runtime} volume rm "${vol}" || left+=" ${vol}"
         fi
     done
+    if [ -n "${left}" ]; then
+        ui_fail "volumes not removed, which may still hold the server's data; to remove them:"
+        for vol in ${left}; do
+            echo "  ${runtime} volume rm ${vol}" >&2
+        done
+        exit 1
+    fi
 
     # Networks: compose creates ${project}_default, matched by its exact name too.
     ui_running "Removing networks..."

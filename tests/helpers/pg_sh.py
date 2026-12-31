@@ -34,16 +34,20 @@ PORT = "40101"
 PORT_R = "40102"
 ROLE = "app_owner"
 
-# Answers `ps` with the containers named in PG_STUB_RUNNING (none by default),
-# then PG_STUB_OTHERS more names, as on a host running other containers; and every
-# `exec` (the readiness probe and the password statement) with success.
+# Answers `ps` with the containers named in PG_STUB_RUNNING (none by default), with
+# `-a` also those in PG_STUB_STOPPED, less what `rm` removed; then PG_STUB_OTHERS more
+# names, as on a host running other containers; and every `exec` (the readiness probe
+# and the password statement) with success.
+# Removes with `rm -f` as podman does: not a primary while its standby is there; and
+# nothing with PG_STUB_RM_ERROR, if set.
 # Records each exec and its stdin, and warns on stderr, as podman does on some
 # hosts; one without stdin fails with PG_STUB_EXEC_ERROR, if set.
 # Lists the volumes named in PG_STUB_VOLUMES and records each other volume
 # command, which fails with PG_STUB_VOLUME_ERROR, if set.
 # Answers `inspect` with the PostgreSQL version PG_STUB_CONTAINER_MAJOR of a container
-# or PG_STUB_IMAGE_MAJOR of an image (none if unset), or with the volumes named in
-# PG_STUB_MOUNTS; with PG_STUB_NO_IMAGE the image is there only after a `pull`.
+# or PG_STUB_IMAGE_MAJOR of an image (none if unset), and the user a container was
+# created with, PG_STUB_CONTAINER_USER, if set; or with the volumes named in
+# PG_STUB_MOUNTS. With PG_STUB_NO_IMAGE the image is there only after a `pull`.
 # With PG_STUB_RUNTIME_ERROR every command fails, as without a daemon.
 _RUNTIME = """#!/usr/bin/env bash
 if [ -n "${PG_STUB_RUNTIME_ERROR:-}" ]; then
@@ -52,16 +56,33 @@ if [ -n "${PG_STUB_RUNTIME_ERROR:-}" ]; then
 fi
 case "$1" in
   ps)
-    for name in ${PG_STUB_RUNNING:-}; do printf '%s\\n' "$name"; done
+    names="${PG_STUB_RUNNING:-}"
+    case " $* " in *" -a "*) names="$names ${PG_STUB_STOPPED:-}" ;; esac
+    for name in $names; do
+      grep -qsx -- "$name" "$PG_STUB_DIR/rm.log" || printf '%s\\n' "$name"
+    done
     for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
     exit 0 ;;
   inspect)
     case "$*" in
       *.Mounts*) printf '%s\\n' ${PG_STUB_MOUNTS:-} ;;
       *"--type image"*) printf 'A=1\\nPG_MAJOR=%s\\n' "${PG_STUB_IMAGE_MAJOR:-}" ;;
-      *) printf 'A=1\\nPG_MAJOR=%s\\n' "${PG_STUB_CONTAINER_MAJOR:-}" ;;
+      *) printf 'A=1\\nPG_MAJOR=%s\\n' "${PG_STUB_CONTAINER_MAJOR:-}"
+         printf '%s\\n' ${PG_STUB_CONTAINER_USER:+"POSTGRES_USER=$PG_STUB_CONTAINER_USER"} ;;
     esac
     exit 0 ;;
+  rm)
+    status=0
+    for name in "${@:3}"; do
+      if [ -n "${PG_STUB_RM_ERROR:-}" ]; then
+        printf '%s\\n' "$PG_STUB_RM_ERROR" >&2; status=2
+      elif "$0" ps -a | grep -qx -- "${name%-primary}-standby"; then
+        echo "Error: $name has dependent containers" >&2; status=2
+      else
+        printf '%s\\n' "$name" >> "$PG_STUB_DIR/rm.log"
+      fi
+    done
+    exit "$status" ;;
   image)
     [ -z "${PG_STUB_NO_IMAGE:-}" ] || [ -e "$PG_STUB_DIR/pull.log" ]
     exit ;;
@@ -118,10 +139,14 @@ fi
 # Waiting costs no time: pg.sh pauses between two readiness probes
 _SLEEP = "#!/bin/sh\n"
 
-# Records each call, and the arguments and wire variables of one that starts services.
+# Records each call, the containers there at a `down`, and the arguments and wire
+# variables of one that starts services.
 _COMPOSE = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$PG_STUB_DIR/compose.log"
 for arg in "$@"; do
+  if [ "$arg" = "down" ]; then
+    "$PG_STUB_DIR/runtime" ps -a >> "$PG_STUB_DIR/down.log"
+  fi
   if [ "$arg" = "up" ]; then
     printf '%s\\n' "$@" > "$PG_STUB_DIR/compose.args"
     env | grep '^_APPINFRA_PG_' > "$PG_STUB_DIR/compose.env" || true

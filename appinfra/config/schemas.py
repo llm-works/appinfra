@@ -76,7 +76,8 @@ class PostgreSQLServerConfig(BaseModel):
 
     version: int | None = Field(
         default=None,
-        description="PostgreSQL version. Required unless image is specified",
+        description="PostgreSQL version. Required unless image is specified; "
+        "pgserver starts 18 or later",
     )
     name: str = Field(default="llm-works-pg", description="Server name")
     port: int = Field(default=25432, ge=1, le=65535, description="Server port")

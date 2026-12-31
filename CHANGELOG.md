@@ -428,6 +428,8 @@ For API stability guarantees and deprecation policy, see
 - `make pg.server.down`, `pg.server.wait.down` and `pg.server.clean` fail with the container
   runtime's error when it does not answer, instead of reporting the server as down or erased.
   `pg.server.clean` also fails when a volume of the server cannot be removed.
+- `make pg.server.down` also removes a stopped replication server, and keeps its data. It failed
+  after 30s or, under Podman with PostgreSQL 17 or older, deleted the data with the containers.
 - `make pg.info` no longer reports a running server as down when the shell's `PGDATABASE` names a
   database it does not have.
 - `appinfra pg erase` asks for confirmation after `appinfra pg down` too; under Podman it erased the
