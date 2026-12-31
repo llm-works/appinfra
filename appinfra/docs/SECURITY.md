@@ -185,8 +185,7 @@ if not re.match(r"^[a-z][a-z0-9_-]*$", tool_name):
     raise ValueError(f"Invalid tool name: {tool_name}")
 
 # Duration validation
-from appinfra import delta_to_secs
-from appinfra.time.delta import InvalidDurationError
+from appinfra.time import InvalidDurationError, delta_to_secs
 
 try:
     seconds = delta_to_secs(user_input)  # Validates format

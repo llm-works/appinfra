@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import appinfra
 from appinfra.runtime import StoppedError as RuntimeStoppedError
 from appinfra.runtime import StopSignal
 from appinfra.stop import StopEvent, StoppedError, sleep, wait
@@ -79,6 +80,15 @@ class TestWaits:
         before = fake_clock.monotonic()
         sleep(5.0)
         assert fake_clock.monotonic() == before + 5.0
+
+
+def test_what_is_public():
+    """The classes also at the top level, beside the RateLimiter that takes them."""
+    classes = {"StopEvent", "StopLike", "StoppedError"}
+    assert set(appinfra.stop.__all__) == classes | {"sleep", "wait"}
+    assert classes <= set(appinfra.__all__)
+    for name in classes:
+        assert getattr(appinfra, name) is getattr(appinfra.stop, name)
 
 
 def test_the_runtime_raises_the_same_error():

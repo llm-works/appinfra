@@ -38,6 +38,7 @@ from .regex_utils import (
     safe_search,
 )
 from .size import InvalidSizeError, size_str, size_to_bytes, validate_size
+from .stop import StopEvent, StopLike, StoppedError
 from .utils import is_int, pretty
 
 # Version is read from package metadata (pyproject.toml)
@@ -62,6 +63,8 @@ __all__ = [
     "field",
     "EWMA",
     "RateLimiter",
+    "StopEvent",
+    "StopLike",
     "Config",
     "Envelope",
     # Utils
@@ -78,6 +81,7 @@ __all__ = [
     "ValidationError",
     "ToolError",
     "ServerError",
+    "StoppedError",
     # Regex utilities (ReDoS protection)
     "safe_compile",
     "safe_match",

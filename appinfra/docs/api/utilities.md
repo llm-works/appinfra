@@ -388,7 +388,7 @@ limiter.next(stop=this_task().stop)
 Elsewhere it is a `StopEvent`, a `threading.Event` that is set for good:
 
 ```python
-from appinfra.stop import StopEvent, StoppedError
+from appinfra import StopEvent, StoppedError
 
 stop = StopEvent()  # another thread calls stop.set()
 
@@ -405,7 +405,8 @@ As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md
 Either kind of stop also ends the runtime's own waits that take `stop=`, on
 [channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal).
 
-`appinfra.stop` also has what these classes are built on, for waits of an application's own:
+`StopEvent`, `StoppedError` and `StopLike` come from `appinfra` or `appinfra.stop`. The latter also
+has what these classes are built on, for waits of an application's own:
 
 | Name | Meaning |
 |------|---------|

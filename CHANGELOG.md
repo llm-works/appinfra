@@ -157,8 +157,8 @@ For API stability guarantees and deprecation policy, see
   killing what still runs. A tool reaches them as `app.runtime` and `app.services`, names that an
   `App` subclass can no longer set as attributes.
 - `RateLimiter.next()`, `Backoff.wait()`, `Ticker` and `Sched.run()` take a `stop` that ends their
-  wait: a runtime task's `this_task().stop`, or an `appinfra.stop.StopEvent`, which the runtime's
-  own waits take too. A caller that leaves a `RateLimiter` gives its slot to those behind it.
+  wait: a runtime task's `this_task().stop`, or an `appinfra.StopEvent`, which the runtime's own
+  waits take too. A caller that leaves a `RateLimiter` gives its slot to those behind it.
 - `await RateLimiter.anext()`: `next()` for a coroutine. It holds no thread, and a cancel ends it.
 
 ### Changed

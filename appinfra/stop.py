@@ -15,6 +15,8 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Protocol
 
+__all__ = ["StopEvent", "StopLike", "StoppedError", "sleep", "wait"]
+
 
 class StoppedError(Exception):
     """A wait ended because the stop it was given was set."""
