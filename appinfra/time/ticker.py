@@ -180,7 +180,8 @@ class TickerHandler:
         Called once as run() ends, after the last tick, on the thread of run().
 
         Whether by stop(), the stop given to the ticker or, in a ``with`` block,
-        a signal; not if an exception ends run().
+        a signal; not if an exception ends run(). It cannot end a tick that
+        still runs: one that waits long takes a stop itself.
         """
 
 
@@ -328,7 +329,7 @@ class Ticker:
         self._secs = secs
         self._initial = initial
         self._mode = mode
-        self._stop = stop
+        self._given_stop = stop  # _stop is a method of threading.Thread
         self._first = True
         self._running = False
         self._init_sync()
@@ -1041,14 +1042,14 @@ class Ticker:
         block, a signal has come."""
         noted = self._noted  # once: the block may end on another thread
         signalled = noted is not None and noted.came is not None
-        given = self._stop is not None and self._stop.is_set()
+        given = self._given_stop is not None and self._given_stop.is_set()
         return signalled or given or self._stop_event.is_set()
 
     def _waited(self, secs: float) -> bool:
         """Wait *secs* at most for stop(), the stop given or, in a ``with`` block,
         a signal; True if one has come."""
         noted = self._noted
-        with waking(self._stop, self._stop_event.set):
+        with waking(self._given_stop, self._stop_event.set):
             if noted is None:
                 return self._stop_event.wait(secs)
             if not noted.wait(self._stop_event, secs):

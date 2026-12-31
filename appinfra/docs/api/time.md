@@ -130,6 +130,10 @@ ticker.run()
 `stop()`, the `stop` given or, in a `with` block, a signal. A Ctrl-C outside such a block raises
 `KeyboardInterrupt` through `run()` instead, without calling it.
 
+It cannot end a tick that still runs, as it comes after it. A tick that waits long takes a
+[stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given, and catches the
+`StoppedError`: the ticker logs what a tick raises as an error.
+
 **Running in Background Thread:**
 
 ```python
@@ -305,7 +309,8 @@ with Sched(lg, Period.HOURLY, "30") as sched:
 ```
 
 `stop()` ends the loop after the sleep under way, up to `sleep_interval` later. A
-[stop](utilities.md#ending-a-wait) given to `run(stop=...)` ends it at once.
+[stop](utilities.md#ending-a-wait) given to `run(stop=...)` ends it at once: once it is set, no run
+starts.
 
 **Manual Sync (Non-blocking):**
 

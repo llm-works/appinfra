@@ -250,14 +250,29 @@ class TestRateLimiterStop:
         assert [type(end) for end in ended] == [StoppedError]
         assert limiter.last_t == slot  # and free again
 
-    def test_a_stop_ends_the_wait_alone(self):
-        """A slot that is there is taken, as a channel's value is."""
-        stop = StopEvent()
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_already_set_takes_no_slot(self, make):
+        """Not even one that is free."""
+        stop = make()
         stop.set()
         limiter = RateLimiter(Mock(), per_minute=1, initial=True)
-        assert limiter.next(stop=stop) == 0.0
+        slot = limiter.last_t
         with pytest.raises(StoppedError):
             limiter.next(stop=stop)
+        assert limiter.last_t == slot
+
+    def test_a_stop_ends_a_loop_that_never_waits(self, clock):
+        """Its work takes longer than an interval, so each slot is free."""
+        stop, runs = StopEvent(), 0
+        limiter = RateLimiter(Mock(), per_minute=6000)  # 10 ms
+        with pytest.raises(StoppedError):
+            for _ in range(10):
+                limiter.next(stop=stop)
+                runs += 1
+                if runs == 3:
+                    stop.set()
+                time.sleep(0.02)  # the work
+        assert runs == 3
 
     @pytest.mark.integration  # the waits are on threads
     def test_a_thread_behind_one_that_leaves_moves_up(self):

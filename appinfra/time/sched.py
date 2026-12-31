@@ -53,7 +53,7 @@ from typing import Any, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..log import LoggerFactory
-from ..stop import StopLike, StoppedError, sleep
+from ..stop import StopLike, StoppedError, check_stop, sleep
 from .delta import delta_str
 
 
@@ -495,6 +495,7 @@ class Sched:
 
         try:
             while self._running:
+                check_stop(stop, "stopped before a run")
                 triggered, delay = self.sync(instant)
                 now = time.time()
 

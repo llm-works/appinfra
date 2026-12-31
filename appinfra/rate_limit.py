@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 
 from . import time as t
 from .log import Logger
-from .stop import StopLike, sleep, wait
+from .stop import StopLike, check_stop, sleep, wait
 
 
 class _Caller:
@@ -97,10 +97,11 @@ class RateLimiter:
             stop: Ends the wait when set. Without one nothing does.
 
         Raises:
-            StoppedError: If *stop* is set while waiting.
+            StoppedError: Once *stop* is set, also if a slot is free: none is taken.
             RuntimeError: If the wait would block an event loop: ``await
                 anext()`` is for there.
         """
+        check_stop(stop, "stopped before taking a slot")
         woken = threading.Event()
         with self._in_line(woken.set) as caller:
             while (left := self._take(caller)) > 0:

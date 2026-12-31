@@ -90,6 +90,12 @@ def waking(stop: StopLike | None, wake: Callable[[], None]) -> Iterator[None]:
         undo()
 
 
+def check_stop(stop: StopLike | None, message: str) -> None:
+    """Raise StoppedError with *message* if there is a *stop* and it is set."""
+    if stop is not None and stop.is_set():
+        raise StoppedError(message)
+
+
 def wait(
     event: threading.Event, secs: float | None = None, stop: StopLike | None = None
 ) -> bool:
@@ -100,8 +106,7 @@ def wait(
     """
     with waking(stop, event.set):
         came = event.wait(secs)
-    if stop is not None and stop.is_set():
-        raise StoppedError("stopped while waiting")
+    check_stop(stop, "stopped while waiting")
     return came
 
 

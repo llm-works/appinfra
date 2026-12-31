@@ -498,6 +498,17 @@ class TestSchedRun:
         assert len(triggered) == 1
         assert sched.is_running is False
 
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_already_set_runs_nothing(self, mock_logger, make):
+        """Test run() does not trigger once stopped, though a run is due."""
+        stop = make()
+        stop.set()
+        sched = Sched(mock_logger, Period.MINUTELY, "30", sleep_interval=3600)
+        sched.next_t = time.time() - 1  # Past time to trigger immediately
+
+        assert list(sched.run(stop=stop)) == []
+        assert sched.is_running is False
+
 
 # =============================================================================
 # Test Sched Control Methods

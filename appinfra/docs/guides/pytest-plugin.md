@@ -86,8 +86,8 @@ def lg():
 
 Runs time-based code on a virtual clock, `FakeClock`, that moves only when slept on: a
 `time.sleep(3600)` returns at once instead of blocking, so a test of retries, timeouts or rate
-limits takes no real time. appinfra's `Ticker`, `RateLimiter`, `Backoff` and `ETA`, and the waits
-of `appinfra.stop`, are on the clock for every test that takes the fixture; `patch()` adds a
+limits takes no real time. appinfra's `Ticker`, `Sched`, `RateLimiter`, `Backoff` and `ETA`, and
+`appinfra.stop.sleep()`, are on the clock for every test that takes the fixture; `patch()` adds a
 project's own modules:
 
 ```python
@@ -148,8 +148,9 @@ Limits:
 - Only a module-level `import time` is redirected. `from time import sleep` binds the real
   function when the module is imported, so `patch()` cannot reach it; such a module needs
   `import time` to run on the clock.
-- Code on the clock runs in one thread. The `Ticker`'s `threading.Event` waits advance the clock
-  instead of blocking, so a wait that is not already set runs out its full timeout.
+- Code on the clock runs in one thread. The waits of appinfra's classes on a `threading.Event` of
+  their own advance the clock instead of blocking, so one that is not already set runs out its full
+  timeout. `appinfra.stop.wait()` on an event made elsewhere blocks for real.
 - Objects that capture time functions when created, such as a `Ticker`'s scheduler, must be
   created after the clock is active.
 

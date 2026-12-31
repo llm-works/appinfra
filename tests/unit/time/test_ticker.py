@@ -341,6 +341,20 @@ class TestTickerControl:
 
         assert calls == ["tick done", "ticker_stop"]
 
+    @pytest.mark.integration  # run() is on a thread
+    def test_a_ticker_that_is_a_thread_can_be_joined(self, mock_logger):
+        """Test no attribute of a Ticker hides one that a Thread needs."""
+
+        class TickerThread(Ticker, threading.Thread):
+            def __init__(self):
+                Ticker.__init__(self, mock_logger, self.stop, secs=60.0)
+                threading.Thread.__init__(self, daemon=True)
+
+        thread = TickerThread()
+        thread.start()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
 
 @pytest.mark.parametrize("make", [StopEvent, StopSignal])
 class TestStopGiven:

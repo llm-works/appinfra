@@ -107,6 +107,7 @@ def pytest_runtest_makereport(
 # them on its clock
 _APPINFRA_CLOCKED_MODULES = (
     "appinfra.time.ticker",
+    "appinfra.time.sched",
     "appinfra.interrupt",  # a Ticker's waits in a ``with`` block
     "appinfra.rate_limit",
     "appinfra.stop",
@@ -130,11 +131,12 @@ class FakeClock:
     when slept on.
 
     While active, as a context manager, a decorator or the fake_clock fixture, it stands in
-    for the module-level ``time`` of appinfra's Ticker, RateLimiter and ETA, of the modules
-    given as ``modules``, and of any module passed to patch(): their ``time.monotonic()``,
-    ``time.time()`` and ``time.sleep()`` read and advance the clock, so a sleep returns at
-    once. Every other ``time`` function stays real, and so does the time of every module not
-    patched (pytest, logging). On exit the modules get their real ``time`` back.
+    for the module-level ``time`` of appinfra's Ticker, Sched, RateLimiter, Backoff, ETA and
+    stop.sleep(), of the modules given as ``modules``, and of any module passed to patch():
+    their ``time.monotonic()``, ``time.time()`` and ``time.sleep()`` read and advance the
+    clock, so a sleep returns at once. Every other ``time`` function stays real, and so does
+    the time of every module not patched (pytest, logging). On exit the modules get their real
+    ``time`` back.
 
     The clock only speeds a test up: a test on it must pass on the real clock as well, so it
     asserts what the code does rather than the clock's readings, and any bound on time holds
@@ -145,10 +147,10 @@ class FakeClock:
 
     Limits: only a module-level ``import time`` is redirected, not ``from time import
     sleep``, which binds the real function when the module is imported. Code on the clock
-    runs in one thread: the threading.Event waits of the Ticker, the RateLimiter and
-    appinfra.stop advance the clock instead of blocking, so a wait that is not already set
-    runs out its full timeout. On an event loop, the clock goes from one waiting anext() of a
-    RateLimiter to the next one due.
+    runs in one thread: the waits of these classes on a threading.Event of their own advance
+    the clock instead of blocking, so one that is not already set runs out its full timeout.
+    ``appinfra.stop.wait()`` on an event made elsewhere blocks for real. On an event loop, the
+    clock goes from one waiting anext() of a RateLimiter to the next one due.
     """
 
     def __init__(self, start: float = 1000.0, modules: Iterable[str] = ()) -> None:
@@ -365,7 +367,7 @@ class _AsyncioProxy:
 @pytest.fixture
 def fake_clock() -> Generator[FakeClock, None, None]:
     """
-    Run appinfra's Ticker, RateLimiter and ETA on a FakeClock for one test.
+    Run appinfra's own time-based classes on a FakeClock for one test.
 
     ``fake_clock.patch("myapp.retry")`` puts a project's own module on the same clock. The
     test must pass on the real clock as well; the fake one only removes the waiting.

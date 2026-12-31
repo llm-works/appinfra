@@ -165,8 +165,8 @@ For API stability guarantees and deprecation policy, see
 - **Breaking:** `RateLimiter.next()` raises `RuntimeError` where it would block an event loop;
   `await anext()` there.
 - **Breaking:** a `Ticker` calls its handler's `ticker_stop()` as `run()` ends, after the last tick
-  and on its thread, also for a signal in a `with` block. Before, `stop()` called it at once, on
-  its own thread, and a signal did not.
+  and on its thread, also for a signal in a `with` block. `stop()` no longer calls it at once, so it
+  cannot end a tick that still runs: one that waits long takes a `stop` itself.
 - `make check`'s test runs freeze the collected tests and their results out of the garbage
   collector's reach, which cuts the 2–3s their pytest-xdist workers spent exiting and halves the
   time of the coverage report.

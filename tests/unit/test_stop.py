@@ -74,12 +74,12 @@ class TestWaits:
     def test_a_wait_not_stopped_runs_out(self, stop, fake_clock):
         before = fake_clock.monotonic()
         sleep(5.0, stop)
-        assert fake_clock.monotonic() == before + 5.0
+        assert fake_clock.monotonic() >= before + 5.0
 
     def test_without_a_stop_it_sleeps(self, fake_clock):
         before = fake_clock.monotonic()
         sleep(5.0)
-        assert fake_clock.monotonic() == before + 5.0
+        assert fake_clock.monotonic() >= before + 5.0
 
 
 def test_what_is_public():

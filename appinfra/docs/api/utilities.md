@@ -248,8 +248,8 @@ for i in range(10):
     do_operation()
 ```
 
-Given a [stop](#ending-a-wait), the wait ends with `StoppedError` once that is set. Without one,
-nothing ends it early.
+Given a [stop](#ending-a-wait), `next()` raises `StoppedError` once that is set, also where a slot
+is free and it need not wait. Without one, nothing ends the wait early.
 
 **In a Coroutine (`anext()`):**
 
@@ -374,8 +374,8 @@ backoff = Backoff(logger, base=5.0, max_delay=300.0, factor=2.0, jitter=False)
 
 `RateLimiter.next()`, `Backoff.wait()`, [`Ticker`](time.md#ticker) and
 [`Sched.run()`](time.md#sched-scheduler) take a `stop`. Once it is set, `next()` and `wait()` raise
-`StoppedError`, and the loops of a `Ticker` or a `Sched` end. The default is None: nothing ends the
-wait early.
+`StoppedError`, and the loops of a `Ticker` or a `Sched` end, whether it is set during the wait or
+before it. The default is None: nothing ends the wait early.
 
 In a task of [`appinfra.runtime`](runtime.md) the stop is the task's own, so a cancel or a shutdown
 ends the wait, and the task counts as stopped, not failed:
@@ -404,7 +404,8 @@ except StoppedError:
 As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md).
 
 Either kind of stop also ends the runtime's own waits that take `stop=`, on
-[channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal).
+[channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal). A channel still hands
+over a value that is there once stopped, so that a task can drain it.
 
 `StopEvent`, `StoppedError` and `StopLike` come from `appinfra` or `appinfra.stop`. The latter also
 has what these classes are built on, for waits of an application's own:
