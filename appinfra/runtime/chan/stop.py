@@ -11,7 +11,6 @@ from typing import Any
 
 from . import fork
 from .latest import Latest
-from .waiter import Unwaited, Waiter
 
 # Taken to make a signal's Latest, by its first wait: one lock for all
 # signals, as a lock costs more than a signal and most are never waited on
@@ -92,15 +91,10 @@ class StopSignal:
         return True
 
     def on_set(self, wake: Callable[[], None]) -> Callable[[], None]:
-        """As appinfra.stop's Stop, for the waits outside the runtime: *wake* is
-        called once the signal is set, at once if it is; returns what takes that
-        back. It runs under a lock: it wakes a wait, and does nothing else."""
-        return self._wakes(Unwaited(wake))
-
-    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
-        """Have the stop wake *waiter*, at once if it has come; returns what
-        ends that."""
-        return self._waited()._wakes(waiter)
+        """Have *wake* called once the signal is set, at once if it is; returns
+        what takes that back. It is what a wait given ``stop=`` uses: *wake* runs
+        under a lock, so it wakes that wait and does nothing else."""
+        return self._waited()._on_set(wake)
 
     def _waited(self) -> Latest[bool]:
         """The Latest the stop sets, made on the first call."""

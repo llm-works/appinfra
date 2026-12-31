@@ -17,13 +17,14 @@ from collections.abc import AsyncIterator, Callable, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from ...stop import StopLike
 from .chan import Chan, _check_may_wait
 from .deadline import check_valid, deadline_in, time_left
 from .errors import BacklogError, ClosedError
 from .latest import Latest
 from .link import describe
 from .stop import StopSignal
-from .waiter import Outcome, StopLike, Waiter
+from .waiter import Outcome, Waiter
 
 #: Reads the key a request is answered by from the request
 KeyOf = Callable[[Any], Hashable]

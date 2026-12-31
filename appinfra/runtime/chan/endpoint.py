@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 from ...log import Logger
+from ...stop import StopLike
 from .codec import LinkCodec
 from .errors import ClosedError, StoppedError
 from .home import Home
@@ -54,7 +55,6 @@ from .waiter import (
     LoopWaiter,
     OnEnd,
     Outcome,
-    StopLike,
     ThreadWaiter,
     Unwaited,
     Waiter,

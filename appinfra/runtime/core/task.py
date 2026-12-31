@@ -35,10 +35,10 @@ from typing import (
 from typing_extensions import TypeVar
 
 from ...log import Logger
+from ...stop import StopLike
 from ..chan import Chan, ClosedError, Promise
 from ..chan.deadline import check_valid
 from ..chan.stop import StopSignal
-from ..chan.waiter import StopLike
 from ..errors import StoppedError
 from . import calls
 from .cancel.node import Branch, Member, was_reached

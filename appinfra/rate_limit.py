@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 
 from . import time as t
 from .log import Logger
-from .stop import Stop, sleep, wait
+from .stop import StopLike, sleep, wait
 
 
 class _Caller:
@@ -78,7 +78,7 @@ class RateLimiter:
         with self._lock:
             return self._after_line()
 
-    def next(self, *, stop: Stop | None = None) -> float:
+    def next(self, *, stop: StopLike | None = None) -> float:
         """
         Wait for the next allowed operation time; returns the seconds waited.
 
@@ -333,7 +333,7 @@ class Backoff:
         self._attempts += 1
         return delay
 
-    def wait(self, *, stop: Stop | None = None) -> float:
+    def wait(self, *, stop: StopLike | None = None) -> float:
         """
         Wait for the next delay, that of next_delay(); returns it.
 

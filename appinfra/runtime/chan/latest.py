@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
+from ...stop import StopLike
 from .chan import Chan
 from .deadline import check_valid, deadline_in, time_left
 from .errors import ClosedError, StoppedError
@@ -18,7 +19,6 @@ from .waiter import (
     LoopWaiter,
     Nudge,
     Outcome,
-    StopLike,
     ThreadWaiter,
     Waiter,
     Waiters,
@@ -182,15 +182,15 @@ class Latest(Generic[T]):
         with self._lock:
             self._waiters.leave(waiter, outcome)
 
-    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
-        """Wake *waiter*, which waits elsewhere, at the first set() or close(),
-        at once if one has come; returns what ends that."""
-        nudge = Nudge(waiter)
+    def _on_set(self, wake: Callable[[], None]) -> Callable[[], None]:
+        """Call *wake*, which wakes a wait elsewhere, at the first set() or
+        close(), at once if one has come; returns what ends that."""
+        nudge = Nudge(wake)
         with self._lock:
             if not self._sets and not self._closed:
                 self._waiters.append(nudge)
                 return functools.partial(self._leave, nudge, Outcome.GONE)
-        waiter.wake()
+        wake()
         return _nothing
 
 

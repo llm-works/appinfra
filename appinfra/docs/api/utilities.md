@@ -222,7 +222,7 @@ class RateLimiter:
     ): ...
 
     def next(
-        self, *, stop: Stop | None = None
+        self, *, stop: StopLike | None = None
     ) -> float: ...  # Blocking: wait and return delay
     async def anext(self) -> float: ...  # The same in a coroutine
     def try_next(self) -> bool: ...  # Non-blocking: return True if allowed
@@ -314,7 +314,7 @@ class Backoff:
     ): ...
 
     def wait(
-        self, *, stop: Stop | None = None
+        self, *, stop: StopLike | None = None
     ) -> float: ...  # Blocking: sleep and return actual delay
     def next_delay(self) -> float: ...  # Non-blocking: return delay, increment attempt
     def reset(self) -> None: ...  # Reset after success
@@ -402,13 +402,16 @@ except StoppedError:
 
 As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md).
 
+Either kind of stop also ends the runtime's own waits that take `stop=`, on
+[channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal).
+
 `appinfra.stop` also has what these classes are built on, for waits of an application's own:
 
 | Name | Meaning |
 |------|---------|
 | `sleep(secs, stop=None)` | `time.sleep()`, ended by the stop with `StoppedError` |
 | `wait(event, secs=None, stop=None)` | wait for a `threading.Event`; `False` on timeout, `StoppedError` on a stop, which sets the event too |
-| `Stop` | the protocol of a stop: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back |
+| `StopLike` | the protocol of what is given as `stop=`: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back |
 
 ## EWMA
 

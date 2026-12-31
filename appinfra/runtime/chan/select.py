@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+from ...stop import StopLike
 from .chan import (
     Chan,
     _check_may_wait,
@@ -26,7 +27,6 @@ from .proxy import _ChanProxy
 from .waiter import (
     LoopWaiter,
     Outcome,
-    StopLike,
     ThreadWaiter,
     Waiter,
     Waiters,

@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from appinfra.runtime import Chan, Runtime, StoppedError, StopSignal, Task, this_task
+from appinfra.stop import StopEvent
 from tests.helpers.lg import quiet_lg
 from tests.helpers.runtime import local_config
 
@@ -47,8 +48,11 @@ def running(rt: Runtime) -> Iterator[Task]:
 
 
 class TestAStopSet:
-    def test_before_the_wait_ends_it_at_once(self, running: Task) -> None:
-        stop = StopSignal()
+    @pytest.mark.parametrize("make", [StopSignal, StopEvent])
+    def test_before_the_wait_ends_it_at_once(
+        self, running: Task, make: Callable[[], StopSignal | StopEvent]
+    ) -> None:
+        stop = make()
         stop.set()
         with pytest.raises(StoppedError):
             running.join(DUE, stop=stop)

@@ -24,11 +24,12 @@ import functools
 from collections.abc import Callable, Generator
 from typing import Any, Generic, TypeVar, cast
 
+from ...stop import StopLike
 from .chan import _UNSET, Chan, _KeepingChan, _UnsendableError
 from .deadline import check_valid
 from .link import describe
 from .proxy import homed_elsewhere
-from .waiter import Outcome, StopLike, Waiter
+from .waiter import Outcome, Waiter
 
 T = TypeVar("T")
 

@@ -17,7 +17,7 @@ class Ticker:
         initial: bool = True,  # Run initial tick immediately
         mode: TickerMode = TickerMode.FLEX,  # Timing mode (FLEX, STRICT, or SPACED)
         *,
-        stop: Stop | None = None,  # Ends run() and the iterator when set
+        stop: StopLike | None = None,  # Ends run() and the iterator when set
     ): ...
 
     # Callback mode

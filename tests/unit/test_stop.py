@@ -18,13 +18,13 @@ LONG = 60.0
 
 @pytest.fixture(params=[StopEvent, StopSignal])
 def stop(request: pytest.FixtureRequest) -> StopEvent | StopSignal:
-    """Each class that is a Stop: the plain one, and the runtime's."""
+    """Each class that is a StopLike: the plain one, and the runtime's."""
     made: StopEvent | StopSignal = request.param()
     return made
 
 
 class TestStop:
-    """What every Stop does."""
+    """What every StopLike does."""
 
     def test_it_is_set_for_good(self, stop):
         assert not stop.is_set()

@@ -20,8 +20,8 @@ class StoppedError(Exception):
     """A wait ended because the stop it was given was set."""
 
 
-class Stop(Protocol):
-    """What a wait takes as its stop: once set, it stays set."""
+class StopLike(Protocol):
+    """What a wait takes as ``stop=``: once set, it stays set."""
 
     def is_set(self) -> bool:
         """True once set."""
@@ -38,7 +38,7 @@ class Stop(Protocol):
 
 
 class StopEvent(threading.Event):
-    """A threading.Event that is a Stop.
+    """A threading.Event that is a StopLike.
 
     Never clear() it: a stop stays set. Nor set() it in a signal handler, as any
     threading.Event: it takes a lock.
@@ -59,7 +59,7 @@ class StopEvent(threading.Event):
             wake()
 
     def on_set(self, wake: Callable[[], None]) -> Callable[[], None]:
-        """As Stop.on_set()."""
+        """As StopLike.on_set()."""
         key = object()
         with self._wakes_lock:
             waits = not self.is_set()
@@ -76,7 +76,7 @@ class StopEvent(threading.Event):
 
 
 @contextlib.contextmanager
-def waking(stop: Stop | None, wake: Callable[[], None]) -> Iterator[None]:
+def waking(stop: StopLike | None, wake: Callable[[], None]) -> Iterator[None]:
     """Have *stop*, if there is one, call *wake* if it is set by the block's end."""
     if stop is None:
         yield
@@ -89,7 +89,7 @@ def waking(stop: Stop | None, wake: Callable[[], None]) -> Iterator[None]:
 
 
 def wait(
-    event: threading.Event, secs: float | None = None, stop: Stop | None = None
+    event: threading.Event, secs: float | None = None, stop: StopLike | None = None
 ) -> bool:
     """Wait up to *secs* seconds for *event*; False if it was not set in time.
 
@@ -103,7 +103,7 @@ def wait(
     return came
 
 
-def sleep(secs: float, stop: Stop | None = None) -> None:
+def sleep(secs: float, stop: StopLike | None = None) -> None:
     """time.sleep(), which *stop* ends.
 
     Raises:

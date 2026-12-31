@@ -53,7 +53,7 @@ from typing import Any, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..log import LoggerFactory
-from ..stop import Stop, StoppedError, sleep
+from ..stop import StopLike, StoppedError, sleep
 from .delta import delta_str
 
 
@@ -458,7 +458,7 @@ class Sched:
         msg_intvl_secs: int = DEFAULT_MSG_INTERVAL,
         instant: bool = False,
         *,
-        stop: Stop | None = None,
+        stop: StopLike | None = None,
     ) -> Generator[float, None, None]:
         """
         Run the scheduler in a continuous loop.

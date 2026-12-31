@@ -14,7 +14,8 @@ from collections.abc import Callable
 from typing import Any
 
 from ...log import Logger
-from ..chan.waiter import Outcome, StopLike, ThreadWaiter, check_off_io, park
+from ...stop import StopLike
+from ..chan.waiter import Outcome, ThreadWaiter, check_off_io, park
 from ..errors import StoppedError, TaskLostError
 from ..until import _until
 from .delivery import Delivery

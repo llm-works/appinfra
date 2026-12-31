@@ -28,9 +28,10 @@ a depth means: log it, alert, or slow its senders.
   comes back to the channel, closed or not, and a later receive takes it. A receive does not wait
   for it: once every receiver of a closed channel has stopped, such a value is lost
 - `send()`, `recv()`, `asend()`, `arecv()`, `call()`, `acall()`, `select()` and `aselect()` take
-  `stop=`, a [`StopSignal`](tasks.md#stopsignal): the wait ends with `StoppedError` once it is set.
-  Without it a wait goes on past a stop of the waiting task. One that need not wait completes
-  either way, so a stopped task still drains what is there
+  `stop=`, a [`StopSignal`](tasks.md#stopsignal) or a [`StopEvent`](../utilities.md#ending-a-wait):
+  the wait ends with `StoppedError` once it is set. Without it a wait goes on past a stop of the
+  waiting task. One that need not wait completes either way, so a stopped task still drains what is
+  there
 - on an event loop's thread, `send()` and `recv()` take only `timeout=0`: coroutines await
   `asend()` and `arecv()`. A `send()` on an unbounded channel is allowed there with any timeout,
   as it never waits
@@ -152,8 +153,7 @@ The first `settle()` or `fail()` is final; a later one is ignored.
 
 A `Promise` is built on a `Chan` and behaves as one where the two meet:
 
-- `wait()` takes `stop=`, a [`StopSignal`](tasks.md#stopsignal): it ends with `StoppedError` once
-  that is set
+- `wait()` takes `stop=`, as a wait on a channel does: it ends with `StoppedError` once that is set
 - [`select()`](#select) waits on it among other cases, as `ChanRecv(promise)`, in the process it
   was made in
 - it crosses into a process task as a `Chan` does, in the task's arguments or inside a value sent

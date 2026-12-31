@@ -113,7 +113,7 @@ ending.
 | `t.name` | the name given to `spawn()`, or `None` |
 | `t.wait(timeout=None)` | block until the task ends; return its result or raise its error |
 | `await t` | the same in a coroutine, on any event loop |
-| `t.join(timeout=None, stop=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With `stop=`, a `StopSignal` such as `this_task().stop`, the wait ends with `StoppedError` once it is set, and the task runs on. With a *timeout* of 0 it answers at once, on an event loop as well |
+| `t.join(timeout=None, stop=None)` | block until the task ends; `True` once it has, `False` if it is still running after *timeout*; never raises its outcome. With `stop=`, such as `this_task().stop`, the wait ends with `StoppedError` once it is set, and the task runs on. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.ajoin(timeout=None)` | the same in a coroutine, on any event loop, without `stop=`: a loop task's own stop cancels it at the `await`; with a *timeout* of 0 it answers at once |
 | `t.wait_accepted(timeout=None, stop=None)` | block until the task is placed where it runs; raises `TimeoutError` if it is not after *timeout*, and what the task ended with if it ended before. With a *timeout* of 0 it answers at once, on an event loop as well |
 | `await t.accepted` | the same in a coroutine, on any event loop |
@@ -328,7 +328,7 @@ A task sees its stop on `this_task().stop`, a `StopSignal`:
 | `wait(timeout=None)` | block until set; `False` on timeout. On an event loop's thread it takes only a *timeout* of 0, and raises `RuntimeError` otherwise |
 | `await stopped(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `set()` | set it, for good; for a signal made by hand |
-| `on_set(wake)` | call *wake* once set; what the [waits outside the runtime](../utilities.md#ending-a-wait) use, given the signal as `stop=` |
+| `on_set(wake)` | call *wake* once set, and return what takes that back: what a wait given the signal as `stop=` uses, in the runtime or [outside it](../utilities.md#ending-a-wait) |
 
 **A channel wait ends with a stop only when given it.** `jobs.recv(stop=this_task().stop)` raises
 `StoppedError` once the task is stopped. Without `stop=` the wait goes on past the stop, until a
@@ -351,9 +351,9 @@ so its plain `await jobs.arecv()` ends all the same.
   takes none
 - a task's signal is also set as the task ends, so work it handed the signal to is told
 - a `StopSignal` made by hand, `StopSignal()`, ends a wait for another reason than the task's own
-  stop, given to it as `stop=`
-- it stays in its process: pickling one raises `TypeError`. A [`Promise`](channels.md#promise) or a
-  `Chan` tells another process
+  stop, given to it as `stop=`. So does a [`StopEvent`](../utilities.md#ending-a-wait)
+- a signal stays in its process: pickling one raises `TypeError`. A
+  [`Promise`](channels.md#promise) or a `Chan` tells another process
 
 `@uninterrupted` marks an async function that a stop does not cancel. It is told as a plain
 function is, by its stop signal alone, and returns at a point it chooses, so a step it has begun

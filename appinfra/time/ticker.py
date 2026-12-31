@@ -75,7 +75,7 @@ from appinfra import interrupt
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import Logger
 
-from ..stop import Stop, waking
+from ..stop import StopLike, waking
 
 
 class TickerMode(Enum):
@@ -294,7 +294,7 @@ class Ticker:
         initial: bool = True,
         mode: TickerMode = TickerMode.FLEX,
         *,
-        stop: Stop | None = None,
+        stop: StopLike | None = None,
     ) -> None:
         """
         Initialize the ticker.
