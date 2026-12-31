@@ -147,11 +147,13 @@ class TestTickerContextManager:
     @pytest.mark.parametrize("secs", [_TIMEOUT, None], ids=["interval", "continuous"])
     def test_a_signal_ends_run(self, mock_logger, secs):
         """In either mode, and for the rest of the block."""
-        tick = Mock(side_effect=lambda: signal.raise_signal(signal.SIGINT))
-        with Ticker(mock_logger, tick, secs=secs) as ticker:
+        handler = Mock(spec=TickerHandler)
+        handler.ticker_tick.side_effect = lambda: signal.raise_signal(signal.SIGINT)
+        with Ticker(mock_logger, handler, secs=secs) as ticker:
             ticker.run()
             ticker.run()
-        tick.assert_called_once()
+        handler.ticker_tick.assert_called_once()
+        handler.ticker_stop.assert_called_once()
 
     def test_a_signal_is_over_with_the_block(self, mock_logger):
         """Another run() or get_status() in it leaves no stop pending after it."""

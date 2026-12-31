@@ -53,6 +53,7 @@ from typing import Any, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..log import LoggerFactory
+from ..stop import Stop, StoppedError, sleep
 from .delta import delta_str
 
 
@@ -453,7 +454,11 @@ class Sched:
         )
 
     def run(
-        self, msg_intvl_secs: int = DEFAULT_MSG_INTERVAL, instant: bool = False
+        self,
+        msg_intvl_secs: int = DEFAULT_MSG_INTERVAL,
+        instant: bool = False,
+        *,
+        stop: Stop | None = None,
     ) -> Generator[float, None, None]:
         """
         Run the scheduler in a continuous loop.
@@ -465,6 +470,8 @@ class Sched:
         Args:
             msg_intvl_secs: Interval in seconds between status messages
             instant: Whether to trigger immediately on first call
+            stop: Ends the loop at once when set. Without one, stop() ends it
+                after the sleep under way, of ``sleep_interval`` at most
 
         Yields:
             float: Timestamp when the scheduled task should be executed
@@ -500,7 +507,9 @@ class Sched:
                     last_t = now
 
                 # Sleep for configured interval before checking again
-                time.sleep(self._sleep_interval)
+                sleep(self._sleep_interval, stop)
+        except StoppedError:
+            return
         finally:
             self._running = False
 

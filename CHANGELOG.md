@@ -156,8 +156,17 @@ For API stability guarantees and deprecation policy, see
   `.with_service()`: started before the tool, stopped after it or on a signal, a second one
   killing what still runs. A tool reaches them as `app.runtime` and `app.services`, names that an
   `App` subclass can no longer set as attributes.
+- `RateLimiter.next()`, `Backoff.wait()`, `Ticker` and `Sched.run()` take a `stop` that ends their
+  wait: a runtime task's `this_task().stop`, or an `appinfra.stop.StopEvent`. A caller that leaves
+  a `RateLimiter` gives its slot to those behind it.
+- `await RateLimiter.anext()`: `next()` for a coroutine. It holds no thread, and a cancel ends it.
 
 ### Changed
+- **Breaking:** `RateLimiter.next()` raises `RuntimeError` where it would block an event loop;
+  `await anext()` there.
+- **Breaking:** a `Ticker` calls its handler's `ticker_stop()` as `run()` ends, after the last tick
+  and on its thread, also for a signal in a `with` block. Before, `stop()` called it at once, on
+  its own thread, and a signal did not.
 - `make check`'s test runs freeze the collected tests and their results out of the garbage
   collector's reach, which cuts the 2–3s their pytest-xdist workers spent exiting and halves the
   time of the coverage report.
@@ -306,6 +315,8 @@ For API stability guarantees and deprecation policy, see
   uvicorn below 0.58 (was 0.55); the `check` extra allows pylint below 4.3 (was 4.2).
 
 ### Removed
+- **Breaking:** the `respect_max_ticks` parameter of `RateLimiter.next()`, which took a slot
+  without waiting for it. In a coroutine, `await anext()` waits without blocking the event loop.
 - **Breaking:** the former `appinfra.service` package: runners, `Manager`, channels, transports
   and their factories; the package of that name is new (see Added). In place of its channels,
   `appinfra.runtime` has `Chan`, and `Correlator` for request and reply over a caller's transport.

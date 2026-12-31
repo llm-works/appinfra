@@ -16,6 +16,8 @@ class Ticker:
         secs: float | None = None,  # Seconds between ticks
         initial: bool = True,  # Run initial tick immediately
         mode: TickerMode = TickerMode.FLEX,  # Timing mode (FLEX, STRICT, or SPACED)
+        *,
+        stop: Stop | None = None,  # Ends run() and the iterator when set
     ): ...
 
     # Callback mode
@@ -124,6 +126,10 @@ ticker = Ticker(lg, handler, secs=2.0)
 ticker.run()
 ```
 
+`ticker_stop()` is called once as `run()` ends, after the last tick and on the same thread: by
+`stop()`, the `stop` given or, in a `with` block, a signal. A Ctrl-C outside such a block raises
+`KeyboardInterrupt` through `run()` instead, without calling it.
+
 **Running in Background Thread:**
 
 ```python
@@ -136,6 +142,19 @@ thread.start()
 # Later...
 ticker.stop()
 ```
+
+**With a Stop from Outside:**
+
+```python
+from appinfra.runtime import this_task
+
+# In a runtime task: the loop ends as the task is cancelled
+for tick in Ticker(lg, secs=10.0, stop=this_task().stop):
+    do_work()
+```
+
+The [stop](utilities.md#ending-a-wait) ends the wait for the next tick at once, and a tick under
+way is finished first. It may be shared: `ticker.stop()` ends its own ticker alone.
 
 **Non-Blocking Pattern (Mixed Event Sources):**
 
@@ -211,7 +230,9 @@ class Sched:
         tz: str | tzinfo | None = None,  # Zone `when` is read in; None for local time
     ): ...
 
-    def run(self, msg_intvl_secs=3600, instant=False) -> Generator[float]: ...
+    def run(
+        self, msg_intvl_secs=3600, instant=False, *, stop=None
+    ) -> Generator[float]: ...
     def sync(self, instant=False) -> tuple[bool, float]: ...
     def stop(self) -> None: ...
     def get_status(self) -> dict: ...
@@ -282,6 +303,9 @@ with Sched(lg, Period.HOURLY, "30") as sched:
         collect_metrics()
         # sched.stop() called automatically on exit
 ```
+
+`stop()` ends the loop after the sleep under way, up to `sleep_interval` later. A
+[stop](utilities.md#ending-a-wait) given to `run(stop=...)` ends it at once.
 
 **Manual Sync (Non-blocking):**
 

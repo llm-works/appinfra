@@ -328,6 +328,7 @@ A task sees its stop on `this_task().stop`, a `StopSignal`:
 | `wait(timeout=None)` | block until set; `False` on timeout. On an event loop's thread it takes only a *timeout* of 0, and raises `RuntimeError` otherwise |
 | `await stopped(timeout=None)` | the same in a coroutine, on any event loop; with a *timeout* of 0 it answers at once |
 | `set()` | set it, for good; for a signal made by hand |
+| `on_set(wake)` | call *wake* once set; what the [waits outside the runtime](../utilities.md#ending-a-wait) use, given the signal as `stop=` |
 
 **A channel wait ends with a stop only when given it.** `jobs.recv(stop=this_task().stop)` raises
 `StoppedError` once the task is stopped. Without `stop=` the wait goes on past the stop, until a

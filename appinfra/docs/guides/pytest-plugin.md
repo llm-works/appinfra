@@ -86,8 +86,9 @@ def lg():
 
 Runs time-based code on a virtual clock, `FakeClock`, that moves only when slept on: a
 `time.sleep(3600)` returns at once instead of blocking, so a test of retries, timeouts or rate
-limits takes no real time. appinfra's `Ticker`, `RateLimiter` and `ETA` are on the clock for
-every test that takes the fixture; `patch()` adds a project's own modules:
+limits takes no real time. appinfra's `Ticker`, `RateLimiter`, `Backoff` and `ETA`, and the waits
+of `appinfra.stop`, are on the clock for every test that takes the fixture; `patch()` adds a
+project's own modules:
 
 ```python
 # myapp/retry.py

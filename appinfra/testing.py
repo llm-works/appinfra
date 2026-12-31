@@ -28,6 +28,7 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import importlib
 import inspect
@@ -107,10 +108,13 @@ _APPINFRA_CLOCKED_MODULES = (
     "appinfra.time.ticker",
     "appinfra.interrupt",  # a Ticker's waits in a ``with`` block
     "appinfra.rate_limit",
+    "appinfra.stop",
     "appinfra.time.eta",
 )
-# The Ticker also waits on threading.Event (its scheduler's delay and its iterator)
-_TICKER_MODULE = "appinfra.time.ticker"
+# Those that wait on a threading.Event they make
+_THREADING_MODULES = ("appinfra.time.ticker", "appinfra.rate_limit", "appinfra.stop")
+# The one that waits in a coroutine
+_ASYNCIO_MODULE = "appinfra.rate_limit"
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -137,8 +141,9 @@ class FakeClock:
 
     Limits: only a module-level ``import time`` is redirected, not ``from time import
     sleep``, which binds the real function when the module is imported. Code on the clock
-    runs in one thread: the Ticker's threading.Event waits advance the clock instead of
-    blocking, so a wait that is not already set runs out its full timeout.
+    runs in one thread: the threading.Event waits of the Ticker, the RateLimiter and
+    appinfra.stop advance the clock instead of blocking, so a wait that is not already set
+    runs out its full timeout. The RateLimiter's anext() does the same on an event loop.
     """
 
     def __init__(self, start: float = 1000.0, modules: Iterable[str] = ()) -> None:
@@ -181,8 +186,11 @@ class FakeClock:
         self._saved = []
         try:
             self.patch(*_APPINFRA_CLOCKED_MODULES, *self._modules)
-            ticker = importlib.import_module(_TICKER_MODULE)
-            self._swap(ticker, "threading", _ThreadingProxy(self))
+            for name in _THREADING_MODULES:
+                module = importlib.import_module(name)
+                self._swap(module, "threading", _ThreadingProxy(self))
+            module = importlib.import_module(_ASYNCIO_MODULE)
+            self._swap(module, "asyncio", _AsyncioProxy(self))
         except BaseException:
             self._restore()
             raise
@@ -291,7 +299,7 @@ class _FakeEvent:
 
 
 class _ThreadingProxy:
-    """Stands in for the ticker module's ``threading``: Event on the clock, the rest real."""
+    """Stands in for a module's ``threading``: Event on the clock, the rest real."""
 
     def __init__(self, clock: FakeClock) -> None:
         """Make events on ``clock``."""
@@ -304,6 +312,25 @@ class _ThreadingProxy:
     def __getattr__(self, name: str) -> Any:
         """Any other attribute from the real ``threading`` module."""
         return getattr(threading, name)
+
+
+class _AsyncioProxy:
+    """Stands in for a module's ``asyncio``: timeout on the clock, the rest real."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        """Advance ``clock``."""
+        self._clock = clock
+
+    def timeout(self, delay: float | None) -> asyncio.Timeout:
+        """Advance the clock by ``delay``; what then still waits has timed out."""
+        if delay is None:
+            return asyncio.timeout(None)
+        self._clock.sleep(delay)
+        return asyncio.timeout(0)
+
+    def __getattr__(self, name: str) -> Any:
+        """Any other attribute from the real ``asyncio`` module."""
+        return getattr(asyncio, name)
 
 
 @pytest.fixture

@@ -75,6 +75,8 @@ from appinfra import interrupt
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import Logger
 
+from ..stop import Stop, waking
+
 
 class TickerMode(Enum):
     """
@@ -175,9 +177,10 @@ class TickerHandler:
 
     def ticker_stop(self) -> None:
         """
-        Called when the ticker stops.
+        Called once as run() ends, after the last tick, on the thread of run().
 
-        This method is called when the ticker is stopped gracefully.
+        Whether by stop(), the stop given to the ticker or, in a ``with`` block,
+        a signal; not if an exception ends run().
         """
 
 
@@ -290,6 +293,8 @@ class Ticker:
         secs: float | None = None,
         initial: bool = True,
         mode: TickerMode = TickerMode.FLEX,
+        *,
+        stop: Stop | None = None,
     ) -> None:
         """
         Initialize the ticker.
@@ -305,6 +310,8 @@ class Ticker:
             mode: Timing mode (FLEX, STRICT, or SPACED). FLEX (default) maintains
                   interval from tick start without catch-up. STRICT maintains average
                   rate by catching up. SPACED waits full interval from completion.
+            stop: Ends run() and the iterator when set, as stop() does, and for good.
+                  stop() ends this ticker alone, and does not set it.
         """
         self._validate_init_params(mode, secs)
 
@@ -321,6 +328,7 @@ class Ticker:
         self._secs = secs
         self._initial = initial
         self._mode = mode
+        self._stop = stop
         self._first = True
         self._running = False
         self._init_sync()
@@ -391,6 +399,26 @@ class Ticker:
             >>> # Later, stop gracefully
             >>> ticker.stop()
         """
+        handler = self._handler_to_run()
+        if not self._claim_run():
+            return
+
+        try:
+            handler.ticker_start(*args, **kwargs)
+            self.run_started(*args, **kwargs)
+            self._call_ticker_stop(handler)
+        except Exception as e:
+            raise TickerStateError(f"Ticker execution failed: {e}") from e
+        finally:
+            # A stop() requested during this run is spent with it; one that
+            # comes later is pending for the next run(). A signal lasts until
+            # its ``with`` block ends.
+            with self._lifecycle:
+                self._running = False
+                self._stop_event.clear()
+
+    def _handler_to_run(self) -> TickerHandler:
+        """The handler, for run(); raises if there is none or another API mode is used."""
         if self._handler is None:
             raise TickerConfigError(
                 "Handler required for run() mode. Use iterator pattern instead."
@@ -405,22 +433,14 @@ class Ticker:
                 "Cannot call run() after using iterator. "
                 "Choose one API mode per Ticker instance."
             )
+        return self._handler
 
-        if not self._claim_run():
-            return
-
+    def _call_ticker_stop(self, handler: TickerHandler) -> None:
+        """Call the handler's ticker_stop(); its failure is logged."""
         try:
-            self._handler.ticker_start(*args, **kwargs)
-            self.run_started(*args, **kwargs)
+            handler.ticker_stop()
         except Exception as e:
-            raise TickerStateError(f"Ticker execution failed: {e}") from e
-        finally:
-            # A stop() requested during this run is spent with it; one that
-            # comes later is pending for the next run(). A signal lasts until
-            # its ``with`` block ends.
-            with self._lifecycle:
-                self._running = False
-                self._stop_event.clear()
+            self._lg.error("error in ticker_stop callback", extra={"exception": e})
 
     def _claim_run(self) -> bool:
         """
@@ -657,29 +677,15 @@ class Ticker:
         """
         Stop the ticker gracefully.
 
-        This method signals the ticker to stop. On the first stop() of a run,
-        calls the handler's ticker_stop method immediately; repeated calls do
-        not. The ticker will stop after the current tick completes. A stop()
-        while the ticker is not running stays pending: the next run() returns
-        without starting.
+        This method signals the ticker to stop. The ticker will stop after the
+        current tick completes. A stop() while the ticker is not running stays
+        pending: the next run() returns without starting.
         """
-        # Read the state and set the event as one step against run()'s startup
-        # and end. In scheduled mode the run() thread wakes on this event and
-        # cancels the pending ticks itself (_sched_delay), so only one thread
-        # touches the queue
+        # One step against run()'s startup and end. In scheduled mode the run()
+        # thread wakes on this event and cancels the pending ticks itself
+        # (_sched_delay), so only one thread touches the queue
         with self._lifecycle:
-            first = not self._stop_event.is_set()
-            handler = self._handler if self._running and first else None
             self._stop_event.set()
-
-        # Call ticker_stop handler immediately so cleanup logging happens during
-        # the shutdown phase; outside the lock, so a slow handler blocks no one
-        if handler is not None:
-            try:
-                handler.ticker_stop()
-            except Exception as e:
-                # Log error but continue with stop
-                self._lg.error("error in ticker_stop callback", extra={"exception": e})
 
     def is_running(self) -> bool:
         """
@@ -1031,18 +1037,21 @@ class Ticker:
             tick += 1
 
     def _stopped(self) -> bool:
-        """Whether stop() was called or, in a ``with`` block, a signal has come."""
+        """Whether stop() was called, the stop given is set or, in a ``with``
+        block, a signal has come."""
         noted = self._noted  # once: the block may end on another thread
         signalled = noted is not None and noted.came is not None
-        return signalled or self._stop_event.is_set()
+        given = self._stop is not None and self._stop.is_set()
+        return signalled or given or self._stop_event.is_set()
 
     def _waited(self, secs: float) -> bool:
-        """Wait *secs* at most for stop() or, in a ``with`` block, a signal; True
-        if one has come."""
+        """Wait *secs* at most for stop(), the stop given or, in a ``with`` block,
+        a signal; True if one has come."""
         noted = self._noted
-        if noted is None:
-            return self._stop_event.wait(secs)
-        if not noted.wait(self._stop_event, secs):
-            return False
+        with waking(self._stop, self._stop_event.set):
+            if noted is None:
+                return self._stop_event.wait(secs)
+            if not noted.wait(self._stop_event, secs):
+                return False
         self._stop_event.set()  # for a signal, as stop() does
         return True

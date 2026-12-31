@@ -9,12 +9,29 @@ to control the frequency of operations or API calls, and a Backoff class
 for implementing exponential backoff retry logic.
 """
 
+import asyncio
+import contextlib
 import random
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
 
 from . import time as t
 from .log import Logger
+from .stop import Stop, sleep, wait
+
+
+class _Caller:
+    """A caller of next() or anext() waiting for its slot."""
+
+    __slots__ = ("wake", "since", "waited")
+
+    def __init__(self, wake: Callable[[], None], since: float) -> None:
+        """A caller come at *since*; *wake* is called once it is first in line."""
+        self.wake = wake
+        self.since = since
+        self.waited = 0.0
 
 
 class RateLimiter:
@@ -24,6 +41,9 @@ class RateLimiter:
     Provides functionality to limit the rate of operations to a specified
     number per minute, with automatic waiting when the rate limit is exceeded.
     All methods are safe to call concurrently from multiple threads.
+
+    Callers get their slots in the order they came. One that is stopped or
+    cancelled while it waits leaves the line, and those behind it move up.
     """
 
     def __init__(self, lg: Logger, per_minute: float, initial: bool = False) -> None:
@@ -44,48 +64,105 @@ class RateLimiter:
             raise ValueError("per_minute must be positive")
         self._lg = lg
         self.per_minute = per_minute
-        self._lock = threading.Lock()
+        # Reentrant: a GC pass under it may close an abandoned anext(), which
+        # leaves the line
+        self._lock = threading.RLock()
         now = time.monotonic()
+        # The next slot nobody has taken: that of the first in line, if any waits
         self._last_t: float = now if initial else now + 60.0 / per_minute
+        self._line: OrderedDict[_Caller, None] = OrderedDict()
 
     @property
     def last_t(self) -> float:
         """Return the next available slot time (thread-safe)."""
         with self._lock:
-            return self._last_t
+            return self._after_line()
 
-    def next(self, respect_max_ticks: bool = True) -> float:
+    def next(self, *, stop: Stop | None = None) -> float:
         """
-        Wait for the next allowed operation time.
-
-        Calculates the required delay based on the rate limit and sleeps
-        if necessary to maintain the specified rate. Thread-safe.
+        Wait for the next allowed operation time; returns the seconds waited.
 
         Args:
-            respect_max_ticks (bool): Whether to respect the rate limit
+            stop: Ends the wait when set. Without one nothing does.
 
-        Returns:
-            float: Time waited in seconds
+        Raises:
+            StoppedError: If *stop* is set while waiting.
+            RuntimeError: If the wait would block an event loop: ``await
+                anext()`` is for there.
         """
-        delay = 60.0 / self.per_minute
+        woken = threading.Event()
+        with self._in_line(woken.set) as caller:
+            while (left := self._take(caller)) != 0:
+                _check_off_loop()
+                wait(woken, left, stop)
+                woken.clear()
+        return caller.waited
+
+    async def anext(self) -> float:
+        """next(), for a coroutine: it holds no thread, and a cancel ends the wait."""
+        loop = asyncio.get_running_loop()
+        woken = asyncio.Event()
+
+        def wake() -> None:
+            with contextlib.suppress(RuntimeError):  # the loop is closed
+                loop.call_soon_threadsafe(woken.set)
+
+        with self._in_line(wake) as caller:
+            while (left := self._take(caller)) != 0:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(left):
+                        await woken.wait()
+                woken.clear()
+        return caller.waited
+
+    @contextlib.contextmanager
+    def _in_line(self, wake: Callable[[], None]) -> Iterator[_Caller]:
+        """A new caller, last in line until it takes its slot; it leaves the line
+        if the block raises."""
         with self._lock:
             now = time.monotonic()
-            if now >= self._last_t:
-                # Slot available now, claim next slot
-                wait = 0.0
-                self._last_t = now + delay
-            else:
-                # Need to wait for current slot
-                wait = self._last_t - now
-                self._last_t = self._last_t + delay
-        # Sleep outside lock to avoid blocking other threads
-        if wait > 0 and respect_max_ticks:
-            self._lg.trace(
-                "rate limiter wait",
-                extra={"wait": t.delta.delta_str(wait, precise=False)},
-            )
-            time.sleep(wait)
-        return wait
+            if not self._line:
+                self._last_t = max(self._last_t, now)  # idle time saves up no slots
+            ahead = self._after_line() - now
+            caller = _Caller(wake, now)
+            self._line[caller] = None
+        try:
+            if ahead > 0:
+                self._lg.trace(
+                    "rate limiter wait",
+                    extra={"wait": t.delta.delta_str(ahead, precise=False)},
+                )
+            yield caller
+        except BaseException:
+            with self._lock:
+                if caller in self._line:  # not interrupted just after its _take()
+                    self._remove(caller)
+            raise
+
+    def _take(self, caller: _Caller) -> float | None:
+        """Take *caller*'s slot if it has come: 0. Otherwise the seconds until it
+        comes, or None while others are ahead: *caller* is woken once first."""
+        with self._lock:
+            if next(iter(self._line)) is not caller:
+                return None
+            left = self._last_t - time.monotonic()
+            if left > 0:
+                return left
+            caller.waited = max(0.0, self._last_t - caller.since)
+            self._last_t += 60.0 / self.per_minute
+            self._remove(caller)
+            return 0
+
+    def _remove(self, caller: _Caller) -> None:
+        """Under the lock: take *caller* out of the line, waking who is first then."""
+        was_first = next(iter(self._line)) is caller
+        del self._line[caller]
+        if was_first and self._line:
+            next(iter(self._line)).wake()
+
+    def _after_line(self) -> float:
+        """Under the lock: the first slot past those of the callers in line."""
+        return self._last_t + len(self._line) * (60.0 / self.per_minute)
 
     def try_next(self) -> bool:
         """
@@ -112,7 +189,7 @@ class RateLimiter:
         delay = 60.0 / self.per_minute
         with self._lock:
             now = time.monotonic()
-            if now >= self._last_t:
+            if not self._line and now >= self._last_t:
                 # Slot available, claim next slot
                 self._last_t = now + delay
                 return True
@@ -138,7 +215,7 @@ class RateLimiter:
                     handle_other_work()
         """
         with self._lock:
-            return time.monotonic() >= self._last_t
+            return not self._line and time.monotonic() >= self._last_t
 
     def time_until_next(self, now: float | None = None) -> float:
         """
@@ -173,7 +250,17 @@ class RateLimiter:
         with self._lock:
             if now is None:
                 now = time.monotonic()
-            return max(0.0, self._last_t - now)
+            return max(0.0, self._after_line() - now)
+
+
+def _check_off_loop() -> None:
+    """RuntimeError on an event loop's thread: blocked there, next() could wait for
+    an anext() ahead of it that the same loop is to run."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError("next() would block the event loop: await anext()")
 
 
 class Backoff:
@@ -244,15 +331,15 @@ class Backoff:
         self._attempts += 1
         return delay
 
-    def wait(self) -> float:
+    def wait(self, *, stop: Stop | None = None) -> float:
         """
-        Wait for the calculated backoff delay.
+        Wait for the next delay, that of next_delay(); returns it.
 
-        Calculates the next delay using next_delay(), sleeps for that duration,
-        and returns the actual delay.
+        Args:
+            stop: Ends the wait when set. Without one nothing does.
 
-        Returns:
-            float: The actual delay waited in seconds.
+        Raises:
+            StoppedError: If *stop* is set while waiting.
         """
         delay = self.next_delay()
         self._lg.trace(
@@ -262,7 +349,7 @@ class Backoff:
                 "attempt": self._attempts,
             },
         )
-        time.sleep(delay)
+        sleep(delay, stop)
         return delay
 
     def reset(self) -> None:

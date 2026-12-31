@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
-"""Errors of channels."""
+"""Errors of channels. StoppedError, of a wait whose ``stop=`` was set, is that
+of every wait in appinfra."""
 
-
-class StoppedError(Exception):
-    """A wait ended because the stop it was given was set: raised by a
-    channel wait given ``stop=``, and by whoever else waits with a stop."""
+from ...stop import StoppedError as StoppedError
 
 
 class ClosedError(Exception):

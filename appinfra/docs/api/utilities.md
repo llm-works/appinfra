@@ -222,8 +222,9 @@ class RateLimiter:
     ): ...
 
     def next(
-        self, respect_max_ticks: bool = True
+        self, *, stop: Stop | None = None
     ) -> float: ...  # Blocking: wait and return delay
+    async def anext(self) -> float: ...  # The same in a coroutine
     def try_next(self) -> bool: ...  # Non-blocking: return True if allowed
     def time_until_next(
         self, now: float | None = None
@@ -246,6 +247,24 @@ for i in range(10):
     limiter.next()  # Blocks/sleeps if rate limit exceeded
     do_operation()
 ```
+
+Given a [stop](#ending-a-wait), the wait ends with `StoppedError` once that is set. Without one,
+nothing ends it early.
+
+**In a Coroutine (`anext()`):**
+
+```python
+async def fetch(url):
+    await limiter.anext()  # Holds no thread while it waits
+    return await get(url)
+```
+
+Cancelling the coroutine ends the wait. `next()` raises `RuntimeError` where it would block an
+event loop, and `asyncio.to_thread(limiter.next)` is no way around it: a cancel does not reach the
+thread, which keeps its slot and waits on.
+
+Threads and coroutines can share one limiter. Each gets its slot in the order it came. One that is
+stopped or cancelled gives its slot up, and those behind it move up.
 
 **Non-Blocking Mode (`try_next()`):**
 
@@ -278,12 +297,6 @@ while running:
         do_rate_limited_operation()
 ```
 
-**Bypass Mode:**
-
-```python
-limiter.next(respect_max_ticks=False)  # Returns delay but doesn't sleep
-```
-
 ## Backoff
 
 Exponential backoff for retry logic with configurable delays and jitter.
@@ -299,7 +312,9 @@ class Backoff:
         jitter: bool = True,  # Randomize to avoid thundering herd
     ): ...
 
-    def wait(self) -> float: ...  # Blocking: sleep and return actual delay
+    def wait(
+        self, *, stop: Stop | None = None
+    ) -> float: ...  # Blocking: sleep and return actual delay
     def next_delay(self) -> float: ...  # Non-blocking: return delay, increment attempt
     def reset(self) -> None: ...  # Reset after success
 
@@ -322,6 +337,8 @@ while True:
     except ConnectionError:
         backoff.wait()  # Exponential backoff: 1s, 2s, 4s, 8s... capped at 60s
 ```
+
+Given a [stop](#ending-a-wait), `wait()` ends with `StoppedError` once that is set.
 
 **Algorithm:**
 
@@ -350,6 +367,47 @@ backoff = Backoff(logger, base=0.1, max_delay=5.0, factor=1.5, jitter=True)
 # Conservative backoff for batch jobs
 backoff = Backoff(logger, base=5.0, max_delay=300.0, factor=2.0, jitter=False)
 ```
+
+## Ending a Wait
+
+`RateLimiter.next()`, `Backoff.wait()`, [`Ticker`](time.md#ticker) and
+[`Sched.run()`](time.md#sched-scheduler) take a `stop`. Once it is set, `next()` and `wait()` raise
+`StoppedError`, and the loops of a `Ticker` or a `Sched` end. The default is None: nothing ends the
+wait early.
+
+In a task of [`appinfra.runtime`](runtime.md) the stop is the task's own, so a cancel or a shutdown
+ends the wait, and the task counts as stopped, not failed:
+
+```python
+from appinfra.runtime import this_task
+
+limiter.next(stop=this_task().stop)
+```
+
+Elsewhere it is a `StopEvent`, a `threading.Event` that is set for good:
+
+```python
+from appinfra.stop import StopEvent, StoppedError
+
+stop = StopEvent()  # another thread calls stop.set()
+
+try:
+    while True:
+        limiter.next(stop=stop)
+        do_operation()
+except StoppedError:
+    pass
+```
+
+As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md).
+
+`appinfra.stop` also has what these classes are built on, for waits of an application's own:
+
+| Name | Meaning |
+|------|---------|
+| `sleep(secs, stop=None)` | `time.sleep()`, ended by the stop with `StoppedError` |
+| `wait(event, secs=None, stop=None)` | wait for a `threading.Event`; `False` on timeout, `StoppedError` on a stop, which sets the event too |
+| `Stop` | the protocol of a stop: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back |
 
 ## EWMA
 
