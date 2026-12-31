@@ -425,6 +425,7 @@ class TestVersion:
         run = run_pg_sh(tmp_path, verb, env=env)
         assert run.result.returncode == 2, run.result.stdout
         assert not run.compose_calls
+        assert not (run.stub_dir / "rm.log").exists()
         return run.result.stdout + run.result.stderr
 
     @pytest.mark.parametrize("major", ["17", "9.6"])

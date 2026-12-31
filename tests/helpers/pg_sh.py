@@ -61,7 +61,8 @@ case "$1" in
     for name in $names; do
       grep -qsx -- "$name" "$PG_STUB_DIR/rm.log" || printf '%s\\n' "$name"
     done
-    for i in $(seq 1 "${PG_STUB_OTHERS:-0}"); do printf 'other-container-%s\\n' "$i"; done
+    # Not `seq 1 0`: it counts down on macOS
+    for ((i = 1; i <= ${PG_STUB_OTHERS:-0}; i++)); do printf 'other-container-%s\\n' "$i"; done
     exit 0 ;;
   inspect)
     case "$*" in
