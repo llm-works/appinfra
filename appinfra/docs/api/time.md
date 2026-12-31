@@ -128,7 +128,8 @@ ticker.run()
 
 `ticker_stop()` is called once as `run()` ends, after the last tick and on the same thread: by
 `stop()`, the `stop` given or, in a `with` block, a signal. A Ctrl-C outside such a block raises
-`KeyboardInterrupt` through `run()` instead, without calling it.
+`KeyboardInterrupt` through `run()` instead, without calling it. Nor is it called if
+`ticker_start()` did not return: one that a stop cuts short closes what it has opened itself.
 
 It cannot end a tick that still runs, as it comes after it. A tick that waits long takes a
 [stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given. It need not

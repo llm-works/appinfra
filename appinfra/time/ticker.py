@@ -181,8 +181,9 @@ class TickerHandler:
         Called once as run() ends, after the last tick, on the thread of run().
 
         Whether by stop(), the stop given to the ticker or, in a ``with`` block,
-        a signal; not if an exception ends run(). It cannot end a tick that
-        still runs: one that waits long takes a stop itself.
+        a signal; not if an exception ends run(), nor if ticker_start() did not
+        return. It cannot end a tick that still runs: one that waits long takes
+        a stop itself.
         """
 
 
@@ -411,8 +412,9 @@ class Ticker:
         try:
             with self._stop_is_no_error():
                 handler.ticker_start(*args, **kwargs)
-                self.run_started(*args, **kwargs)
-            self._call_ticker_stop(handler)
+                with self._stop_is_no_error():
+                    self.run_started(*args, **kwargs)
+                self._call_ticker_stop(handler)
         except Exception as e:
             raise TickerStateError(f"Ticker execution failed: {e}") from e
         finally:
@@ -543,7 +545,7 @@ class Ticker:
             if self._first and self._handle_first_tick_sched(
                 tick_start_time, args, kwargs
             ):
-                return  # Delayed first tick - return early
+                return
 
             self._call_ticker_tick(self._handler)
 
@@ -574,7 +576,7 @@ class Ticker:
         Handle first tick initialization for scheduled mode.
 
         Returns:
-            bool: True if should return early (delayed first tick), False otherwise
+            bool: True if no tick is to run now: the first is delayed, or a stop has come
         """
         self._first = False
         self._call_before_first_tick(self._handler, *args, **kwargs)  # type: ignore
@@ -584,7 +586,7 @@ class Ticker:
             self._last_tick_time = tick_start_time
             self._sched.enter(self._secs, 1, self._tick_sched, args, kwargs)  # type: ignore
             return True
-        return False
+        return self._stopped()
 
     def _calculate_next_tick_delay(
         self, tick_start_time: float, tick_end_time: float

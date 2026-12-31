@@ -341,6 +341,16 @@ class TestTickerControl:
 
         assert calls == ["tick done", "ticker_stop"]
 
+    @pytest.mark.parametrize("secs", [60.0, None], ids=["scheduled", "continuous"])
+    def test_no_tick_runs_after_a_stop_before_the_first(self, mock_logger, secs):
+        """Test run() ends without a tick if stop() is called in the set-up."""
+        handler = Mock(spec=TickerHandler)
+        ticker = Ticker(mock_logger, handler, secs=secs)
+        handler.ticker_before_first_tick.side_effect = lambda: ticker.stop()
+        ticker.run()
+        handler.ticker_tick.assert_not_called()
+        handler.ticker_stop.assert_called_once()
+
     @pytest.mark.integration  # run() is on a thread
     def test_a_ticker_that_is_a_thread_can_be_joined(self, mock_logger):
         """Test no attribute of a Ticker hides one that a Thread needs."""
@@ -420,19 +430,20 @@ class TestStopGiven:
         mock_logger.error.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("callback", "secs", "go"),
+        ("callback", "secs", "go", "stops"),
         [
-            ("ticker_start", 60.0, Ticker.run),
-            ("ticker_start", None, Ticker.run),
-            ("ticker_before_first_tick", 60.0, Ticker.run),
-            ("ticker_before_first_tick", None, Ticker.run),
-            ("ticker_before_first_tick", 60.0, Ticker.try_tick),
+            ("ticker_start", 60.0, Ticker.run, 0),
+            ("ticker_start", None, Ticker.run, 0),
+            ("ticker_before_first_tick", 60.0, Ticker.run, 1),
+            ("ticker_before_first_tick", None, Ticker.run, 1),
+            ("ticker_before_first_tick", 60.0, Ticker.try_tick, 0),
         ],
     )
     def test_a_start_up_it_ends_is_no_error(
-        self, mock_logger, make, callback, secs, go
+        self, mock_logger, make, callback, secs, go, stops
     ):
-        """Test a callback before the first tick ends quietly, and run() as ever."""
+        """Test a callback before the first tick ends quietly; ticker_stop() follows
+        only a ticker_start() that returned."""
         stop = make()
 
         def wait(*args, **kwargs) -> None:
@@ -443,7 +454,9 @@ class TestStopGiven:
         getattr(handler, callback).side_effect = wait
         go(Ticker(mock_logger, handler, secs=secs, stop=stop))
         mock_logger.error.assert_not_called()
-        assert handler.ticker_stop.call_count == (go is Ticker.run)
+        if go is Ticker.run:
+            handler.ticker_tick.assert_not_called()
+        assert handler.ticker_stop.call_count == stops
 
     def test_an_error_before_the_first_tick_ends_run(self, mock_logger, make):
         """Test a failure is not taken for the stop, though that is set too."""
