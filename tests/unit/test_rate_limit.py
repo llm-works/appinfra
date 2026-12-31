@@ -304,6 +304,20 @@ class TestRateLimiterAnext:
         asyncio.run(run())
         assert limiter.last_t == pytest.approx(slot + 2.0)  # two slots used, not three
 
+    def test_those_behind_one_that_is_late_do_not_burst(self, clock):
+        """A blocked event loop holds them all up; they go an interval apart then."""
+
+        async def run() -> float:
+            calls = [asyncio.create_task(limiter.anext()) for _ in range(3)]
+            await asyncio.sleep(0)  # each is in line
+            time.sleep(10.0)
+            free = time.monotonic()
+            await asyncio.wait_for(asyncio.gather(*calls), LONG)
+            return time.monotonic() - free
+
+        limiter = RateLimiter(Mock(), per_minute=60)
+        assert asyncio.run(run()) >= 2.0 - 1e-9
+
     def test_waiting_takes_no_thread_and_cancelling_leaves_nothing(self):
         async def run() -> None:
             threads = threading.active_count()

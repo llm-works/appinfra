@@ -264,7 +264,8 @@ event loop, and `asyncio.to_thread(limiter.next)` is no way around it: a cancel 
 thread, which keeps its slot and waits on.
 
 Threads and coroutines can share one limiter. Each gets its slot in the order it came. One that is
-stopped or cancelled gives its slot up, and those behind it move up.
+stopped or cancelled gives its slot up, and those behind it move up. One that takes its slot late,
+as on a blocked event loop, holds up those behind it; they then go an interval apart, not at once.
 
 **Non-Blocking Mode (`try_next()`):**
 

@@ -145,11 +145,13 @@ class RateLimiter:
         with self._lock:
             if next(iter(self._line)) is not caller:
                 return None
-            left = self._last_t - time.monotonic()
-            if left > 0:
-                return left
+            now = time.monotonic()
+            if now < self._last_t:
+                return self._last_t - now
             caller.waited = max(0.0, self._last_t - caller.since)
-            self._last_t += 60.0 / self.per_minute
+            # From now, not from the slot: after one taken late, those held up
+            # behind it would go all at once
+            self._last_t = now + 60.0 / self.per_minute
             self._remove(caller)
             return 0
 
