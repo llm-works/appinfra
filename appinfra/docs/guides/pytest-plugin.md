@@ -86,8 +86,9 @@ def lg():
 
 Runs time-based code on a virtual clock, `FakeClock`, that moves only when slept on: a
 `time.sleep(3600)` returns at once instead of blocking, so a test of retries, timeouts or rate
-limits takes no real time. appinfra's `Ticker`, `RateLimiter` and `ETA` are on the clock for
-every test that takes the fixture; `patch()` adds a project's own modules:
+limits takes no real time. appinfra's `Ticker`, `Sched`, `RateLimiter`, `Backoff` and `ETA`, and
+`appinfra.stop.sleep()`, are on the clock for every test that takes the fixture; `patch()` adds a
+project's own modules:
 
 ```python
 # myapp/retry.py
@@ -147,8 +148,13 @@ Limits:
 - Only a module-level `import time` is redirected. `from time import sleep` binds the real
   function when the module is imported, so `patch()` cannot reach it; such a module needs
   `import time` to run on the clock.
-- Code on the clock runs in one thread. The `Ticker`'s `threading.Event` waits advance the clock
-  instead of blocking, so a wait that is not already set runs out its full timeout.
+- Code on the clock runs in one thread. The waits of appinfra's classes on a `threading.Event` of
+  their own advance the clock instead of blocking, so one that is not already set runs out its full
+  timeout.
+- On an event loop, the clock goes from one waiting `RateLimiter.anext()` to the next one due. It
+  does not wait for a coroutine still busy with something else, such as I/O: that one calls late,
+  and may lose its turn to another. The order of callers is that of the real clock only if each
+  gets to its `anext()` without another wait first.
 - Objects that capture time functions when created, such as a `Ticker`'s scheduler, must be
   created after the clock is active.
 

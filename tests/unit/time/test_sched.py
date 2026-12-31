@@ -25,6 +25,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from appinfra.runtime import StopSignal
+from appinfra.stop import StopEvent
 from appinfra.time import sched as sched_module
 from appinfra.time.sched import (
     SECONDS_PER_DAY,
@@ -481,6 +483,31 @@ class TestSchedRun:
         sched.stop()
         with contextlib.suppress(StopIteration):
             next(gen)
+
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_given_ends_the_loop(self, mock_logger, make):
+        """Test run() ends with the stop, not a sleep_interval later."""
+        stop, triggered = make(), []
+        sched = Sched(mock_logger, Period.MINUTELY, "30", sleep_interval=3600)
+        sched.next_t = time.time() - 1  # Past time to trigger immediately
+
+        for timestamp in sched.run(stop=stop):
+            triggered.append(timestamp)
+            stop.set()
+
+        assert len(triggered) == 1
+        assert sched.is_running is False
+
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_already_set_runs_nothing(self, mock_logger, make):
+        """Test run() does not trigger once stopped, though a run is due."""
+        stop = make()
+        stop.set()
+        sched = Sched(mock_logger, Period.MINUTELY, "30", sleep_interval=3600)
+        sched.next_t = time.time() - 1  # Past time to trigger immediately
+
+        assert list(sched.run(stop=stop)) == []
+        assert sched.is_running is False
 
 
 # =============================================================================

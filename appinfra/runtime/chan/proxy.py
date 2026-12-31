@@ -10,12 +10,13 @@ import asyncio
 from collections.abc import Callable
 from typing import Any, Protocol, TypeVar, cast
 
+from ...stop import StopLike
 from .chan import Chan, _UnsendableError
 from .deadline import check_valid
 from .errors import ClosedError
 from .link import Token, describe
 from .peers import Peers
-from .waiter import OnEnd, StopLike, Waiter, check_off_io
+from .waiter import OnEnd, Waiter, check_off_io
 
 T = TypeVar("T")
 

@@ -16,6 +16,8 @@ class Ticker:
         secs: float | None = None,  # Seconds between ticks
         initial: bool = True,  # Run initial tick immediately
         mode: TickerMode = TickerMode.FLEX,  # Timing mode (FLEX, STRICT, or SPACED)
+        *,
+        stop: StopLike | None = None,  # Ends run() and the iterator when set
     ): ...
 
     # Callback mode
@@ -124,6 +126,16 @@ ticker = Ticker(lg, handler, secs=2.0)
 ticker.run()
 ```
 
+`ticker_stop()` is called once as `run()` ends, after the last tick and on the same thread: by
+`stop()`, the `stop` given or, in a `with` block, a signal. A Ctrl-C outside such a block raises
+`KeyboardInterrupt` through `run()` instead, without calling it. Nor is it called if
+`ticker_start()` did not return: one that a stop cuts short closes what it has opened itself.
+
+It cannot end a tick that still runs, as it comes after it. A tick that waits long takes a
+[stop](utilities.md#ending-a-wait) itself, which may be the one the ticker is given. It need not
+catch the `StoppedError` then, nor need `ticker_start()` and `ticker_before_first_tick()`. The
+ticker logs anything else a tick raises as an error, and goes on.
+
 **Running in Background Thread:**
 
 ```python
@@ -135,7 +147,24 @@ thread.start()
 
 # Later...
 ticker.stop()
+thread.join()
 ```
+
+`stop()` only asks the loop to end. Without the `join()`, a program that exits drops the daemon
+thread, and `ticker_stop()` may never be called.
+
+**With a Stop from Outside:**
+
+```python
+from appinfra.runtime import this_task
+
+# In a runtime task: the loop ends as the task is cancelled
+for tick in Ticker(lg, secs=10.0, stop=this_task().stop):
+    do_work()
+```
+
+The [stop](utilities.md#ending-a-wait) ends the wait for the next tick at once, and a tick under
+way is finished first. It may be shared: `ticker.stop()` ends its own ticker alone.
 
 **Non-Blocking Pattern (Mixed Event Sources):**
 
@@ -211,7 +240,9 @@ class Sched:
         tz: str | tzinfo | None = None,  # Zone `when` is read in; None for local time
     ): ...
 
-    def run(self, msg_intvl_secs=3600, instant=False) -> Generator[float]: ...
+    def run(
+        self, msg_intvl_secs=3600, instant=False, *, stop=None
+    ) -> Generator[float]: ...
     def sync(self, instant=False) -> tuple[bool, float]: ...
     def stop(self) -> None: ...
     def get_status(self) -> dict: ...
@@ -282,6 +313,10 @@ with Sched(lg, Period.HOURLY, "30") as sched:
         collect_metrics()
         # sched.stop() called automatically on exit
 ```
+
+`stop()` ends the loop after the sleep under way, up to `sleep_interval` later. A
+[stop](utilities.md#ending-a-wait) given to `run(stop=...)` ends it at once: once it is set, no run
+starts.
 
 **Manual Sync (Non-blocking):**
 

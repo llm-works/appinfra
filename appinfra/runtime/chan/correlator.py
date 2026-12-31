@@ -11,10 +11,10 @@ import threading
 from collections.abc import Callable, Hashable, Iterator
 from typing import Generic, TypeVar
 
+from ...stop import StopLike
 from .chan import Chan
 from .deadline import check_valid, deadline_in, time_left
 from .errors import ClosedError, ResponseError, StoppedError
-from .waiter import StopLike
 
 M = TypeVar("M")
 

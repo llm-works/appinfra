@@ -17,12 +17,13 @@ from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Self
 
 from ...log import Logger, LoggerFactory
+from ...stop import StopLike
 from ...time import delta_str, since, start
 from ..chan import Chan, fork
 from ..chan.deadline import check_valid
 from ..chan.io import IO, Timer
 from ..chan.stop import StopSignal
-from ..chan.waiter import StopLike, check_off_io
+from ..chan.waiter import check_off_io
 from ..config import Config
 from ..errors import NotRunningError, RuntimeFailedError
 from ..relay import THREAD_NAME as LOG_THREAD

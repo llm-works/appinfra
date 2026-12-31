@@ -11,13 +11,22 @@ Tests key rate limiter features including:
 - Exponential backoff
 """
 
+import asyncio
+import contextlib
+import threading
 import time
-from unittest.mock import Mock, call, patch
+from collections.abc import Callable, Iterator
+from unittest.mock import Mock, patch
 
 import pytest
 
 import appinfra.rate_limit
 from appinfra.rate_limit import Backoff, RateLimiter
+from appinfra.runtime import StopSignal
+from appinfra.stop import StopEvent, StoppedError
+
+# Seconds a wait that is to end early may take: the failure path, never waited out
+LONG = 60.0
 
 
 @pytest.fixture
@@ -30,15 +39,6 @@ def clock(fake_clock):
     claiming a slot holds unless the machine stalls for a whole interval in between.
     """
     fake_clock.patch(__name__)
-
-
-def _next_sleeping(limiter: RateLimiter) -> float:
-    """Call ``limiter.next()``; check it slept exactly the wait it returned, once or not at all."""
-    real_sleep = appinfra.rate_limit.time.sleep
-    with patch.object(appinfra.rate_limit.time, "sleep", wraps=real_sleep) as sleep:
-        wait = limiter.next()
-    assert sleep.call_args_list == ([call(wait)] if wait > 0 else [])
-    return wait
 
 
 def _paced_calls(per_minute: float, calls: int, **kwargs) -> list[float]:
@@ -56,7 +56,7 @@ def _paced_calls(per_minute: float, calls: int, **kwargs) -> list[float]:
     waits = []
     for k in range(1, calls + 1):
         before = time.monotonic()
-        wait = _next_sleeping(limiter)
+        wait = limiter.next()
         after = time.monotonic()
         assert after >= created + k * interval, f"call {k} returned before its slot"
         assert after - before >= wait, f"call {k} did not sleep its wait"
@@ -140,27 +140,20 @@ class TestRateLimiterNext:
         # The second call waits for the next slot, one interval after the first
         _paced_calls(per_minute=120, calls=2)
 
-    def test_respect_max_ticks_false_no_sleep(self, clock):
-        """Test respect_max_ticks=False returns the wait without sleeping it."""
-        mock_logger = Mock()
-        created = time.monotonic()
-        limiter = RateLimiter(mock_logger, per_minute=120)  # 0.5s interval
+    def test_waking_late_does_not_add_up(self, clock, monkeypatch):
+        """Each slot counts from the one before, not from when that was taken."""
+        wait = appinfra.rate_limit.wait
 
-        # First call: it sleeps its wait
-        _next_sleeping(limiter)
-        first_returned = time.monotonic()
-        mock_logger.reset_mock()
+        def wait_and_wake_late(event, secs, stop):
+            wait(event, secs, stop)
+            time.sleep(0.1)
 
-        before = time.monotonic()
-        with patch.object(appinfra.rate_limit.time, "sleep") as sleep:
-            wait = limiter.next(respect_max_ticks=False)
-        after = time.monotonic()
-
-        # The wait to the second slot (at least two intervals after the limiter was made,
-        # at most one after the first call returned) is computed, but not slept
-        sleep.assert_not_called()
-        assert created + 1.0 - after <= wait <= first_returned + 0.5 - before
-        mock_logger.trace.assert_not_called()
+        monkeypatch.setattr(appinfra.rate_limit, "wait", wait_and_wake_late)
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        for _ in range(5):
+            limiter.next()
+        assert limiter.last_t == pytest.approx(slot + 5.0)
 
     def test_sufficient_delay_no_wait(self, clock):
         """Test sufficient delay between calls doesn't cause waiting."""
@@ -209,6 +202,261 @@ class TestRateLimiterNext:
 
         # Logger should not have been called for second call
         mock_logger.trace.assert_not_called()
+
+
+# =============================================================================
+# Test leaving the wait: a stop, a cancel
+# =============================================================================
+
+
+def _waiting_logger(entered: threading.Event) -> Mock:
+    """A logger that sets *entered* once a call is about to wait: it is traced."""
+    lg = Mock()
+    lg.trace.side_effect = lambda *args, **kwargs: entered.set()
+    return lg
+
+
+def _in_thread(call: Callable[[], object]) -> tuple[threading.Thread, list[object]]:
+    """Run *call* on a started thread; the list gets what it returns or raises."""
+    ended: list[object] = []
+
+    def run() -> None:
+        try:
+            ended.append(call())
+        except Exception as e:
+            ended.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, ended
+
+
+class TestRateLimiterStop:
+    """A caller that leaves gives up its place."""
+
+    @pytest.mark.integration  # the wait is on a thread
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_ends_next(self, make):
+        entered, stop = threading.Event(), make()
+        limiter = RateLimiter(_waiting_logger(entered), per_minute=1)
+        slot = limiter.last_t
+
+        thread, ended = _in_thread(lambda: limiter.next(stop=stop))
+        assert entered.wait(LONG)
+        assert limiter.last_t == slot + 60.0  # its slot is taken
+        stop.set()
+        thread.join(LONG)
+
+        assert [type(end) for end in ended] == [StoppedError]
+        assert limiter.last_t == slot  # and free again
+
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_a_stop_already_set_takes_no_slot(self, make):
+        """Not even one that is free."""
+        stop = make()
+        stop.set()
+        limiter = RateLimiter(Mock(), per_minute=1, initial=True)
+        slot = limiter.last_t
+        with pytest.raises(StoppedError):
+            limiter.next(stop=stop)
+        assert limiter.last_t == slot
+
+    def test_a_stop_ends_a_loop_that_never_waits(self, clock):
+        """Its work takes longer than an interval, so each slot is free."""
+        stop, runs = StopEvent(), 0
+        limiter = RateLimiter(Mock(), per_minute=6000)  # 10 ms
+        with pytest.raises(StoppedError):
+            for _ in range(10):
+                limiter.next(stop=stop)
+                runs += 1
+                if runs == 3:
+                    stop.set()
+                time.sleep(0.02)  # the work
+        assert runs == 3
+
+    @pytest.mark.integration  # the waits are on threads
+    def test_a_thread_behind_one_that_leaves_moves_up(self):
+        first, second, stop = threading.Event(), threading.Event(), StopEvent()
+        lg = _waiting_logger(first)
+        limiter = RateLimiter(lg, per_minute=1200)  # 50 ms
+
+        leaving, _ = _in_thread(lambda: limiter.next(stop=stop))
+        assert first.wait(LONG)
+        lg.trace.side_effect = lambda *args, **kwargs: second.set()
+        staying, ended = _in_thread(limiter.next)
+        assert second.wait(LONG)
+        stop.set()
+
+        leaving.join(LONG)
+        staying.join(LONG)  # one nobody wakes would wait for good
+        assert len(ended) == 1 and isinstance(ended[0], float)
+
+
+@contextlib.contextmanager
+def _stuck_in_line(
+    limiter: RateLimiter,
+) -> Iterator[tuple[asyncio.AbstractEventLoop, asyncio.Task[float]]]:
+    """An anext() in line on a loop that then stands still, as a blocked one does."""
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)  # for the task left pending
+    try:
+        stuck = loop.create_task(limiter.anext())
+        loop.call_soon(loop.stop)  # one pass, which takes the task up to its wait
+        loop.run_forever()
+        assert not stuck.done()
+        yield loop, stuck
+    finally:
+        loop.close()
+
+
+def _gives_up() -> Mock:
+    """A stop that comes after ten looks, should a wait never end by itself."""
+    return Mock(is_set=Mock(side_effect=[False] * 10 + [True]))
+
+
+class TestRateLimiterAnext:
+    """anext(): next(), for a coroutine."""
+
+    def test_it_waits_for_its_slot(self, clock):
+        created = time.monotonic()
+        limiter = RateLimiter(Mock(), per_minute=60)
+        wait = asyncio.run(limiter.anext())
+        assert time.monotonic() >= created + 1.0
+        assert 0.0 < wait <= 1.0
+
+    def test_a_free_slot_is_taken_at_once(self):
+        limiter = RateLimiter(Mock(), per_minute=1, initial=True)
+        assert asyncio.run(limiter.anext()) == 0.0
+
+    def test_callers_get_their_slots_in_the_order_they_came(self, clock):
+        async def run() -> list[int]:
+            order: list[int] = []
+
+            async def call(n: int) -> None:
+                await limiter.anext()
+                order.append(n)
+
+            await asyncio.wait_for(asyncio.gather(*(call(n) for n in range(5))), LONG)
+            return order
+
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        assert asyncio.run(run()) == [0, 1, 2, 3, 4]
+        assert limiter.last_t == pytest.approx(slot + 5.0)
+
+    def test_those_behind_one_cancelled_move_up(self, clock):
+        async def run() -> None:
+            first, *others = [asyncio.create_task(limiter.anext()) for _ in range(3)]
+            await asyncio.sleep(0)  # each is in line
+            first.cancel()
+            await asyncio.wait_for(asyncio.gather(*others), LONG)
+            assert first.cancelled()
+
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        asyncio.run(run())
+        assert limiter.last_t == pytest.approx(slot + 2.0)  # two slots used, not three
+
+    def test_those_behind_one_that_is_late_do_not_burst(self, clock):
+        """A blocked event loop holds them all up; they go an interval apart then."""
+
+        async def run() -> float:
+            calls = [asyncio.create_task(limiter.anext()) for _ in range(3)]
+            await asyncio.sleep(0)  # each is in line
+            time.sleep(10.0)
+            free = time.monotonic()
+            await asyncio.wait_for(asyncio.gather(*calls), LONG)
+            return time.monotonic() - free
+
+        limiter = RateLimiter(Mock(), per_minute=60)
+        assert asyncio.run(run()) >= 2.0 - 1e-9
+
+    @pytest.mark.parametrize("closed", [False, True], ids=["blocked", "closed"])
+    def test_one_stuck_with_its_loop_holds_up_nobody(self, clock, closed):
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        with _stuck_in_line(limiter) as (loop, _):
+            if closed:
+                loop.close()
+            for _ in range(3):
+                limiter.next(stop=_gives_up())
+        assert limiter.last_t == pytest.approx(slot + 4.0)  # the stuck one's is lost
+
+    def test_one_stuck_goes_an_interval_after_the_others(self, clock):
+        """Once its loop runs again, its own slot being long past."""
+        limiter = RateLimiter(Mock(), per_minute=60)
+        with _stuck_in_line(limiter) as (loop, stuck):
+            for _ in range(3):
+                limiter.next(stop=_gives_up())
+            free = limiter.last_t
+            loop.run_until_complete(asyncio.wait_for(stuck, LONG))
+        assert time.monotonic() >= free
+        assert limiter.last_t >= free + 1.0 - 1e-9
+
+    def test_one_late_gives_no_slots_to_those_stuck_behind_it(self, clock):
+        limiter = RateLimiter(Mock(), per_minute=60)
+        with (
+            _stuck_in_line(limiter) as (loop, late),
+            _stuck_in_line(limiter),
+            _stuck_in_line(limiter),
+        ):
+            time.sleep(10.0)
+            loop.run_until_complete(asyncio.wait_for(late, LONG))
+            assert limiter.last_t <= time.monotonic() + 1.0
+
+    def test_one_late_goes_behind_those_in_line(self, clock):
+        """It does not push them back."""
+        limiter = RateLimiter(Mock(), per_minute=60)
+        slot = limiter.last_t
+        with (
+            _stuck_in_line(limiter) as (loop, late),
+            _stuck_in_line(limiter),
+            _stuck_in_line(limiter),
+        ):
+            time.sleep(2.5)  # the first slot is lost, the third yet to come
+            loop.run_until_complete(asyncio.wait_for(late, LONG))
+            assert time.monotonic() >= slot + 3.0
+            assert limiter.last_t == pytest.approx(slot + 4.0)
+
+    def test_waiting_takes_no_thread_and_cancelling_leaves_nothing(self):
+        async def run() -> None:
+            threads = threading.active_count()
+            calls = [asyncio.create_task(limiter.anext()) for _ in range(100)]
+            await asyncio.sleep(0)
+            assert limiter.last_t == pytest.approx(slot + 100 * 60.0)
+            assert threading.active_count() == threads
+            for call in calls:
+                call.cancel()
+            await asyncio.wait(calls)
+
+        limiter = RateLimiter(Mock(), per_minute=1)
+        slot = limiter.last_t
+        asyncio.run(run())
+        assert limiter.last_t == slot
+
+    def test_next_refuses_to_block_the_event_loop(self):
+        async def run() -> None:
+            limiter.next()
+
+        limiter = RateLimiter(Mock(), per_minute=1)
+        slot = limiter.last_t
+        with pytest.raises(RuntimeError, match="anext"):
+            asyncio.run(run())
+        assert limiter.last_t == slot
+
+    def test_nobody_passes_those_in_line(self):
+        async def run() -> None:
+            waiting = asyncio.create_task(limiter.anext())
+            await asyncio.sleep(0)
+            assert limiter.try_next() is False
+            assert limiter.can_proceed() is False
+            assert limiter.time_until_next(now=slot) == pytest.approx(60.0)
+            waiting.cancel()
+            await asyncio.wait([waiting])
+
+        limiter = RateLimiter(Mock(), per_minute=1)
+        slot = limiter.last_t
+        asyncio.run(run())
 
 
 # =============================================================================
@@ -628,61 +876,24 @@ class TestRateLimiterIntegration:
         """Test rate limiter workflow with initial=False (all calls wait)."""
         _paced_calls(per_minute=120, calls=2, initial=False)
 
-    def test_rate_limiter_with_variable_delays(self):
+    def test_rate_limiter_with_variable_delays(self, clock):
         """Test rate limiter with variable delays between calls."""
-        current_time = [0.0]
+        # 60/min = 1 per second, so delay between ops is 1.0s
+        limiter = RateLimiter(Mock(), per_minute=60)
+        limiter.next()
+        time.sleep(0.3)  # work after the first call: 0.7s are left to its next slot
+        assert limiter.next() <= 0.7 + 1e-9
 
-        def mock_monotonic():
-            return current_time[0]
-
-        def mock_sleep(duration):
-            current_time[0] += duration
-
-        with (
-            patch("appinfra.rate_limit.time.monotonic", side_effect=mock_monotonic),
-            patch("appinfra.rate_limit.time.sleep", side_effect=mock_sleep),
-        ):
-            mock_logger = Mock()
-            # 60/min = 1 per second, so delay between ops is 1.0s
-            # With initial=False, first slot is at t=1.0
-            limiter = RateLimiter(mock_logger, per_minute=60)
-
-            # First next() at t=0: waits 1.0s, time advances to 1.0, _last_t=2.0
-            limiter.next()
-            # Simulate 0.3s additional delay after first call completed
-            current_time[0] += 0.3  # now at t=1.3
-
-            wait = limiter.next()  # Second call at t=1.3, _last_t=2.0
-            # Should wait for remaining 0.7s (2.0 - 1.3 = 0.7)
-            assert wait == pytest.approx(0.7, abs=0.01)
-
-    def test_multiple_operations_stay_within_rate(self):
+    def test_multiple_operations_stay_within_rate(self, clock):
         """Test multiple operations stay within rate limit."""
-        current_time = [0.0]
-        total_wait = [0.0]
+        created = time.monotonic()
+        limiter = RateLimiter(Mock(), per_minute=120)  # 2 per second = 0.5s delay
 
-        def mock_monotonic():
-            return current_time[0]
+        for _ in range(10):
+            limiter.next()
 
-        def mock_sleep(duration):
-            current_time[0] += duration
-            total_wait[0] += duration
-
-        with (
-            patch("appinfra.rate_limit.time.monotonic", side_effect=mock_monotonic),
-            patch("appinfra.rate_limit.time.sleep", side_effect=mock_sleep),
-        ):
-            mock_logger = Mock()
-            limiter = RateLimiter(
-                mock_logger, per_minute=120
-            )  # 2 per second = 0.5s delay
-
-            # Perform 10 operations
-            for _ in range(10):
-                limiter.next()
-
-            # 10 ops at 0.5s each = 5.0s total wait (first op waits too since initial=False)
-            assert total_wait[0] == pytest.approx(5.0, abs=0.01)
+        # 10 ops at 0.5s each (first op waits too since initial=False)
+        assert time.monotonic() >= created + 5.0 - 1e-9
 
 
 # =============================================================================
@@ -890,6 +1101,25 @@ class TestBackoffWait:
         assert "delay" in kwargs["extra"]
         assert "attempt" in kwargs["extra"]
         assert kwargs["extra"]["attempt"] == 1
+
+    def test_a_stop_ends_the_wait(self):
+        """Test wait() given a stop ends with it; the attempt counts."""
+        lg, stop = Mock(), StopEvent()
+        lg.trace.side_effect = lambda *args, **kwargs: stop.set()  # about to wait
+        backoff = Backoff(lg, base=LONG, jitter=False)
+        with pytest.raises(StoppedError):
+            backoff.wait(stop=stop)
+        assert backoff.attempts == 1
+
+    def test_a_stop_already_set_counts_no_attempt(self):
+        """Test wait() changes and logs nothing once stopped."""
+        lg, stop = Mock(), StopEvent()
+        stop.set()
+        backoff = Backoff(lg, base=LONG, jitter=False)
+        with pytest.raises(StoppedError):
+            backoff.wait(stop=stop)
+        assert backoff.attempts == 0
+        lg.trace.assert_not_called()
 
 
 # =============================================================================

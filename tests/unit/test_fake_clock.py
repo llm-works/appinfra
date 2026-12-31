@@ -3,15 +3,19 @@
 
 """Tests for appinfra.testing's FakeClock and the fake_clock fixture."""
 
+import asyncio
 import functools
 import sys
 import time
 import types
+from unittest.mock import Mock
 
 import pytest
 
 import appinfra.rate_limit
 from appinfra.testing import FakeClock
+from appinfra.time import Period, Sched
+from tests.helpers.lg import quiet_lg
 
 _MODULE = "fake_clock_target"
 
@@ -101,6 +105,40 @@ class TestPatch:
             appinfra.rate_limit.time.sleep(3.0)
             assert clock.monotonic() == 1003.0
         assert appinfra.rate_limit.time is time
+
+    def test_a_sched_sleeps_and_triggers_on_one_clock(self):
+        """With its sleeps alone on the clock, it would spin until the real time comes."""
+        gives_up = Mock(is_set=Mock(side_effect=[False] * 20 + [True]))
+        sched = Sched(quiet_lg(), Period.MINUTELY, "30", sleep_interval=30)
+        with FakeClock() as clock:
+            triggered = next(sched.run(stop=gives_up), None)
+            assert triggered == clock.time()
+
+    def test_coroutines_waiting_at_once_end_in_the_order_they_are_due(self):
+        """The clock goes to each one's time in turn, not on by the sum of them."""
+
+        async def run() -> list[tuple[str, float]]:
+            ended = []
+
+            async def call(name: str, limiter: appinfra.rate_limit.RateLimiter) -> None:
+                await limiter.anext()
+                ended.append((name, clock.monotonic()))
+
+            slow, fast = (
+                appinfra.rate_limit.RateLimiter(Mock(), per_minute)
+                for per_minute in (20, 60)
+            )
+            await asyncio.wait_for(
+                asyncio.gather(
+                    call("slow", slow), call("fast", fast), call("fast", fast)
+                ),
+                60.0,
+            )
+            return ended
+
+        with FakeClock() as clock:
+            ended = asyncio.run(run())
+        assert ended == [("fast", 1001.0), ("fast", 1002.0), ("slow", 1003.0)]
 
     def test_decorator(self, target):
         @FakeClock(modules=[_MODULE])

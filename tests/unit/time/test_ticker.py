@@ -25,6 +25,8 @@ import pytest
 
 from appinfra.errors import TickerAPIError, TickerConfigError, TickerStateError
 from appinfra.log import create_lg
+from appinfra.runtime import StopSignal
+from appinfra.stop import StopEvent, sleep
 from appinfra.time.ticker import Ticker, TickerHandler, TickerMode
 from tests.helpers.ticker import SimpleHandler, spy_on_waits
 
@@ -323,25 +325,159 @@ class TestTickerControl:
         assert status["mode"] == "continuous"
         assert status["interval"] is None
 
-    def test_stop_calls_ticker_stop_when_run_ends_first(self, mock_logger):
-        """Test ticker_stop() runs even if run() finishes as soon as stop() wakes it."""
+    def test_ticker_stop_is_called_as_run_ends(self, mock_logger):
+        """Test ticker_stop() comes after the tick stop() was called in, before run() returns."""
+        calls = []
         handler = Mock(spec=TickerHandler)
         ticker = Ticker(mock_logger, handler, secs=10)
-        ticker._running = True
 
-        # Stand in for a run() thread that wakes on the event and finishes,
-        # clearing _running, before stop() gets to its handler call
-        real_set = ticker._stop_event.set
+        def tick():
+            ticker.stop()
+            calls.append("tick done")
 
-        def set_and_finish():
-            real_set()
-            ticker._running = False
+        handler.ticker_tick.side_effect = tick
+        handler.ticker_stop.side_effect = lambda: calls.append("ticker_stop")
+        ticker.run()
 
-        ticker._stop_event.set = set_and_finish
+        assert calls == ["tick done", "ticker_stop"]
 
-        ticker.stop()
-
+    @pytest.mark.parametrize("secs", [60.0, None], ids=["scheduled", "continuous"])
+    def test_no_tick_runs_after_a_stop_before_the_first(self, mock_logger, secs):
+        """Test run() ends without a tick if stop() is called in the set-up."""
+        handler = Mock(spec=TickerHandler)
+        ticker = Ticker(mock_logger, handler, secs=secs)
+        handler.ticker_before_first_tick.side_effect = lambda: ticker.stop()
+        ticker.run()
+        handler.ticker_tick.assert_not_called()
         handler.ticker_stop.assert_called_once()
+
+    @pytest.mark.integration  # run() is on a thread
+    def test_a_ticker_that_is_a_thread_can_be_joined(self, mock_logger):
+        """Test no attribute of a Ticker hides one that a Thread needs."""
+
+        class TickerThread(Ticker, threading.Thread):
+            def __init__(self):
+                Ticker.__init__(self, mock_logger, self.stop, secs=60.0)
+                threading.Thread.__init__(self, daemon=True)
+
+        thread = TickerThread()
+        thread.start()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("make", [StopEvent, StopSignal])
+class TestStopGiven:
+    """Test a ticker given a stop ends with it, as with its own stop()."""
+
+    @pytest.mark.parametrize("secs", [60.0, None], ids=["scheduled", "continuous"])
+    def test_it_ends_run_for_good(self, mock_logger, make, secs):
+        """Test run() returns, and a later one starts nothing."""
+        stop = make()
+        handler = Mock(spec=TickerHandler)
+        handler.ticker_tick.side_effect = stop.set
+        ticker = Ticker(mock_logger, handler, secs=secs, stop=stop)
+
+        ticker.run()
+        ticker.run()
+
+        handler.ticker_tick.assert_called_once()
+        handler.ticker_stop.assert_called_once()
+
+    @pytest.mark.integration  # run() is on a thread
+    def test_it_ends_the_wait_for_the_next_tick(self, mock_logger, make):
+        """Test a stop set from another thread wakes run()."""
+        stop, ticked = make(), threading.Event()
+        ticker = Ticker(mock_logger, ticked.set, secs=60.0, stop=stop)
+        thread = threading.Thread(target=ticker.run, daemon=True)
+        thread.start()
+        assert ticked.wait(timeout=5.0)
+
+        stop.set()
+        thread.join(timeout=5.0)
+
+        assert not thread.is_alive()
+
+    def test_it_ends_the_iterator(self, mock_logger, make):
+        """Test the for loop ends after the tick the stop is set in."""
+        stop, ticks = make(), []
+        for tick in Ticker(mock_logger, secs=60.0, stop=stop):
+            ticks.append(tick)
+            stop.set()
+        assert ticks == [0]
+
+    def test_the_tickers_own_stop_leaves_it_alone(self, mock_logger, make):
+        """Test stop() ends one ticker, not all that share the stop."""
+        stop = make()
+        ticker = Ticker(mock_logger, lambda: ticker.stop(), secs=60.0, stop=stop)
+        ticker.run()
+        assert not stop.is_set()
+
+    @pytest.mark.parametrize(
+        ("secs", "go"),
+        [(60.0, Ticker.run), (None, Ticker.run), (60.0, Ticker.try_tick)],
+        ids=["scheduled", "continuous", "try_tick"],
+    )
+    def test_a_tick_it_ends_is_no_error(self, mock_logger, make, secs, go):
+        """Test a tick that waits on the ticker's stop ends quietly."""
+        stop = make()
+
+        def tick() -> None:
+            stop.set()
+            sleep(5.0, stop)
+
+        go(Ticker(mock_logger, tick, secs=secs, stop=stop))
+        mock_logger.error.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("callback", "secs", "go", "stops"),
+        [
+            ("ticker_start", 60.0, Ticker.run, 0),
+            ("ticker_start", None, Ticker.run, 0),
+            ("ticker_before_first_tick", 60.0, Ticker.run, 1),
+            ("ticker_before_first_tick", None, Ticker.run, 1),
+            ("ticker_before_first_tick", 60.0, Ticker.try_tick, 0),
+        ],
+    )
+    def test_a_start_up_it_ends_is_no_error(
+        self, mock_logger, make, callback, secs, go, stops
+    ):
+        """Test a callback before the first tick ends quietly; ticker_stop() follows
+        only a ticker_start() that returned."""
+        stop = make()
+
+        def wait(*args, **kwargs) -> None:
+            stop.set()
+            sleep(5.0, stop)
+
+        handler = Mock(spec=TickerHandler)
+        getattr(handler, callback).side_effect = wait
+        go(Ticker(mock_logger, handler, secs=secs, stop=stop))
+        mock_logger.error.assert_not_called()
+        if go is Ticker.run:
+            handler.ticker_tick.assert_not_called()
+        assert handler.ticker_stop.call_count == stops
+
+    def test_an_error_before_the_first_tick_ends_run(self, mock_logger, make):
+        """Test a failure is not taken for the stop, though that is set too."""
+        stop = make()
+
+        def fail(*args, **kwargs) -> None:
+            stop.set()
+            raise ValueError("no connection")
+
+        handler = Mock(spec=TickerHandler)
+        handler.ticker_before_first_tick.side_effect = fail
+        with pytest.raises(TickerStateError, match="no connection"):
+            Ticker(mock_logger, handler, stop=stop).run()
+
+    def test_a_tick_that_another_stop_ends_is_an_error(self, mock_logger, make):
+        """Test a StoppedError is logged while the ticker goes on."""
+        other = make()
+        other.set()
+        ticker = Ticker(mock_logger, lambda: sleep(5.0, other), stop=make())
+        ticker.try_tick()
+        mock_logger.error.assert_called_once()
 
 
 # =============================================================================
@@ -1155,3 +1291,10 @@ class TestPickling:
         assert copy._lifecycle.acquire(blocking=False)
         assert (copy._sched is None) == (secs is None)
         assert copy._secs == secs
+
+    @pytest.mark.parametrize("make", [StopEvent, StopSignal])
+    def test_one_given_a_stop_says_why_it_cannot(self, make):
+        """The stop's copy would never be set."""
+        ticker = Ticker(create_lg("ticker-pickle", "info"), print, stop=make())
+        with pytest.raises(TypeError, match="does not cross to another process"):
+            pickle.dumps(ticker)

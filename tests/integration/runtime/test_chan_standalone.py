@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 The appinfra Authors
 
 """chan/ is independent of the runtime around it: its modules import from the
-package itself, from appinfra.log, and from nothing else of appinfra."""
+package itself, from appinfra.log and appinfra.stop, and from nothing else of
+appinfra."""
 
 from __future__ import annotations
 
@@ -17,12 +18,13 @@ CHAN = Path(chan_package.__file__).parent
 
 
 def _leaves(node: ast.AST) -> bool:
-    """True for an import of appinfra from outside chan/, appinfra.log aside."""
+    """True for an import of appinfra from outside chan/, but for appinfra.log and
+    appinfra.stop."""
     if isinstance(node, ast.ImportFrom) and node.level:
         module = node.module or ""
         if node.level == 1:
             return False  # the package itself
-        return not (node.level == 3 and module.split(".")[0] == "log")
+        return not (node.level == 3 and module.split(".")[0] in ("log", "stop"))
     names = (
         [node.module or ""]
         if isinstance(node, ast.ImportFrom)
@@ -34,7 +36,7 @@ def _leaves(node: ast.AST) -> bool:
         name.split(".")[0] == "appinfra"
         and not any(
             name == allowed or name.startswith(allowed + ".")
-            for allowed in ("appinfra.log", "appinfra.runtime.chan")
+            for allowed in ("appinfra.log", "appinfra.stop", "appinfra.runtime.chan")
         )
         for name in names
     )

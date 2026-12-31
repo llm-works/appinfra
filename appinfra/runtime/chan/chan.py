@@ -14,6 +14,7 @@ import threading
 from collections.abc import Callable, Generator
 from typing import Any, ClassVar, Generic, NamedTuple, TypeVar, cast
 
+from ...stop import StopLike
 from . import fork
 from .deadline import check_valid, deadline_in, time_left
 from .errors import ClosedError, StoppedError
@@ -23,7 +24,6 @@ from .waiter import (
     LoopWaiter,
     OnEnd,
     Outcome,
-    StopLike,
     ThreadWaiter,
     Unwaited,
     Waiter,

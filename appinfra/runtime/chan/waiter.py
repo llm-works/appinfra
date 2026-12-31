@@ -15,8 +15,9 @@ import threading
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterator
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, TypeVar, cast
 
+from ...stop import StopLike
 from .deadline import deadline_in, time_left, unbounded
 
 # Seconds the main thread blocks at a time: the longest a signal that arrives
@@ -69,34 +70,21 @@ class Waiter(ABC):
         """Let the waiting side resume; from any thread."""
 
 
-class StopLike(Protocol):
-    """What a wait takes as ``stop=``: a StopSignal."""
-
-    def is_set(self) -> bool:
-        """True once set."""
-        ...
-
-    def _wakes(self, waiter: Waiter) -> Callable[[], None]:
-        """Have the stop wake *waiter*, at once if it has come; returns what
-        ends that. The woken side leaves its wait itself."""
-        ...
-
-
 class Nudge(Waiter):
-    """What a Latest's queue holds for a wait elsewhere: settled, it wakes that
-    wait's waiter, whose own outcome stays as it is."""
+    """What a Latest's queue holds for a wait elsewhere: settled, it calls what
+    wakes that wait."""
 
-    __slots__ = ("_target",)
+    __slots__ = ("_wakes",)
 
-    def __init__(self, target: Waiter) -> None:
-        """A nudge of *target*."""
+    def __init__(self, wakes: Callable[[], None]) -> None:
+        """A nudge that calls *wakes*."""
         super().__init__()
-        self._target = target
+        self._wakes = wakes
 
     def wake(self) -> None:
-        """Wake the target's waiting side, unless the nudge was taken back."""
+        """Wake the wait elsewhere, unless the nudge was taken back."""
         if self.outcome is not Outcome.GONE:
-            self._target.wake()
+            self._wakes()
 
 
 class ThreadWaiter(Waiter):
@@ -303,7 +291,7 @@ def park(
     on an interrupt, or for RuntimeError on a runtime's I/O thread."""
     try:
         check_off_io("a wait")
-        remove = _nothing if stop is None else stop._wakes(waiter)
+        remove = _nothing if stop is None else stop.on_set(waiter.wake)
         try:
             if not waiter.wait(timeout):
                 leave(Outcome.TIMEOUT)
@@ -324,7 +312,7 @@ async def apark(
 ) -> None:
     """park(), awaiting; GONE on a cancel."""
     try:
-        remove = _nothing if stop is None else stop._wakes(waiter)
+        remove = _nothing if stop is None else stop.on_set(waiter.wake)
         timer = None
         if timeout is not None:
             timer = waiter.loop.call_later(timeout, leave, Outcome.TIMEOUT)

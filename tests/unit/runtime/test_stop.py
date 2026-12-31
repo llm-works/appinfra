@@ -22,18 +22,7 @@ from appinfra.runtime import (
     aselect,
     select,
 )
-from appinfra.runtime.chan.waiter import Outcome, Waiter
-
-
-class Woken(Waiter):
-    """Counts its wakes, in place of a thread or a coroutine."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.wakes = 0
-
-    def wake(self) -> None:
-        self.wakes += 1
+from appinfra.stop import StopEvent
 
 
 class TestStopSignal:
@@ -65,40 +54,12 @@ class TestStopSignal:
         with pytest.raises(TypeError, match="does not cross to another process"):
             pickle.dumps(StopSignal())
 
-
-class TestWakes:
-    """What a wait given stop= has the signal do: wake it, and no more."""
-
-    def test_stop_wakes_it_once_and_leaves_its_outcome(self):
-        signal, waiter = StopSignal(), Woken()
-        signal._wakes(waiter)
-        signal.set()
-        signal.set()
-        assert waiter.wakes == 1
-        assert waiter.outcome is Outcome.PENDING  # its own wait's to settle
-
-    def test_on_a_stopped_signal_it_is_woken_at_once(self):
-        signal, waiter = StopSignal(), Woken()
-        signal.set()
-        signal._wakes(waiter)
-        assert waiter.wakes == 1
-
-    def test_one_that_was_ended_is_not_woken_and_not_kept(self):
-        signal, waiter = StopSignal(), Woken()
-        end = signal._wakes(waiter)
-        end()
-        end()  # twice is harmless
+    def test_a_wait_that_is_over_is_not_kept(self):
+        """What else on_set() does is in tests/unit/test_stop.py, for every stop."""
+        signal = StopSignal()
+        signal.on_set(lambda: None)()
         assert signal._latest is not None  # Private: made by the first wait
-        assert not signal._latest._waiters  # nothing kept
-        signal.set()
-        assert waiter.wakes == 0
-
-    def test_each_of_several_is_woken(self):
-        signal, waiters = StopSignal(), [Woken() for _ in range(3)]
-        for waiter in waiters:
-            signal._wakes(waiter)
-        signal.set()
-        assert [waiter.wakes for waiter in waiters] == [1, 1, 1]
+        assert not signal._latest._waiters
 
 
 # Seconds a wait expected to end now may take: the failure path, not a wait
@@ -116,7 +77,7 @@ def correlator() -> Correlator[int]:
 
 
 # Every wait that takes a stop, each on something that never comes
-WAITS: dict[str, Callable[[StopSignal], Any]] = {
+WAITS: dict[str, Callable[[StopSignal | StopEvent], Any]] = {
     "send": lambda stop: Chan[int](0).send(1, DUE, stop=stop),
     "recv": lambda stop: Chan[int](0).recv(DUE, stop=stop),
     "call": lambda stop: Chan[Any](None).call(lambda reply: reply, DUE, stop=stop),
@@ -128,7 +89,7 @@ WAITS: dict[str, Callable[[StopSignal], Any]] = {
     "correlator stream": lambda stop: next(correlator().stream(1, DUE, stop=stop)),
     "correlator recv": lambda stop: correlator().recv(DUE, stop=stop),
 }
-ASYNC_WAITS: dict[str, Callable[[StopSignal], Any]] = {
+ASYNC_WAITS: dict[str, Callable[[StopSignal | StopEvent], Any]] = {
     "asend": lambda stop: Chan[int](0).asend(1, stop=stop),
     "arecv": lambda stop: Chan[int](0).arecv(stop=stop),
     "acall": lambda stop: Chan[Any](None).acall(lambda reply: reply, stop=stop),
@@ -137,29 +98,30 @@ ASYNC_WAITS: dict[str, Callable[[StopSignal], Any]] = {
 }
 
 
+@pytest.mark.parametrize("make", [StopSignal, StopEvent])
 class TestWaits:
     @pytest.mark.parametrize("wait", WAITS.values(), ids=WAITS)
-    def test_a_signal_already_set_ends_it(self, wait: Callable[[StopSignal], Any]):
-        signal = StopSignal()
-        signal.set()
+    def test_a_stop_already_set_ends_it(self, make, wait):
+        stop = make()
+        stop.set()
         with pytest.raises(StoppedError, match="stopped while waiting"):
-            wait(signal)
+            wait(stop)
 
     @pytest.mark.parametrize("wait", ASYNC_WAITS.values(), ids=ASYNC_WAITS)
-    def test_a_signal_set_meanwhile_ends_it(self, wait: Callable[[StopSignal], Any]):
+    def test_a_stop_set_meanwhile_ends_it(self, make, wait):
         async def stopped_while_waiting() -> None:
-            signal = StopSignal()
-            waiting = asyncio.ensure_future(wait(signal))
+            stop = make()
+            waiting = asyncio.ensure_future(wait(stop))
             await asyncio.sleep(0)  # runs it up to its wait
-            assert signal._latest is not None and signal._latest._waiters  # Private
-            signal.set()
+            assert not waiting.done()
+            stop.set()
             with pytest.raises(StoppedError, match="stopped while waiting"):
                 await asyncio.wait_for(waiting, DUE)
 
         asyncio.run(stopped_while_waiting())
 
-    def test_a_value_there_comes_before_a_signal_set(self):
-        signal, chan = StopSignal(), Chan[int](1)
-        signal.set()
-        chan.send(7, stop=signal)
-        assert chan.recv(stop=signal) == 7
+    def test_a_value_there_comes_before_a_stop_set(self, make):
+        stop, chan = make(), Chan[int](1)
+        stop.set()
+        chan.send(7, stop=stop)
+        assert chan.recv(stop=stop) == 7

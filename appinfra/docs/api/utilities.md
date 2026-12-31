@@ -222,8 +222,9 @@ class RateLimiter:
     ): ...
 
     def next(
-        self, respect_max_ticks: bool = True
+        self, *, stop: StopLike | None = None
     ) -> float: ...  # Blocking: wait and return delay
+    async def anext(self) -> float: ...  # The same in a coroutine
     def try_next(self) -> bool: ...  # Non-blocking: return True if allowed
     def time_until_next(
         self, now: float | None = None
@@ -246,6 +247,32 @@ for i in range(10):
     limiter.next()  # Blocks/sleeps if rate limit exceeded
     do_operation()
 ```
+
+Given a [stop](#ending-a-wait), `next()` raises `StoppedError` once that is set, also where a slot
+is free and it need not wait. Without one, nothing ends the wait early.
+
+**In a Coroutine (`anext()`):**
+
+```python
+async def fetch(url):
+    await limiter.anext()  # Holds no thread while it waits
+    return await get(url)
+```
+
+Cancelling the coroutine ends the wait. `next()` raises `RuntimeError` where it would block an
+event loop, and `asyncio.to_thread(limiter.next)` is no way around it: a cancel does not reach the
+thread, which keeps its slot and waits on.
+
+Threads and coroutines can share one limiter. Each gets a slot of its own, in the order they came.
+One that is stopped or cancelled gives its slot up, and those behind it move up. One that comes an
+interval or more late for its slot, as on a blocked event loop, loses it and goes to the back of the
+line; the others keep theirs. Several late ones go an interval apart, not at once.
+
+A coroutine whose event loop is blocked for an interval or more at a time, which at 100 operations a
+second is 10 ms, can lose its slot again and again, and wait for as long as others use the limiter.
+Keep blocking work off the loop. Above some 1000 operations a second a free loop is late enough, as
+it can wake a coroutine a millisecond late: at 3000, one that shares the limiter with threads may
+get no slot.
 
 **Non-Blocking Mode (`try_next()`):**
 
@@ -278,12 +305,6 @@ while running:
         do_rate_limited_operation()
 ```
 
-**Bypass Mode:**
-
-```python
-limiter.next(respect_max_ticks=False)  # Returns delay but doesn't sleep
-```
-
 ## Backoff
 
 Exponential backoff for retry logic with configurable delays and jitter.
@@ -299,7 +320,9 @@ class Backoff:
         jitter: bool = True,  # Randomize to avoid thundering herd
     ): ...
 
-    def wait(self) -> float: ...  # Blocking: sleep and return actual delay
+    def wait(
+        self, *, stop: StopLike | None = None
+    ) -> float: ...  # Blocking: sleep and return actual delay
     def next_delay(self) -> float: ...  # Non-blocking: return delay, increment attempt
     def reset(self) -> None: ...  # Reset after success
 
@@ -323,6 +346,8 @@ while True:
         backoff.wait()  # Exponential backoff: 1s, 2s, 4s, 8s... capped at 60s
 ```
 
+Given a [stop](#ending-a-wait), `wait()` ends with `StoppedError` once that is set.
+
 **Algorithm:**
 
 ```text
@@ -341,6 +366,12 @@ delay = backoff.next_delay()  # Get delay without sleeping
 time.sleep(delay)  # Sleep manually when ready
 ```
 
+In a coroutine, `wait()` would block the event loop:
+
+```python
+await asyncio.sleep(backoff.next_delay())
+```
+
 **Custom Configuration:**
 
 ```python
@@ -350,6 +381,54 @@ backoff = Backoff(logger, base=0.1, max_delay=5.0, factor=1.5, jitter=True)
 # Conservative backoff for batch jobs
 backoff = Backoff(logger, base=5.0, max_delay=300.0, factor=2.0, jitter=False)
 ```
+
+## Ending a Wait
+
+`RateLimiter.next()`, `Backoff.wait()`, [`Ticker`](time.md#ticker) and
+[`Sched.run()`](time.md#sched-scheduler) take a `stop`. Once it is set, `next()` and `wait()` raise
+`StoppedError`, and the loops of a `Ticker` or a `Sched` end, whether it is set during the wait or
+before it. The default is None: nothing ends the wait early.
+
+In a task of [`appinfra.runtime`](runtime.md) the stop is the task's own, so a cancel or a shutdown
+ends the wait, and the task counts as stopped, not failed:
+
+```python
+from appinfra.runtime import this_task
+
+limiter.next(stop=this_task().stop)
+```
+
+Elsewhere it is a `StopEvent`, a `threading.Event` that is set for good:
+
+```python
+from appinfra import StopEvent, StoppedError
+
+stop = StopEvent()  # another thread calls stop.set()
+
+try:
+    while True:
+        limiter.next(stop=stop)
+        do_operation()
+except StoppedError:
+    pass
+```
+
+As any `threading.Event`, it is not to be set in a [signal handler](interrupt.md).
+
+A stop works in its own process only. Pickling one raises `TypeError`, and a forked child has a copy
+that is never set: make the stop in the process that waits on it.
+
+Either kind of stop also ends the runtime's own waits that take `stop=`, on
+[channels](runtime/channels.md) and on [tasks](runtime/tasks.md#stopsignal). A channel still hands
+over a value that is there once stopped, so that a task can drain it.
+
+`StopEvent`, `StoppedError` and `StopLike` come from `appinfra` or `appinfra.stop`. For waits of an
+application's own:
+
+| Name | Meaning |
+|------|---------|
+| `appinfra.stop.sleep(secs, stop=None)` | `time.sleep()`, ended by the stop with `StoppedError` |
+| `StopLike` | the protocol of what is given as `stop=`: `is_set()`, and `on_set(wake)`, which calls *wake* once it is set and returns what takes that back. *wake* may run under a lock of the stop, so it only wakes the wait: it calls neither the stop nor what `on_set()` returned |
 
 ## EWMA
 
