@@ -157,7 +157,7 @@ class Chan(Generic[T]):
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
-        send(), except RuntimeError."""
+        send(), except RuntimeError. Cancelled, it may have sent *value*."""
         check_valid(timeout)
         state = self._state
         with self._lock:

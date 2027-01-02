@@ -27,6 +27,10 @@ a depth means: log it, alert, or slow its senders.
   send raises `ChanClosedError`. A value handed to a receiver that is cancelled before it resumes
   comes back to the channel, closed or not, and a later receive takes it. A receive does not wait
   for it: once every receiver of a closed channel has stopped, such a value is lost
+- an `asend()` that is cancelled, or an `aselect()` with a `ChanSend`, may have sent its value all
+  the same. `asyncio.wait_for()` and `asyncio.timeout()` cancel it too, so their `TimeoutError` does
+  not tell either. With `timeout=` or `stop=` it is known: `TimeoutError` and `StoppedError` mean
+  the value was not sent
 - `send()`, `recv()`, `asend()`, `arecv()`, `call()`, `acall()`, `select()` and `aselect()` take
   `stop=`, a [`StopSignal`](tasks.md#stopsignal) or a [`StopEvent`](../utilities.md#ending-a-wait):
   the wait ends with `StoppedError` once it is set. Without it a wait goes on past a stop of the
