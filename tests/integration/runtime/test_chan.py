@@ -223,6 +223,25 @@ class TestLoop:
         assert await ch.arecv(timeout=0) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "send",
+        [lambda ch: ch.asend(1), lambda ch: aselect(Send(ch, 1))],
+        ids=["asend", "aselect"],
+    )
+    async def test_a_value_taken_from_a_cancelled_send_stays_sent(self, send):
+        """The send is cancelled after its value was taken, before it resumed:
+        it ends as cancelled, and the value does not come back."""
+        ch = Chan[int](0)
+        sending = asyncio.create_task(send(ch))
+        await _parked(sending)
+        assert await ch.arecv(timeout=0) == 1
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        with pytest.raises(TimeoutError):
+            await ch.arecv(timeout=0)
+
+    @pytest.mark.asyncio
     async def test_a_blocking_call_on_the_loop_is_refused(self):
         """It would block the loop, and with it whatever would end the wait."""
         ch = Chan[int](0)

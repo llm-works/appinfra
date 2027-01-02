@@ -157,7 +157,7 @@ class Chan(Generic[T]):
         self, value: T, timeout: float | None = None, *, stop: StopLike | None = None
     ) -> None:
         """Send *value*, awaiting up to *timeout* seconds for room. Raises as
-        send(), except RuntimeError."""
+        send(), except RuntimeError. Cancelled, it may have sent *value*."""
         check_valid(timeout)
         state = self._state
         with self._lock:
@@ -218,7 +218,8 @@ class Chan(Generic[T]):
         *,
         stop: StopLike | None = None,
     ) -> R:
-        """call(), on any event loop, which runs meanwhile; raises as call()."""
+        """call(), on any event loop, which runs meanwhile; raises as call().
+        Cancelled, it may have sent the request."""
         check_valid(timeout)
         reply: Reply[R] = Reply()
         deadline = deadline_in(timeout)
