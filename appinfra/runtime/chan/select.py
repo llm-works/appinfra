@@ -115,7 +115,8 @@ async def aselect(
     timeout: float | None = None,
     stop: StopLike | None = None,
 ) -> tuple[int, Any]:
-    """select(), awaiting on the loop, where any *timeout* is accepted."""
+    """select(), awaiting on the loop, where any *timeout* is accepted. Cancelled,
+    it may have completed a send."""
     check_valid(timeout)
     sel = _Select(LoopWaiter(asyncio.get_running_loop()), cases)
     done = sel.start(timeout)

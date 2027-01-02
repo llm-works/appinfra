@@ -48,7 +48,7 @@ a depth means: log it, alert, or slow its senders.
 `select(*cases, timeout=None, stop=None)` waits until one of several channel operations can
 complete, completes exactly that one, and returns its position and the value received (`None` for
 a send). Among cases ready at once, one is chosen at random. `aselect()` is the same in a
-coroutine.
+coroutine; cancelled, it may have completed a send ([Chan](#chan)).
 
 ```python
 from appinfra.runtime import Chan, ChanClosedError, ChanRecv, aselect
@@ -340,7 +340,8 @@ size = requests.call(Size, timeout=5.0)  # await requests.acall(Size), in a coro
 - `call()` returns the answer, or raises the error the request was failed with. Its timeout
   bounds the send and the wait together: `TimeoutError` at the timeout, and `StoppedError` once
   the signal given as `stop=` is set, as for any Chan wait. `await acall()` is the same in a
-  coroutine
+  coroutine. A call that ends with `TimeoutError` or `StoppedError`, or an `acall()` that is
+  cancelled, may have sent its request: the handler may still act on it
 - `answer(value)` and `fail(error)` never wait, on any thread or event loop. An answer to a
   caller in another process is posted to it: the answerer does not wait for that process. A
   second answer through the same `ChanReply` raises `RuntimeError`; one through another copy of

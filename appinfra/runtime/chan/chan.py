@@ -218,7 +218,8 @@ class Chan(Generic[T]):
         *,
         stop: StopLike | None = None,
     ) -> R:
-        """call(), on any event loop, which runs meanwhile; raises as call()."""
+        """call(), on any event loop, which runs meanwhile; raises as call().
+        Cancelled, it may have sent the request."""
         check_valid(timeout)
         reply: Reply[R] = Reply()
         deadline = deadline_in(timeout)
